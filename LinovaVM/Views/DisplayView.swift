@@ -519,7 +519,9 @@ struct LoadingOverlayView: View {
         return "Графический Linux загружается…"
     }
     private var consoleTail: String {
-        let lines: [String] = console.text
+        // Suffix first: splitting the whole console history on
+        // every redraw was pure main-thread waste for 4 lines.
+        let lines: [String] = String(console.text.suffix(2000))
             .split(separator: "\n", omittingEmptySubsequences: true)
             .suffix(4).map(String.init)
         return lines.joined(separator: "\n")

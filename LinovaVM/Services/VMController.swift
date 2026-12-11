@@ -43,19 +43,16 @@ final class VMController: ObservableObject {
                 config.profile = .custom
                 normalizingConfig = false
             }
-            if let data = UserDefaults.standard.data(forKey: guestShortcutsKey),
-           let saved = try? JSONDecoder().decode([GuestShortcut].self, from: data) {
-            guestShortcuts = saved.filter { $0.isValid }
-        }
-        vnc.clipboardEnabled = config.clipboardSync
+            vnc.clipboardEnabled = config.clipboardSync
             if !config.idleSaverEnabled, vnc.idleThrottled {
                 vnc.idleThrottled = false
                 applyGovernor()
             }
-            saveConfig()
+            scheduleSaveConfig()
         }
     }
     private var normalizingConfig = false
+    private var saveConfigTask: Task<Void, Never>?
     /// User's own saved profile («Своя настройка»), persisted
     /// separately so applying a preset never destroys it.
     @Published var customProfile: VMConfig?
@@ -119,6 +116,10 @@ final class VMController: ObservableObject {
         if let data = UserDefaults.standard.data(forKey: snapshotsKey),
            let saved = try? JSONDecoder().decode([Snapshot].self, from: data) {
             snapshots = saved
+        }
+        if let data = UserDefaults.standard.data(forKey: guestShortcutsKey),
+           let saved = try? JSONDecoder().decode([GuestShortcut].self, from: data) {
+            guestShortcuts = saved.filter { $0.isValid }
         }
         engine.onOutput = { [weak self] text in
             Task { @MainActor in self?.append(text) }
@@ -449,7 +450,8 @@ final class VMController: ObservableObject {
     func applyGovernor() {
         let decision = DeviceGovernor.decide(userLimit: config.fpsLimit, config: config)
         vnc.fpsLimit = decision.fpsCap
-        governorText = "\(decision.fpsCap) FPS · \(decision.reason)"
+        let text = "\(decision.fpsCap) FPS · \(decision.reason)"
+        if governorText != text { governorText = text }
     }
 
     /// BOOST dynamic resolution: every 5 s compare measured FPS
@@ -1016,7 +1018,7 @@ final class VMController: ObservableObject {
         config.customProfileName = saved.customProfileName
         config.profile = .custom
         normalizingConfig = false
-        saveConfig()
+        scheduleSaveConfig()
         append("[Профиль «\(saved.customProfileName)» сохранён]\n")
     }
 
@@ -1025,7 +1027,7 @@ final class VMController: ObservableObject {
             normalizingConfig = true
             config.profile = .custom
             normalizingConfig = false
-            saveConfig()
+            scheduleSaveConfig()
             return
         }
         config = saved
@@ -1132,9 +1134,18 @@ final class VMController: ObservableObject {
         }
     }
 
-    private func saveConfig() {
-        if let data = try? JSONEncoder().encode(config) {
-            UserDefaults.standard.set(data, forKey: configKey)
+    /// Settings sliders fire config didSet dozens of times per
+    /// second; JSON-encoding + UserDefaults on every tick (plus a
+    /// guest-shortcuts decode that used to live in didSet) froze
+    /// scrolling. Coalesce to one save 400 ms after the last edit.
+    private func scheduleSaveConfig() {
+        saveConfigTask?.cancel()
+        saveConfigTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 400_000_000)
+            guard !Task.isCancelled, let self else { return }
+            if let data = try? JSONEncoder().encode(self.config) {
+                UserDefaults.standard.set(data, forKey: self.configKey)
+            }
         }
     }
 
@@ -1149,7 +1160,7 @@ final class VMController: ObservableObject {
 /// Coalescing console buffer: serial chunks arrive many times per
 /// second during boot; publishing each one redraws the terminal
 /// Text (and scrolls) every time. Buffer and flush at most every
-/// 100 ms; cap history at 60k chars (was 200k) — the terminal is
+/// 200 ms; cap history at 16k chars — the terminal is
 /// a log view, not an archive, and Text layout cost grows with it.
 @MainActor
 final class ConsoleStore: ObservableObject {
@@ -1163,7 +1174,7 @@ final class ConsoleStore: ObservableObject {
         guard !flushScheduled else { return }
         flushScheduled = true
         Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 100_000_000)
+            try? await Task.sleep(nanoseconds: 200_000_000)
             self?.flush()
         }
     }
@@ -1178,8 +1189,8 @@ final class ConsoleStore: ObservableObject {
         guard !pending.isEmpty else { return }
         text += pending
         pending = ""
-        if text.count > 80_000 {
-            text = String(text.suffix(60_000))
+        if text.count > 24_000 {
+            text = String(text.suffix(16_000))
         }
     }
 }

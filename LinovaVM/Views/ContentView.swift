@@ -210,6 +210,12 @@ VStack(spacing: 0) {
 /// or status bar.
 struct TerminalView: View {
     @ObservedObject var store: ConsoleStore
+    /// Last time the user scrolled the terminal by hand. Auto-
+    /// scroll used to yank the view to the bottom on every console
+    /// flush (5-10x/sec during boot), fighting the user's finger —
+    /// felt as freezes while scrolling. Pause it for 6 s after a
+    /// manual scroll; it resumes on its own.
+    @State private var lastManualScroll = Date.distantPast
 
     var body: some View {
         ScrollViewReader { proxy in
@@ -220,12 +226,17 @@ struct TerminalView: View {
                     .font(.system(.footnote, design: .monospaced))
                     .foregroundStyle(.green)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .textSelection(.enabled)
                     .id("bottom")
                     .padding(8)
             }
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 4)
+                    .onChanged { _ in lastManualScroll = Date() }
+            )
             .onChange(of: store.text) { _, _ in
-                proxy.scrollTo("bottom", anchor: .bottom)
+                if Date().timeIntervalSince(lastManualScroll) > 6 {
+                    proxy.scrollTo("bottom", anchor: .bottom)
+                }
             }
         }
     }
