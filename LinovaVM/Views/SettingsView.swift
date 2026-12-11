@@ -531,15 +531,16 @@ struct SettingsView: View {
         section14
         section15
     }
-    var body: some View {
-        NavigationStack {
-            Form {
-                groupA
-                groupB
-                groupC
-                groupD
-            }
-            .navigationTitle("Настройки")
+    @ViewBuilder private var formContent: some View {
+        Form {
+            groupA
+            groupB
+            groupC
+            groupD
+        }
+    }
+    private func withChrome<V: View>(_ v: V) -> some View {
+        v.navigationTitle("Настройки")
             .onAppear {
                 if readiness == nil {
                     readiness = VMReadiness.current(config: vm.config)
@@ -551,69 +552,83 @@ struct SettingsView: View {
                     Button("Готово") { dismiss() }
                 }
             }
-            .confirmationDialog(
-                pendingPreset.map { "Установить «\($0.rawValue)»?" } ?? "",
-                isPresented: presetDialog,
-                titleVisibility: .visible
-            ) {
+    }
+    private var presetTitle: String {
+        pendingPreset.map { "Установить «\($0.rawValue)»?" } ?? ""
+    }
+    private var restoreTitle: String {
+        pendingRestore.map { "Откатить к «\($0.name)»?" } ?? ""
+    }
+    private func withDialogs<V: View>(_ v: V) -> some View {
+        v.confirmationDialog(presetTitle, isPresented: presetDialog, titleVisibility: .visible) {
                 presetButtons
             } message: {
                 presetMessage
             }
-            .confirmationDialog(
-                pendingRestore.map { "Откатить к «\($0.name)»?" } ?? "",
-                isPresented: restoreDialog,
-                titleVisibility: .visible
-            ) {
+            .confirmationDialog(restoreTitle, isPresented: restoreDialog, titleVisibility: .visible) {
                 restoreButtons
             } message: {
                 Text("Текущее состояние диска сначала сохранится авто-бэкапом — ошибочный откат можно будет отменить.")
             }
-            .alert("Переименовать снапшот",
-                   isPresented: renameDialog) {
-                TextField("Название", text: $renameText)
-                Button("Сохранить") {
-                    if let snap = renaming {
-                        vm.renameSnapshot(snap, to: renameText)
-                    }
-                    renaming = nil
-                }
-                Button("Отмена", role: .cancel) { renaming = nil }
+    }
+    @ViewBuilder private var renameButtons: some View {
+        TextField("Название", text: $renameText)
+        Button("Сохранить") {
+            if let snap = renaming {
+                vm.renameSnapshot(snap, to: renameText)
+            }
+            renaming = nil
+        }
+        Button("Отмена", role: .cancel) { renaming = nil }
+    }
+    @ViewBuilder private var customButtons: some View {
+        TextField("Название профиля", text: $customNameText)
+        Button("Сохранить") {
+            vm.saveCurrentAsCustomProfile(name: customNameText)
+        }
+        Button("Отмена", role: .cancel) {}
+    }
+    private func withAlerts<V: View>(_ v: V) -> some View {
+        v.alert("Переименовать снапшот", isPresented: renameDialog) {
+                renameButtons
             }
             .alert("Свой профиль", isPresented: $showSaveCustom) {
-                TextField("Название профиля", text: $customNameText)
-                Button("Сохранить") {
-                    vm.saveCurrentAsCustomProfile(name: customNameText)
-                }
-                Button("Отмена", role: .cancel) {}
+                customButtons
             } message: {
                 Text("Текущие детальные настройки сохранятся отдельным профилем и переживут применение пресетов.")
             }
-            .fileImporter(isPresented: $showImporter,
-                          allowedContentTypes: [.json]) { result in
-                switch result {
-                case .success(let urls):
-                    guard let url = urls.first else { return }
-                    let scoped = url.startAccessingSecurityScopedResource()
-                    defer {
-                        if scoped { url.stopAccessingSecurityScopedResource() }
-                    }
-                    if let data = try? Data(contentsOf: url),
-                       let name = vm.importProfile(data: data) {
-                        importStatus = "Импортирован профиль «\(name)»"
-                    } else {
-                        importStatus = "Не удалось импортировать: не файл профиля LinovaVM"
-                    }
-                case .failure(let error):
-                    importStatus = "Импорт отменён: \(error.localizedDescription)"
-                }
+    }
+    private func handleImport(_ result: Result<[URL], Error>) {
+        switch result {
+        case .success(let urls):
+            guard let url = urls.first else { return }
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer {
+                if scoped { url.stopAccessingSecurityScopedResource() }
             }
-            .confirmationDialog("Удалить образ Alpine и диск?",
-                                isPresented: $confirmReset) {
+            if let data = try? Data(contentsOf: url),
+               let name = vm.importProfile(data: data) {
+                importStatus = "Импортирован профиль «\(name)»"
+            } else {
+                importStatus = "Не удалось импортировать: не файл профиля LinovaVM"
+            }
+        case .failure(let error):
+            importStatus = "Импорт отменён: \(error.localizedDescription)"
+        }
+    }
+    private func withImporterReset<V: View>(_ v: V) -> some View {
+        v.fileImporter(isPresented: $showImporter, allowedContentTypes: [.json]) { result in
+                handleImport(result)
+            }
+            .confirmationDialog("Удалить образ Alpine и диск?", isPresented: $confirmReset) {
                 Button("Удалить", role: .destructive) {
                     Task { await vm.resetImage() }
                 }
             }
+    }
+    var body: some View {
+        NavigationStack {
+            withImporterReset(withAlerts(withDialogs(withChrome(formContent))))
         }
     }
 }
