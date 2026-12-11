@@ -47,6 +47,14 @@ final class VNCClient: ObservableObject {
     }
 
     private var fd: Int32 = -1
+    /// Connection generation: connect()/disconnect() bump it, so
+    /// a previous connection thread can never close, read from
+    /// or publish state for the socket that replaced it (the
+    /// watchdog reconnect used to race the old thread's final
+    /// disconnect() closing the *new* fd).
+    private var generation = 0
+    private let fdLock = NSLock()
+    private let publishLock = NSLock()
     private var thread: Thread?
     private var width = 0
     private var height = 0
@@ -93,8 +101,13 @@ final class VNCClient: ObservableObject {
     }
 
     func connect(port: Int) {
+        guard (1...65535).contains(port) else { return }
         disconnect()
-        let t = Thread { [weak self] in self?.run(port: port) }
+        fdLock.lock()
+        generation += 1
+        let gen = generation
+        fdLock.unlock()
+        let t = Thread { [weak self] in self?.run(port: port, generation: gen) }
         t.name = "vnc-client"
         // BOOST: the frame path competes with the QEMU threads
         // for cores; userInteractive keeps it on performance
@@ -105,14 +118,39 @@ final class VNCClient: ObservableObject {
     }
 
     func disconnect() {
-        if fd >= 0 { close(fd); fd = -1 }
+        fdLock.lock()
+        generation += 1
+        let old = fd
+        fd = -1
+        fdLock.unlock()
+        publishLock.lock()
+        frameDirty = false
+        publishLock.unlock()
+        // shutdown only: the owning run thread wakes from read()
+        // and closes its own socket. Closing here would let the
+        // fd number be reused while that thread still holds it.
+        if old >= 0 { shutdown(old, Int32(SHUT_RDWR)) }
         DispatchQueue.main.async { self.connected = false }
+    }
+
+    private func isCurrent(_ gen: Int) -> Bool {
+        fdLock.lock()
+        defer { fdLock.unlock() }
+        return generation == gen
+    }
+
+    /// Live FPS that decays when frames stop arriving (the stored
+    /// measuredFPS is only recomputed on publish, so a hung guest
+    /// kept reporting its last healthy rate forever).
+    func currentMeasuredFPS() -> Double {
+        publishLock.lock()
+        defer { publishLock.unlock() }
+        return core_fps_value(&fpsMeter, core_now_ns())
     }
 
     // MARK: - Input
 
     func pointer(x: Int, y: Int, buttons: UInt8) {
-        guard fd >= 0 else { return }
         pointerLock.lock()
         let now = Date()
         let coalesce = buttons == lastPointerButtons
@@ -157,7 +195,6 @@ final class VNCClient: ObservableObject {
     }
 
     func key(_ keysym: UInt32, down: Bool) {
-        guard fd >= 0 else { return }
         var msg = [UInt8](repeating: 0, count: 8)
         _ = msg.withUnsafeMutableBufferPointer {
             core_key_msg($0.baseAddress, keysym, down ? 1 : 0)
@@ -167,7 +204,7 @@ final class VNCClient: ObservableObject {
 
     /// iOS clipboard -> guest clipboard (RFB ClientCutText).
     func sendClipboard() {
-        guard clipboardEnabled, fd >= 0,
+        guard clipboardEnabled,
               let text = UIPasteboard.general.string else { return }
         let bytes = Array(text.utf8)
         var msg: [UInt8] = [6, 0, 0, 0,
@@ -198,9 +235,11 @@ final class VNCClient: ObservableObject {
 
     // MARK: - Protocol
 
-    private func run(port: Int) {
+    private func run(port: Int, generation gen: Int) {
+        var socketFD: Int32 = -1
         // QEMU starts listening during init; retry for a while.
         for _ in 0..<100 {
+            guard isCurrent(gen) else { return }
             let s = socket(AF_INET, SOCK_STREAM, 0)
             guard s >= 0 else { return }
             var addr = sockaddr_in()
@@ -222,46 +261,71 @@ final class VNCClient: ObservableObject {
                 var rcvBuf: Int32 = 1 << 20
                 setsockopt(s, SOL_SOCKET, SO_RCVBUF,
                            &rcvBuf, socklen_t(MemoryLayout<Int32>.size))
-                fd = s
+                socketFD = s
                 break
             }
             close(s)
             Thread.sleep(forTimeInterval: 0.2)
         }
-        guard fd >= 0 else { return }
-        guard handshake() else { disconnect(); return }
-        DispatchQueue.main.async { self.connected = true }
-        requestUpdate(incremental: false)
-        messageLoop()
-        disconnect()
+        guard socketFD >= 0 else { return }
+        fdLock.lock()
+        if generation == gen { fd = socketFD }
+        fdLock.unlock()
+        guard isCurrent(gen), handshake(socketFD) else {
+            finish(socketFD, generation: gen)
+            return
+        }
+        DispatchQueue.main.async { [weak self] in
+            if self?.isCurrent(gen) == true { self?.connected = true }
+        }
+        requestUpdate(socketFD, incremental: false)
+        messageLoop(socketFD)
+        finish(socketFD, generation: gen)
     }
 
-    private func handshake() -> Bool {
+    /// Owning thread's cleanup: close our own socket, and only
+    /// touch shared state if no newer connection replaced us.
+    private func finish(_ socketFD: Int32, generation gen: Int) {
+        fdLock.lock()
+        let wasCurrent = generation == gen
+        if wasCurrent {
+            generation += 1
+            if fd == socketFD { fd = -1 }
+        }
+        fdLock.unlock()
+        shutdown(socketFD, Int32(SHUT_RDWR))
+        close(socketFD)
+        if wasCurrent {
+            DispatchQueue.main.async { self.connected = false }
+        }
+    }
+
+    private func handshake(_ socketFD: Int32) -> Bool {
         // Server version "RFB 003.008\n"
-        guard let version = recvExact(12),
+        guard let version = recvExact(socketFD, 12),
               String(bytes: version, encoding: .ascii)?.hasPrefix("RFB ") == true
         else { return false }
         var clientVersion = Array("RFB 003.008\n".utf8)
-        send(&clientVersion)
+        send(&clientVersion, to: socketFD)
         // Security types
-        guard let count = recvExact(1), count[0] > 0,
-              let types = recvExact(Int(count[0])),
+        guard let count = recvExact(socketFD, 1), count[0] > 0,
+              let types = recvExact(socketFD, Int(count[0])),
               types.contains(1) else { return false }   // 1 = None
         var choice: [UInt8] = [1]
-        send(&choice)
+        send(&choice, to: socketFD)
         // Security result (RFB 3.8)
-        guard let result = recvExact(4), result == [0, 0, 0, 0] else { return false }
+        guard let result = recvExact(socketFD, 4), result == [0, 0, 0, 0] else { return false }
         // ClientInit: shared
         var shared: [UInt8] = [1]
-        send(&shared)
+        send(&shared, to: socketFD)
         // ServerInit: width, height, pixel format (16), name length, name
-        guard let initMsg = recvExact(24) else { return false }
+        guard let initMsg = recvExact(socketFD, 24) else { return false }
         width = Int(initMsg[0]) << 8 | Int(initMsg[1])
         height = Int(initMsg[2]) << 8 | Int(initMsg[3])
         let nameLen = Int(initMsg[20]) << 24 | Int(initMsg[21]) << 16
                     | Int(initMsg[22]) << 8 | Int(initMsg[23])
         if nameLen > 0 {
-            guard nameLen <= 65_536, discardExact(nameLen) else { return false }
+            guard nameLen <= 65_536, discardExact(socketFD, nameLen) else { return false }
         }
         guard Self.validSize(width, height) else {
             Stability.journal("vnc bad initial size \(width)x\(height)")
@@ -282,7 +346,7 @@ final class VNCClient: ObservableObject {
                             32, 24, 0, 1,
                             0, 255, 0, 255, 0, 255,
                             16, 8, 0, 0, 0, 0]
-        send(&spf)
+        send(&spf, to: socketFD)
         // SetEncodings: CopyRect first (cheapest for moves/scrolls),
         // Raw, + DesktopSize pseudo-encoding (-223) so a guest
         // resolution change resizes our framebuffer instead of
@@ -291,27 +355,27 @@ final class VNCClient: ObservableObject {
                             0, 0, 0, 1,          // CopyRect
                             0, 0, 0, 0,          // Raw
                             0xff, 0xff, 0xff, 0x21]  // -223 DesktopSize
-        send(&enc)
+        send(&enc, to: socketFD)
         return true
     }
 
-    private func requestUpdate(incremental: Bool) {
+    private func requestUpdate(_ socketFD: Int32, incremental: Bool) {
         var msg: [UInt8] = [3, incremental ? 1 : 0,
                             0, 0, 0, 0,
                             UInt8((width >> 8) & 0xff), UInt8(width & 0xff),
                             UInt8((height >> 8) & 0xff), UInt8(height & 0xff)]
-        send(&msg)
+        send(&msg, to: socketFD)
     }
 
-    private func messageLoop() {
-        while fd >= 0 {
-            guard let header = recvExact(1) else { return }
+    private func messageLoop(_ socketFD: Int32) {
+        while true {
+            guard let header = recvExact(socketFD, 1) else { return }
             switch header[0] {
             case 0: // FramebufferUpdate
-                guard let rest = recvExact(3) else { return }
+                guard let rest = recvExact(socketFD, 3) else { return }
                 let rects = Int(rest[1]) << 8 | Int(rest[2])
                 for _ in 0..<rects {
-                    guard let r = recvExact(12) else { return }
+                    guard let r = recvExact(socketFD, 12) else { return }
                     let x = Int(r[0]) << 8 | Int(r[1])
                     let y = Int(r[2]) << 8 | Int(r[3])
                     let w = Int(r[4]) << 8 | Int(r[5])
@@ -335,13 +399,13 @@ final class VNCClient: ObservableObject {
                         resetTilesLocked()
                         needsFullUpload = true
                         lock.unlock()
-                        requestUpdate(incremental: false)
+                        requestUpdate(socketFD, incremental: false)
                         continue
                     }
                     if encoding == 1 {
                         // CopyRect: 4-byte source position, then a
                         // local framebuffer copy. No pixel transfer.
-                        guard let src = recvExact(4) else { return }
+                        guard let src = recvExact(socketFD, 4) else { return }
                         let sx = Int(src[0]) << 8 | Int(src[1])
                         let sy = Int(src[2]) << 8 | Int(src[3])
                         copyRect(sx: sx, sy: sy, dx: x, dy: y, w: w, h: h)
@@ -358,7 +422,7 @@ final class VNCClient: ObservableObject {
                         return
                     }
                     if x >= width || y >= height {
-                        guard discardExact(w * h * 4) else { return }
+                        guard discardExact(socketFD, w * h * 4) else { return }
                         continue
                     }
                     // Reuse one scratch buffer: allocating a fresh
@@ -368,26 +432,26 @@ final class VNCClient: ObservableObject {
                     if scratch.count < needed {
                         scratch = [UInt8](repeating: 0, count: needed)
                     }
-                    guard recvInto(&scratch, count: needed) else { return }
+                    guard recvInto(socketFD, &scratch, count: needed) else { return }
                     blit(scratch, x: x, y: y, w: w, h: h)
                 }
                 publishFrame()
-                requestUpdate(incremental: true)
+                requestUpdate(socketFD, incremental: true)
             case 1: // SetColourMapEntries — skip
-                guard let rest = recvExact(5) else { return }
+                guard let rest = recvExact(socketFD, 5) else { return }
                 let count = Int(rest[3]) << 8 | Int(rest[4])
-                _ = recvExact(count * 6)
+                _ = recvExact(socketFD, count * 6)
             case 2: // Bell — ignore
                 break
             case 3: // ServerCutText — guest clipboard -> iOS clipboard
-                guard let rest = recvExact(7) else { return }
+                guard let rest = recvExact(socketFD, 7) else { return }
                 let len = Int(rest[3]) << 24 | Int(rest[4]) << 16
                         | Int(rest[5]) << 8 | Int(rest[6])
                 if len > 1_048_576 {
                     // Clipboard bomb guard: consume in chunks,
                     // never allocate the claimed length.
-                    guard len <= 67_108_864, discardExact(len) else { return }
-                } else if len > 0, let data = recvExact(len),
+                    guard len <= 67_108_864, discardExact(socketFD, len) else { return }
+                } else if len > 0, let data = recvExact(socketFD, len),
                    clipboardEnabled,
                    let text = String(bytes: data, encoding: .utf8) {
                     DispatchQueue.main.async { UIPasteboard.general.string = text }
@@ -460,7 +524,10 @@ final class VNCClient: ObservableObject {
         // cap, but wait only the *remainder* of the interval so
         // coalescing never adds a full frame of input latency.
         // The guest still gets its incremental-update request
-        // every time, so no pixels are lost.
+        // every time, so no pixels are lost. Called from the
+        // message-loop thread and the delayed-coalesce queue, so
+        // the pacing state is locked; the callback fires outside.
+        publishLock.lock()
         let now = Date()
         let elapsed = now.timeIntervalSince(lastPublish)
         if elapsed < minPublishInterval {
@@ -469,10 +536,14 @@ final class VNCClient: ObservableObject {
                 let wait = minPublishInterval - elapsed
                 DispatchQueue.global(qos: .userInteractive)
                     .asyncAfter(deadline: .now() + wait) { [weak self] in
-                        guard let self, self.frameDirty else { return }
-                        self.publishFrame()
+                        guard let self else { return }
+                        self.publishLock.lock()
+                        let dirty = self.frameDirty
+                        self.publishLock.unlock()
+                        if dirty { self.publishFrame() }
                     }
             }
+            publishLock.unlock()
             return
         }
         lastPublish = now
@@ -481,6 +552,7 @@ final class VNCClient: ObservableObject {
         core_fps_push(&fpsMeter, nowNs)
         measuredFPS = core_fps_value(&fpsMeter, nowNs)
         frameVersion &+= 1
+        publishLock.unlock()
         onFrameReady?()
     }
 
@@ -601,26 +673,38 @@ final class VNCClient: ObservableObject {
 
     // MARK: - Socket helpers
 
+    /// Input path: snapshot the current socket under fdLock.
     private func send(_ bytes: inout [UInt8]) {
-        guard fd >= 0 else { return }
+        fdLock.lock()
+        let socketFD = fd
+        fdLock.unlock()
+        guard socketFD >= 0 else { return }
+        send(&bytes, to: socketFD)
+    }
+
+    private func send(_ bytes: inout [UInt8], to socketFD: Int32) {
         sendLock.lock()
         defer { sendLock.unlock() }
         bytes.withUnsafeBufferPointer { buf in
             var sent = 0
             while sent < buf.count {
-                let n = write(fd, buf.baseAddress! + sent, buf.count - sent)
+                let n = write(socketFD, buf.baseAddress! + sent,
+                              buf.count - sent)
+                if n < 0, errno == EINTR { continue }
                 if n <= 0 { return }
                 sent += n
             }
         }
     }
 
-    private func recvInto(_ buffer: inout [UInt8], count: Int) -> Bool {
+    private func recvInto(_ socketFD: Int32, _ buffer: inout [UInt8],
+                          count: Int) -> Bool {
         var got = 0
         while got < count {
             let n = buffer.withUnsafeMutableBufferPointer {
-                read(fd, $0.baseAddress! + got, count - got)
+                read(socketFD, $0.baseAddress! + got, count - got)
             }
+            if n < 0, errno == EINTR { continue }
             if n <= 0 { return false }
             got += n
         }
@@ -630,24 +714,25 @@ final class VNCClient: ObservableObject {
     /// Consume and drop `count` bytes in fixed chunks: protocol
     /// stays in sync, allocation stays O(1) whatever the guest
     /// claimed. Returns false on a dead socket.
-    private func discardExact(_ count: Int) -> Bool {
+    private func discardExact(_ socketFD: Int32, _ count: Int) -> Bool {
         var chunk = [UInt8](repeating: 0, count: 65_536)
         var left = count
         while left > 0 {
             let n = min(left, chunk.count)
-            guard recvInto(&chunk, count: n) else { return false }
+            guard recvInto(socketFD, &chunk, count: n) else { return false }
             left -= n
         }
         return true
     }
 
-    private func recvExact(_ count: Int) -> [UInt8]? {
+    private func recvExact(_ socketFD: Int32, _ count: Int) -> [UInt8]? {
         var out = [UInt8](repeating: 0, count: count)
         var got = 0
         while got < count {
             let n = out.withUnsafeMutableBufferPointer {
-                read(fd, $0.baseAddress! + got, count - got)
+                read(socketFD, $0.baseAddress! + got, count - got)
             }
+            if n < 0, errno == EINTR { continue }
             if n <= 0 { return nil }
             got += n
         }

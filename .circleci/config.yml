@@ -18,13 +18,13 @@ jobs:
       - checkout
       - restore_cache:
           keys:
-            - engine-v1-{{ checksum "scripts/build-engine.sh" }}-{{ checksum "scripts/fetch-engine.sh" }}
+            - engine-v2-{{ checksum "scripts/build-engine.sh" }}-{{ checksum "scripts/build-engine-gpu.sh" }}-{{ checksum "scripts/fetch-engine.sh" }}
       - run:
           name: Build LinovaVM IPA (engine plan A, fallback plan B)
           command: ENGINE=source bash scripts/ci-build-ipa.sh
           no_output_timeout: 90m
       - save_cache:
-          key: engine-v1-{{ checksum "scripts/build-engine.sh" }}-{{ checksum "scripts/fetch-engine.sh" }}
+          key: engine-v2-{{ checksum "scripts/build-engine.sh" }}-{{ checksum "scripts/build-engine-gpu.sh" }}-{{ checksum "scripts/fetch-engine.sh" }}
           paths:
             - Frameworks
       - store_artifacts:
@@ -54,3 +54,17 @@ workflows:
           filters:
             branches:
               only: main
+
+  # build-ipa-extract was defined but in no workflow, so it could
+  # never run. Approval gate: reachable manually without doubling
+  # macOS credits on every push to main.
+  build-extract:
+    jobs:
+      - hold-extract:
+          type: approval
+          filters:
+            branches:
+              only: main
+      - build-ipa-extract:
+          requires:
+            - hold-extract

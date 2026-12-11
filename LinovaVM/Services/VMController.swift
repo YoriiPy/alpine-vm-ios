@@ -15,6 +15,16 @@ final class VMController: ObservableObject {
     @Published var downloadProgress: Double = 0
     @Published var config = VMConfig() {
         didSet {
+            // FPS/governor/profile changes apply live, not only
+            // at the next 30 s idle-timer tick.
+            if state == .running, !vnc.idleThrottled,
+               oldValue.fpsLimit != config.fpsLimit
+                || oldValue.governorAggressiveness
+                    != config.governorAggressiveness
+                || oldValue.thermalLimit != config.thermalLimit
+                || oldValue.profile != config.profile {
+                applyGovernor()
+            }
             // Wide settings honesty: touching a detailed setting
             // after applying a profile relabels the setup «Своя»,
             // so the profile name never claims values it no longer
@@ -49,6 +59,8 @@ final class VMController: ObservableObject {
     @Published var imageBusy = false
     @Published var imageStatus = ""
     private var ghostBackupReady = false
+    private var startInProgress = false
+    private var engineFailed = false
     private var autoPaused = false
     private var lastInputAt = Date()
     private var idleTimer: Timer?
@@ -108,6 +120,14 @@ final class VMController: ObservableObject {
             UserDefaults.standard.set(false, forKey: "vmWasRunning")
             Stability.journal("guest exited cleanly")
             Task { @MainActor in
+                // qemu_init failure reports onError *and* then
+                // exits: do not overwrite .error with .stopped or
+                // run auto-snapshot/ghost offers for a VM that
+                // never booted.
+                if self?.engineFailed == true {
+                    self?.state = .error
+                    return
+                }
                 self?.vncWatchdog?.invalidate()
                 self?.append("\n[Alpine выключилась. Чтобы запустить снова, перезапусти приложение — QEMU запускается один раз на процесс.]\n")
                 self?.vnc.disconnect()
@@ -126,8 +146,13 @@ final class VMController: ObservableObject {
         engine.onError = { [weak self] message in
             Stability.journal("engine error: \(message)")
             Task { @MainActor in
-                self?.append("\n[Ошибка: \(message)]\n")
-                self?.state = .error
+                guard let self else { return }
+                self.engineFailed = true
+                self.vncWatchdog?.invalidate()
+                self.vnc.disconnect()
+                self.usage.sessionStopped()
+                self.append("\n[Ошибка: \(message)]\n")
+                self.state = .error
             }
         }
     }
@@ -141,7 +166,8 @@ final class VMController: ObservableObject {
     /// manifest) and make it active. Disk/snapshots are untouched —
     /// the guest overlay survives a kernel pack switch.
     func installImagePack(_ pack: ImagePack) async {
-        guard state == .stopped || state == .error, !imageBusy else {
+        guard state == .stopped || state == .error, !imageBusy,
+              !startInProgress else {
             imageStatus = "Сначала выключи Alpine"
             return
         }
@@ -168,6 +194,10 @@ final class VMController: ObservableObject {
     }
 
     func activateImagePack(_ pack: ImagePack) async {
+        guard !imageBusy, !startInProgress else {
+            imageStatus = "Дождись окончания загрузки образа"
+            return
+        }
         guard state == .stopped || state == .error else {
             imageStatus = "Сначала выключи Alpine"
             return
@@ -178,11 +208,22 @@ final class VMController: ObservableObject {
     }
 
     func deleteImagePack(_ pack: ImagePack) async {
+        guard !imageBusy, !startInProgress else {
+            imageStatus = "Дождись окончания загрузки образа"
+            return
+        }
+        if pack.id == activeImagePackID {
+            imageStatus = "Активный образ удалить нельзя — сначала выбери другой"
+            return
+        }
         try? await store.deletePack(pack.id)
         await refreshImageState()
     }
 
     func verifyActiveImage() async {
+        guard !imageBusy, !startInProgress else { return }
+        imageBusy = true
+        defer { imageBusy = false }
         do {
             let ok = try await store.verifyActivePack()
             imageStatus = ok
@@ -194,7 +235,18 @@ final class VMController: ObservableObject {
     }
 
     func start() async {
-        guard state == .stopped || state == .error else { return }
+        // Re-entrancy: state stays .stopped across the awaits
+        // below (image check, auto-snapshot, ghost backup), so
+        // a second tap / App Intent could interleave a second
+        // start. imageBusy: never download the same pack twice
+        // into the same files from install + start.
+        guard state == .stopped || state == .error,
+              !startInProgress, !imageBusy else { return }
+        startInProgress = true
+        defer { startInProgress = false }
+        engineFailed = false
+        config.sanitize()
+        downloadProgress = 0
         if await !store.isImageReady {
             state = .downloading
             append("Скачиваю \(await store.activePack.title) (aarch64)…\n")
@@ -233,21 +285,25 @@ final class VMController: ObservableObject {
             sharedFolder: await store.sharedFolder,
             serialSocket: await store.serialSocket,
             qmpSocket: await store.qmpSocket)
-        if let problem = Stability.preflight(config: config, disk: paths.disk) {
-            append("[Проверка перед стартом: \(problem)]\n")
-            Stability.journal("preflight blocked: \(problem)")
-            state = .error
-            return
-        }
         // Thermal launch plan: shrink this launch (never the saved
         // profile) when hot/low-power/no-JIT. Reason is shown.
         var plan = DeviceGovernor.launchPlan(config)
         if config.safeMode {
             plan = (config: Stability.safeModeConfig(plan.config),
-                    reason: "безопасный режим: 1 ядро, 512 МБ, программная графика")
+                    reason: "безопасный режим: 1 ядро, до 512 МБ, программная графика")
             append("[Безопасный режим включён]\n")
         }
         append("[JIT/тепло: \(plan.reason)]\n")
+        // Preflight the *planned* config: checking the full
+        // profile would block exactly the shrunken safe/thermal
+        // launch that fits in the available memory.
+        if let problem = Stability.preflight(config: plan.config,
+                                             disk: paths.disk) {
+            append("[Проверка перед стартом: \(problem)]\n")
+            Stability.journal("preflight blocked: \(problem)")
+            state = .error
+            return
+        }
         do {
             try engine.start(config: plan.config, paths: paths)
             UserDefaults.standard.set(true, forKey: "vmWasRunning")
@@ -261,9 +317,11 @@ final class VMController: ObservableObject {
             }
             startIdleSaver()
             startDynamicResolution(plan: plan.config)
-            append("SSH: ssh root@localhost -p \(config.sshPort) (после установки openssh в Alpine)\n")
-            if config.enableSharedFolder {
-                append("Файлы в гость: scp -P \(config.sshPort) файл root@localhost:/root/\n")
+            if config.enableNetwork, config.sshForwarding {
+                append("SSH: ssh gasan@localhost -p \(config.sshPort) (после первой установки)\n")
+                if config.enableSharedFolder {
+                    append("Файлы в гость: scp -P \(config.sshPort) файл gasan@localhost:~/Inbox/\n")
+                }
             }
         } catch {
             append("Ошибка запуска: \(error.localizedDescription)\n")
@@ -296,6 +354,7 @@ final class VMController: ObservableObject {
     /// ACPI disabled, so the guest may never answer powerdown:
     /// fall back to QMP quit after 15 s instead of hanging forever.
     func stop() {
+        guard state == .running else { return }
         append("\n[Выключение Alpine…]\n")
         engine.stop()
         Task { @MainActor [weak self] in
@@ -307,16 +366,19 @@ final class VMController: ObservableObject {
     }
 
     func forceStop() {
+        guard state == .running else { return }
         append("\n[Принудительная остановка]\n")
         engine.forceStop()
     }
 
     func pause() {
+        guard state == .running else { return }
         engine.pause()
         append("\n[Пауза]\n")
     }
 
     func resume() {
+        guard state == .running else { return }
         engine.resume()
         append("\n[Продолжаем]\n")
     }
@@ -334,6 +396,9 @@ final class VMController: ObservableObject {
     }
 
     func send(_ line: String) {
+        // Terminal input while stopped used to be echoed and
+        // counted as a command although nothing reached a guest.
+        guard state == .running else { return }
         usage.recordCommand()
         noteInput()
         append(line + "\n")
@@ -388,7 +453,7 @@ final class VMController: ObservableObject {
         }
         guard Date() >= dynResCooldownUntil else { return }
         let step = DeviceGovernor.resolutionStep(
-            measuredFPS: vnc.measuredFPS, fpsCap: vnc.fpsLimit,
+            measuredFPS: vnc.currentMeasuredFPS(), fpsCap: vnc.fpsLimit,
             thermal: ProcessInfo.processInfo.thermalState)
         switch step {
         case -1:
@@ -398,7 +463,7 @@ final class VMController: ObservableObject {
                   dynResIndex < DeviceGovernor.resolutionLadder.count - 1
             else { return }
             dynResIndex += 1
-            applyDynamicResolution(reason: "FPS \(Int(vnc.measuredFPS)) ниже цели")
+            applyDynamicResolution(reason: "FPS \(Int(vnc.currentMeasuredFPS())) ниже цели")
         case 1:
             dynResDownStreak = 0
             dynResUpStreak += 1
@@ -486,7 +551,10 @@ final class VMController: ObservableObject {
         // Existing mode first; otherwise create one. Modeline is a
         // generic 60 Hz approximation — virtio-gpu accepts it, the
         // exact timings do not drive a physical panel here.
+        // POSIX locale: a Russian-locale "74,65" modeline clock
+        // is rejected by xrandr.
         let clock = String(format: "%.2f",
+                           locale: Locale(identifier: "en_US_POSIX"),
                            Double(mode.w * mode.h * 60) / 1_000_000)
         let name = "\(mode.w)x\(mode.h)_fs"
         engine.send("for o in $(DISPLAY=:0 xrandr 2>/dev/null | awk '/ connected/{print $1}'); do DISPLAY=:0 xrandr --output $o --mode \(mode.w)x\(mode.h) 2>/dev/null && break; DISPLAY=:0 xrandr --newmode \"\(name)\" \(clock) \(mode.w) \(mode.w + 48) \(mode.w + 80) \(mode.w + 160) \(mode.h) \(mode.h + 3) \(mode.h + 8) \(mode.h + 30) -hsync +vsync 2>/dev/null; DISPLAY=:0 xrandr --addmode $o \"\(name)\" 2>/dev/null; DISPLAY=:0 xrandr --output $o --mode \"\(name)\" 2>/dev/null && break; done\n")
@@ -527,8 +595,11 @@ final class VMController: ObservableObject {
     /// via QMP instead of letting iOS freeze/kill it mid-write;
     /// returning resumes only if we were the ones who paused.
     func handleScenePhase(active: Bool) {
-        guard state == .running, config.autoPauseEnabled else { return }
-        if !active, !autoPaused {
+        guard state == .running else { return }
+        // Resume must not depend on the toggle still being on:
+        // turning auto-pause off while backgrounded would
+        // otherwise leave the guest paused forever.
+        if !active, config.autoPauseEnabled, !autoPaused {
             autoPaused = true
             engine.pause()
             append("\n[Авто-пауза: приложение свёрнуто]\n")
@@ -556,7 +627,10 @@ final class VMController: ObservableObject {
         send("LBU_BACKUPDIR=/media/vda1 lbu commit -d 2>/dev/null; echo [пресет установлен и сохранён]")
     }
 
-    func sendControlC() { engine.send("\u{03}") }
+    func sendControlC() {
+        guard state == .running else { return }
+        engine.send("\u{03}")
+    }
 
     /// INVENTION "rescue button": one tap does the right safety
     /// action for the current state — running guest gets an lbu
@@ -599,6 +673,7 @@ final class VMController: ObservableObject {
     /// Send many lines (inbox transfer) without echoing base64
     /// into the terminal log.
     func sendLines(_ lines: [String]) {
+        guard state == .running else { return }
         usage.recordAction()
         noteInput()
         append("[передача файла в гость: \(lines.count) строк]\n")
@@ -632,17 +707,22 @@ final class VMController: ObservableObject {
     }
 
     func ghostRollback() async {
-        guard state == .stopped, ghostBackupReady else { return }
+        guard state == .stopped, ghostBackupReady,
+              !startInProgress else { return }
         let fm = FileManager.default
         let disk = await store.diskPath
         do {
             if fm.fileExists(atPath: disk.path) { try fm.removeItem(at: disk) }
             try cloneFile(from: ghostBackupURL, to: disk)
             append("[Ghost: изменения сессии откачены]\n")
+            ghostDiscard()
         } catch {
-            append("[Ghost: ошибка отката: \(error.localizedDescription)]\n")
+            // Keep the backup (and the offer) on failure: the
+            // disk may already be deleted above, so discarding
+            // the only copy here would lose both.
+            append("[Ghost: ошибка отката: \(error.localizedDescription). Резервная копия сохранена.]\n")
+            ghostRollbackPending = true
         }
-        ghostDiscard()
     }
 
     func ghostDiscard() {
@@ -654,6 +734,7 @@ final class VMController: ObservableObject {
     // MARK: - Snapshots (disk copies; VM must be stopped)
 
     func makeSnapshot() async {
+        guard !startInProgress else { return }
         await makeSnapshot(named: nil, autoBackup: false)
     }
 
@@ -662,8 +743,12 @@ final class VMController: ObservableObject {
     /// Preview is a 320px JPEG, tens of KB — the slot list reads
     /// like a photo timeline instead of identical timestamps.
     @discardableResult
-    private func makeSnapshot(named: String?, autoBackup: Bool) async -> Bool {
-        guard state == .stopped else {
+    private func makeSnapshot(named: String?, autoBackup: Bool,
+                              protecting protectedID: UUID? = nil) async -> Bool {
+        // .error included: after a failed start the disk copy is
+        // still useful, and auto-snapshot before a retry from
+        // .error must not silently no-op.
+        guard state == .stopped || state == .error else {
             append("Снапшот делается только при остановленной VM.\n")
             return false
         }
@@ -689,7 +774,7 @@ final class VMController: ObservableObject {
                 previewFileName: preview, diskBytes: bytes,
                 profileName: config.profileDisplayName,
                 autoBackup: autoBackup))
-            if autoBackup { await pruneAutoBackups() }
+            if autoBackup { await pruneAutoBackups(protecting: protectedID) }
             saveSnapshots()
             append(autoBackup ? "Авто-бэкап перед откатом сохранён.\n"
                               : "Снапшот сохранён.\n")
@@ -705,7 +790,7 @@ final class VMController: ObservableObject {
         let full = UIImage(cgImage: cg)
         let targetW: CGFloat = 320
         guard full.size.width > targetW else {
-            let name = "preview-\(stamp).jpg"
+            let name = "preview-\(stamp)-\(UUID().uuidString.prefix(8)).jpg"
             guard let data = full.jpegData(compressionQuality: 0.7),
                   (try? data.write(to: folder.appendingPathComponent(name))) != nil
             else { return nil }
@@ -716,7 +801,7 @@ final class VMController: ObservableObject {
         let thumb = UIGraphicsImageRenderer(size: size).image { _ in
             full.draw(in: CGRect(origin: .zero, size: size))
         }
-        let name = "preview-\(stamp).jpg"
+        let name = "preview-\(stamp)-\(UUID().uuidString.prefix(8)).jpg"
         guard let data = thumb.jpegData(compressionQuality: 0.7),
               (try? data.write(to: folder.appendingPathComponent(name))) != nil
         else { return nil }
@@ -733,7 +818,7 @@ final class VMController: ObservableObject {
     /// current disk into an auto-backup slot, so a wrong restore
     /// is itself undoable. Classic VM apps restore destructively.
     func restoreSnapshot(_ snap: Snapshot) async {
-        guard state == .stopped else {
+        guard state == .stopped, !startInProgress else {
             append("Откат — только при остановленной VM.\n")
             return
         }
@@ -746,7 +831,8 @@ final class VMController: ObservableObject {
         }
         if fm.fileExists(atPath: disk.path) {
             let ok = await makeSnapshot(
-                named: "Перед откатом к «\(snap.name)»", autoBackup: true)
+                named: "Перед откатом к «\(snap.name)»", autoBackup: true,
+                protecting: snap.id)
             guard ok else {
                 append("Откат отменён: не удалось сделать авто-бэкап.\n")
                 return
@@ -778,7 +864,10 @@ final class VMController: ObservableObject {
     }
 
     func deleteSnapshot(_ snap: Snapshot) async {
-        guard !snap.locked else {
+        // Check the live slot, not the caller's possibly stale copy.
+        let locked = snapshots.first(where: { $0.id == snap.id })?.locked
+            ?? snap.locked
+        guard !locked else {
             append("Снапшот «\(snap.name)» заблокирован от удаления.\n")
             return
         }
@@ -795,9 +884,14 @@ final class VMController: ObservableObject {
 
     /// Keep only the newest N unlocked auto-backups (wide
     /// setting, default 3); locked/manual slots are untouched.
-    private func pruneAutoBackups() async {
+    private func pruneAutoBackups(protecting protectedID: UUID? = nil) async {
         let keep = max(1, config.autoSnapshotKeep)
-        let autos = snapshots.filter { $0.autoBackup && !$0.locked }
+        // Never prune the snapshot a restore is about to read:
+        // restoring an old auto-backup first creates a new one,
+        // and pruning to `keep` would delete the restore target.
+        let autos = snapshots.filter {
+            $0.autoBackup && !$0.locked && $0.id != protectedID
+        }
             .sorted { $0.date > $1.date }
         guard autos.count > keep else { return }
         let folder = await store.snapshotsFolder
@@ -876,9 +970,13 @@ final class VMController: ObservableObject {
         var imported: VMConfig?
         if let export = try? decoder.decode(ProfileExport.self, from: data),
            (export.kind == "linovavm-profile" || export.kind == "alpine-vm-profile"),
-           export.version <= 1 {
+           export.version >= 1, export.version <= 1 {
             imported = export.config
-        } else if let bare = try? decoder.decode(VMConfig.self, from: data) {
+        } else if let bare = try? decoder.decode(VMConfig.self, from: data),
+                  Self.looksLikeBareConfig(data) {
+            // VMConfig decodes *any* JSON object (all fields are
+            // decodeIfPresent): a wrong-kind/version export would
+            // otherwise silently import as factory defaults.
             imported = bare
         }
         guard var cfg = imported else { return nil }
@@ -891,11 +989,29 @@ final class VMController: ObservableObject {
         cfg.displayOverrideWidth = nil
         cfg.displayOverrideHeight = nil
         config = cfg
-        append("[Импортирован профиль «\(cfg.profileDisplayName)»]\n")
-        return cfg.profileDisplayName
+        // config didSet may relabel a mismatched preset to
+        // «Своя»; report the name that actually took effect.
+        append("[Импортирован профиль «\(config.profileDisplayName)»]\n")
+        return config.profileDisplayName
+    }
+
+    private static func looksLikeBareConfig(_ data: Data) -> Bool {
+        guard let obj = try? JSONSerialization.jsonObject(with: data)
+                as? [String: Any] else { return false }
+        if obj["kind"] != nil || obj["config"] != nil { return false }
+        let known: Set<String> = [
+            "profile", "cpuCores", "memoryMB", "diskGB", "enableNetwork",
+            "enableGraphics", "vncPort", "sshPort", "jitCacheMB",
+            "fpsLimit", "resolution", "governorAggressiveness",
+        ]
+        return !known.isDisjoint(with: obj.keys)
     }
 
     func resetImage() async {
+        guard !imageBusy, !startInProgress else {
+            append("Дождись окончания загрузки образа.\n")
+            return
+        }
         guard state == .stopped || state == .error else {
             append("Сначала выключи Alpine, потом удаляй образ.\n")
             return
@@ -916,6 +1032,9 @@ final class VMController: ObservableObject {
         let rc = copyfile(src.path, dst.path, nil,
                           copyfile_flags_t(COPYFILE_CLONE | COPYFILE_ALL))
         if rc != 0 {
+            // A failed clone may leave a partial dst behind;
+            // copyItem would then fail with "already exists".
+            try? FileManager.default.removeItem(at: dst)
             try FileManager.default.copyItem(at: src, to: dst)
         }
     }

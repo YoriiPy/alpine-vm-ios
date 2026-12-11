@@ -26,6 +26,7 @@ workflows:
             #!/usr/bin/env bash
             set -euo pipefail
             ENGINE="${ENGINE:-source}" bash scripts/ci-build-ipa.sh
+            mkdir -p "$BITRISE_DEPLOY_DIR"
             cp LinovaVM.ipa "$BITRISE_DEPLOY_DIR/LinovaVM.ipa"
     - deploy-to-bitrise-io@2: {}
 
@@ -42,6 +43,7 @@ workflows:
             #!/usr/bin/env bash
             set -euo pipefail
             ENGINE=extract bash scripts/ci-build-ipa.sh
+            mkdir -p "$BITRISE_DEPLOY_DIR"
             cp LinovaVM.ipa "$BITRISE_DEPLOY_DIR/LinovaVM.ipa"
     - deploy-to-bitrise-io@2: {}
 
@@ -58,6 +60,7 @@ workflows:
             #!/usr/bin/env bash
             set -euo pipefail
             ENGINE=gpu bash scripts/ci-build-ipa.sh
+            mkdir -p "$BITRISE_DEPLOY_DIR"
             cp LinovaVM.ipa "$BITRISE_DEPLOY_DIR/LinovaVM.ipa"
     - deploy-to-bitrise-io@2: {}
 

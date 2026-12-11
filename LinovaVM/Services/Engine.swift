@@ -294,7 +294,11 @@ final class Engine {
     // MARK: - QMP
 
     private func connectQMP(path: String) {
-        guard let fd = connectUnixSocket(path: path) else { return }
+        guard let fd = connectUnixSocket(path: path) else {
+            Stability.journal("qmp connect failed")
+            onOutput?("\n[Предупреждение: QMP не подключился — пауза/выключение могут не работать]\n")
+            return
+        }
         qmpFD = fd
         qmpSend("{\"execute\":\"qmp_capabilities\"}\n")
         // Drain greeting/responses so the socket buffer never blocks QEMU.
@@ -328,7 +332,11 @@ final class Engine {
     // MARK: - Serial socket
 
     private func connectSerial(path: String) {
-        guard let fd = connectUnixSocket(path: path) else { return }
+        guard let fd = connectUnixSocket(path: path) else {
+            Stability.journal("serial connect failed")
+            onOutput?("\n[Предупреждение: серийная консоль не подключилась — команды в гость не дойдут]\n")
+            return
+        }
         socketFD = fd
         startReader(fd: fd)
     }
@@ -364,11 +372,33 @@ final class Engine {
     private func startReader(fd: Int32) {
         let t = Thread { [weak self] in
             var buf = [UInt8](repeating: 0, count: 8192)
+            // A multi-byte UTF-8 scalar split across reads used
+            // to make String(bytes:) fail and drop the whole
+            // 8 KB chunk (Cyrillic guest output). Carry the
+            // incomplete tail into the next read.
+            var pending: [UInt8] = []
             while true {
                 let n = read(fd, &buf, buf.count)
+                if n < 0, errno == EINTR { continue }
                 if n <= 0 { break }
-                if let text = String(bytes: buf[0..<n], encoding: .utf8) {
+                pending.append(contentsOf: buf[0..<n])
+                var cut = pending.count
+                while cut > 0,
+                      String(bytes: pending[0..<cut],
+                             encoding: .utf8) == nil {
+                    cut -= 1
+                    // Only an incomplete trailing scalar (<=3
+                    // bytes) is worth waiting for; genuinely
+                    // invalid bytes are dropped, not buffered.
+                    if pending.count - cut > 3 { break }
+                }
+                if cut > 0,
+                   let text = String(bytes: pending[0..<cut],
+                                     encoding: .utf8) {
                     self?.onOutput?(text)
+                    pending.removeFirst(cut)
+                } else if pending.count > 3 {
+                    pending.removeFirst()
                 }
             }
         }

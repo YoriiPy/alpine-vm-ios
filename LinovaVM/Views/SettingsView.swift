@@ -62,49 +62,7 @@ struct SettingsView: View {
                         readiness = VMReadiness.current(config: vm.config)
                     }
                 }
-                Section("Профили оптимизации") {
-                    LazyVGrid(columns: [GridItem(.flexible()),
-                                        GridItem(.flexible())],
-                              spacing: 10) {
-                        ForEach(Profile.optimizationCases, id: \.self) { p in
-                            Button {
-                                if p == .custom {
-                                    vm.applyCustomProfile()
-                                } else {
-                                    vm.config.apply(p)
-                                }
-                            } label: {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    HStack {
-                                        Image(systemName: p.icon)
-                                        Spacer()
-                                        if vm.config.profile == p {
-                                            Image(systemName: "checkmark.circle.fill")
-                                                .foregroundStyle(.green)
-                                        }
-                                    }
-                                    Text(profileTitle(p))
-                                        .font(.subheadline.bold())
-                                        .foregroundStyle(.primary)
-                                        .multilineTextAlignment(.leading)
-                                    Text(p.hint)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                        .multilineTextAlignment(.leading)
-                                }
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(10)
-                                .liquidGlassInteractive(cornerRadius: 16)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                    .listRowInsets(EdgeInsets())
-                    .listRowBackground(Color.clear)
-                    Text("Один тап ставит все детальные настройки ниже. Тронешь любую из них — профиль сам станет «Своя», название не врёт. Аппаратная графика и звук профилями никогда не включаются.")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
+                ProfilesSection()
                 Section("Своя настройка и файл профиля") {
                     Button {
                         customNameText = vm.config.customProfileName
@@ -606,4 +564,59 @@ private func snapshotMeta(_ snap: Snapshot) -> String {
     }
     if snap.autoBackup { parts.append("авто-бэкап") }
     return parts.joined(separator: " · ")
+}
+
+private struct ProfilesSection: View {
+    @EnvironmentObject var vm: VMController
+    private func profileTitle(_ p: Profile) -> String {
+        if p == .custom {
+            return vm.customProfile?.customProfileName ?? vm.config.customProfileName
+        }
+        return p.rawValue
+    }
+    var body: some View {
+        Section("Профили оптимизации") {
+            LazyVGrid(columns: [GridItem(.flexible()),
+                                GridItem(.flexible())],
+                      spacing: 10) {
+                ForEach(Profile.optimizationCases, id: \.self) { p in
+                    Button {
+                        if p == .custom {
+                            vm.applyCustomProfile()
+                        } else {
+                            vm.config.apply(p)
+                        }
+                    } label: {
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Image(systemName: p.icon)
+                                Spacer()
+                                if vm.config.profile == p {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .foregroundStyle(.green)
+                                }
+                            }
+                            Text(profileTitle(p))
+                                .font(.subheadline.bold())
+                                .foregroundStyle(.primary)
+                                .multilineTextAlignment(.leading)
+                            Text(p.hint)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.leading)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(10)
+                        .liquidGlassInteractive(cornerRadius: 16)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .listRowInsets(EdgeInsets())
+            .listRowBackground(Color.clear)
+            Text("Один тап ставит все детальные настройки ниже. Тронешь любую из них — профиль сам станет «Своя», название не врёт. Аппаратная графика и звук профилями никогда не включаются.")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        }
+    }
 }
