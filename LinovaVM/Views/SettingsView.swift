@@ -26,6 +26,47 @@ struct SettingsView: View {
         let jit: String = JITManager.isAvailable ? "с JIT" : "без JIT"
         return "Пакеты: " + r.packages + "\nРазмер: ≈" + String(r.sizeMB) + " МБ\nВремя: ≈" + String(minutes) + " мин " + jit + " (оценка)\nПеред установкой делается контрольная точка."
     }
+
+    private var hardwareGraphics: Binding<Bool> {
+        Binding(get: { vm.config.graphicsMode == .hardwareExperimental },
+                set: { vm.config.graphicsMode = $0 ? .hardwareExperimental : .software })
+    }
+    private var networkMode: Binding<Int> {
+        Binding(get: {
+                    if !vm.config.enableNetwork { return 2 }
+                    return vm.config.sshForwarding ? 0 : 1
+                },
+                set: { mode in
+                    vm.config.enableNetwork = mode != 2
+                    vm.config.sshForwarding = mode == 0
+                })
+    }
+    private var presetDialog: Binding<Bool> {
+        Binding(get: { pendingPreset != nil },
+                set: { if !$0 { pendingPreset = nil } })
+    }
+    private var restoreDialog: Binding<Bool> {
+        Binding(get: { pendingRestore != nil },
+                set: { if !$0 { pendingRestore = nil } })
+    }
+    private var renameDialog: Binding<Bool> {
+        Binding(get: { renaming != nil },
+                set: { if !$0 { renaming = nil } })
+    }
+    private var sortedSnapshots: [Snapshot] {
+        vm.snapshots.sorted { $0.date > $1.date }
+    }
+    private func scoreColor(_ score: Int) -> Color {
+        if score >= 65 { return .green }
+        if score >= 40 { return .orange }
+        return .red
+    }
+    private func installedText(_ bytes: Int64) -> String {
+        "Установлен · " + ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+    }
+    private func factorTitle(_ f: VMReadiness.Factor) -> String {
+        "−" + String(f.points) + " · " + f.label
+    }
     @ViewBuilder private var section0: some View {
         Section("Активность") {
             UsageRingsView(usage: vm.usage)
@@ -38,9 +79,7 @@ struct SettingsView: View {
                     Text("\(r.score)")
                         .font(.system(size: 44, weight: .bold,
                                       design: .rounded))
-                        .foregroundStyle(r.score >= 65 ? .green
-                                         : r.score >= 40 ? .orange
-                                         : .red)
+                        .foregroundStyle(scoreColor(r.score))
                     VStack(alignment: .leading, spacing: 2) {
                         Text("из 100").font(.caption)
                             .foregroundStyle(.secondary)
@@ -52,7 +91,7 @@ struct SettingsView: View {
                 ForEach(Array(r.factors.prefix(3).enumerated()),
                         id: \.offset) { _, f in
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("−\(f.points) · \(f.label)")
+                        Text(factorTitle(f))
                             .font(.subheadline.bold())
                         Text(f.advice).font(.caption)
                             .foregroundStyle(.secondary)
@@ -165,9 +204,7 @@ struct SettingsView: View {
             Text("Экран Linux на весь дисплей без рамок и чёрных полос: разрешение гостя подстраивается под пропорции iPhone, тулбар и статус-бар скрыты. Свайп от верхнего края возвращает кнопки и Quick Menu, выход — там же. Включается и кнопкой в Quick Menu.")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
-            Toggle("Аппаратная графика гостя (эксперимент)", isOn: Binding(
-                get: { vm.config.graphicsMode == .hardwareExperimental },
-                set: { vm.config.graphicsMode = $0 ? .hardwareExperimental : .software }))
+            Toggle("Аппаратная графика гостя (эксперимент)", isOn: hardwareGraphics)
             if vm.config.graphicsMode == .hardwareExperimental {
                 Text("Эксперимент: нужна сборка движка с GPU (CI engine=gpu, VirGL/Venus → Metal). На обычном движке Linux не запустится — верни «Программная». Проверка в госте: glxinfo -B, vulkaninfo --summary.")
                     .font(.footnote)
@@ -215,15 +252,7 @@ struct SettingsView: View {
     }
     @ViewBuilder private var section7: some View {
         Section("Сеть, диск и файлы") {
-            Picker("Сеть", selection: Binding(
-                get: {
-                    if !vm.config.enableNetwork { return 2 }
-                    return vm.config.sshForwarding ? 0 : 1
-                },
-                set: { mode in
-                    vm.config.enableNetwork = mode != 2
-                    vm.config.sshForwarding = mode == 0
-                })) {
+            Picker("Сеть", selection: networkMode) {
                 Text("NAT + SSH").tag(0)
                 Text("NAT без SSH").tag(1)
                 Text("Выключена (изоляция)").tag(2)
@@ -311,7 +340,7 @@ struct SettingsView: View {
                 Task { await vm.makeSnapshot() }
             }
             .disabled(vm.state != .stopped)
-            ForEach(vm.snapshots.sorted { $0.date > $1.date }) { snap in
+            ForEach(sortedSnapshots) { snap in
                 HStack(spacing: 10) {
                     SnapshotPreview(snap: snap)
                     VStack(alignment: .leading, spacing: 2) {
@@ -401,7 +430,7 @@ struct SettingsView: View {
                         .foregroundStyle(.secondary)
                     HStack(spacing: 12) {
                         if let bytes = vm.installedImageBytes[pack.id] {
-                            Text("Установлен · \(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))")
+                            Text(installedText(bytes))
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
                             if vm.activeImagePackID != pack.id {
@@ -454,6 +483,30 @@ struct SettingsView: View {
                 .foregroundStyle(.secondary)
         }
     }
+    @ViewBuilder private var presetButtons: some View {
+        if let preset = pendingPreset {
+            Button("Установить") {
+                vm.installPreset(preset)
+                pendingPreset = nil
+                dismiss()
+            }
+            Button("Отмена", role: .cancel) { pendingPreset = nil }
+        }
+    }
+    @ViewBuilder private var presetMessage: some View {
+        if let preset = pendingPreset {
+            Text(presetReceipt(preset.receipt))
+        }
+    }
+    @ViewBuilder private var restoreButtons: some View {
+        if let snap = pendingRestore {
+            Button("Откатить") {
+                Task { await vm.restoreSnapshot(snap) }
+                pendingRestore = nil
+            }
+            Button("Отмена", role: .cancel) { pendingRestore = nil }
+        }
+    }
     var body: some View {
         NavigationStack {
             Form {
@@ -488,46 +541,24 @@ struct SettingsView: View {
             }
             .confirmationDialog(
                 pendingPreset.map { "Установить «\($0.rawValue)»?" } ?? "",
-                isPresented: Binding(
-                    get: { pendingPreset != nil },
-                    set: { if !$0 { pendingPreset = nil } }),
+                isPresented: presetDialog,
                 titleVisibility: .visible
             ) {
-                if let preset = pendingPreset {
-                    Button("Установить") {
-                        vm.installPreset(preset)
-                        pendingPreset = nil
-                        dismiss()
-                    }
-                    Button("Отмена", role: .cancel) { pendingPreset = nil }
-                }
+                presetButtons
             } message: {
-                if let preset = pendingPreset {
-                    let r = preset.receipt
-                    Text(presetReceipt(r))
-                }
+                presetMessage
             }
             .confirmationDialog(
                 pendingRestore.map { "Откатить к «\($0.name)»?" } ?? "",
-                isPresented: Binding(
-                    get: { pendingRestore != nil },
-                    set: { if !$0 { pendingRestore = nil } }),
+                isPresented: restoreDialog,
                 titleVisibility: .visible
             ) {
-                if let snap = pendingRestore {
-                    Button("Откатить") {
-                        Task { await vm.restoreSnapshot(snap) }
-                        pendingRestore = nil
-                    }
-                    Button("Отмена", role: .cancel) { pendingRestore = nil }
-                }
+                restoreButtons
             } message: {
                 Text("Текущее состояние диска сначала сохранится авто-бэкапом — ошибочный откат можно будет отменить.")
             }
             .alert("Переименовать снапшот",
-                   isPresented: Binding(
-                       get: { renaming != nil },
-                       set: { if !$0 { renaming = nil } })) {
+                   isPresented: renameDialog) {
                 TextField("Название", text: $renameText)
                 Button("Сохранить") {
                     if let snap = renaming {

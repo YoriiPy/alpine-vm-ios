@@ -43,73 +43,11 @@ struct DisplayView: View {
         GeometryReader { geo in
             ZStack {
                 Color.black
-                if vnc.connected {
-                    // Metal presentation: GPU scaling, no CGImage
-                    // copy and no SwiftUI redraw per frame.
-                    MetalDisplayView(vnc: vnc,
-                                     integerScaling: vm.config.integerScaling && !fullscreen,
-                                     fillScreen: fullscreen)
-                        .frame(width: geo.size.width, height: geo.size.height)
-                        .gesture(dragGesture(in: geo.size))
-                        .onTapGesture { keyboardFocused = true }
-                } else {
-                    VStack(spacing: 12) {
-                        ProgressView()
-                        Text(vnc.connected
-                             ? "Экран подключается…"
-                             : "Графический Linux загружается…\nПервый запуск: установи XFCE командой из быстрых команд под экраном.")
-                            .multilineTextAlignment(.center)
-                            .foregroundStyle(.secondary)
-                            .font(.footnote)
-                            .padding(.horizontal)
-                    }
-                }
-                VStack {
-                    if !fullscreen || chromeVisible {
-                        HStack {
-                            if fullscreen {
-                                Button {
-                                    fullscreen = false
-                                } label: {
-                                    Image(systemName: "arrow.down.right.and.arrow.up.left")
-                                        .padding(10)
-                                }
-                                .liquidGlassInteractive(cornerRadius: 20)
-                                .padding(8)
-                            }
-                            Spacer()
-                            quickMenuButton
-                        }
-                    }
-                    Spacer()
-                    if gamepadMode && vnc.connected {
-                        gamepadOverlay
-                    }
-                    if !fullscreen || chromeVisible {
-                        keyRow
-                    }
-                }
-                if fullscreen && !chromeVisible && !showQuickMenu {
-                    // Top-edge swipe (or tap on the edge strip)
-                    // brings the chrome back. System gestures are
-                    // deferred on the top edge in ContentView, so
-                    // the first swipe is ours, the second is iOS's
-                    // (Notification Centre / home) — never trapped.
-                    VStack {
-                        Color.clear
-                            .frame(height: 28)
-                            .contentShape(Rectangle())
-                            .onTapGesture { showChrome() }
-                            .gesture(
-                                DragGesture(minimumDistance: 12)
-                                    .onEnded { value in
-                                        if value.translation.height > 20 {
-                                            showChrome()
-                                        }
-                                    })
-                        Spacer()
-                    }
-                }
+                screenLayer(geo)
+                chromeLayer
+                edgeStrip
+                focusExit
+                keyboardField
                 if let pos = dragIndicator {
                     Circle()
                         .fill(Color.blue.opacity(0.5))
@@ -124,49 +62,6 @@ struct DisplayView: View {
                     .allowsHitTesting(false)
                     .onAppear {
                         mouseModeRaw = vm.config.mouseMode.rawValue
-                    }
-                if focusMode && !fullscreen {
-                    VStack {
-                        HStack {
-                            Button {
-                                focusMode = false
-                            } label: {
-                                Image(systemName: "arrow.down.right.and.arrow.up.left")
-                                    .padding(10)
-                            }
-                            .liquidGlassInteractive(cornerRadius: 20)
-                            .padding(8)
-                            Spacer()
-                        }
-                        Spacer()
-                    }
-                }
-                // Invisible field that captures keyboard input.
-                TextField("", text: $keyboardText)
-                    .focused($keyboardFocused)
-                    .opacity(0.01)
-                    .frame(width: 1, height: 1)
-                    .autocorrectionDisabled()
-                    .textInputAutocapitalization(.never)
-                    .onChange(of: keyboardText) { old, new in
-                        if suppressKeyboardChange {
-                            suppressKeyboardChange = false
-                            return
-                        }
-                        if new.count > old.count {
-                            vnc.typeText(String(new.dropFirst(old.count)))
-                        } else if new.count < old.count {
-                            vnc.key(0xff08, down: true)   // BackSpace
-                            vnc.key(0xff08, down: false)
-                        }
-                        if new.count > 64 {
-                            suppressKeyboardChange = true
-                            keyboardText = ""
-                        }
-                    }
-                    .onSubmit {
-                        vnc.key(0xff0d, down: true)       // Return
-                        vnc.key(0xff0d, down: false)
                     }
             }
             .onAppear {
@@ -202,6 +97,126 @@ struct DisplayView: View {
         }
     }
 
+
+    private var loadingText: String { "Графический Linux загружается…\nПервый запуск: установи XFCE командой из быстрых команд под экраном." }
+    @ViewBuilder private func screenLayer(_ geo: GeometryProxy) -> some View {
+    if vnc.connected {
+        // Metal presentation: GPU scaling, no CGImage
+        // copy and no SwiftUI redraw per frame.
+        MetalDisplayView(vnc: vnc,
+                         integerScaling: vm.config.integerScaling && !fullscreen,
+                         fillScreen: fullscreen)
+            .frame(width: geo.size.width, height: geo.size.height)
+            .gesture(dragGesture(in: geo.size))
+            .onTapGesture { keyboardFocused = true }
+    } else {
+        VStack(spacing: 12) {
+            ProgressView()
+            Text(loadingText)
+                .multilineTextAlignment(.center)
+                .foregroundStyle(.secondary)
+                .font(.footnote)
+                .padding(.horizontal)
+        }
+    }
+    }
+    @ViewBuilder private var chromeLayer: some View {
+    VStack {
+        if !fullscreen || chromeVisible {
+            HStack {
+                if fullscreen {
+                    Button {
+                        fullscreen = false
+                    } label: {
+                        Image(systemName: "arrow.down.right.and.arrow.up.left")
+                            .padding(10)
+                    }
+                    .liquidGlassInteractive(cornerRadius: 20)
+                    .padding(8)
+                }
+                Spacer()
+                quickMenuButton
+            }
+        }
+        Spacer()
+        if gamepadMode && vnc.connected {
+            gamepadOverlay
+        }
+        if !fullscreen || chromeVisible {
+            keyRow
+        }
+    }
+    }
+    @ViewBuilder private var edgeStrip: some View {
+    if fullscreen && !chromeVisible && !showQuickMenu {
+        // Top-edge swipe (or tap on the edge strip)
+        // brings the chrome back. System gestures are
+        // deferred on the top edge in ContentView, so
+        // the first swipe is ours, the second is iOS's
+        // (Notification Centre / home) — never trapped.
+        VStack {
+            Color.clear
+                .frame(height: 28)
+                .contentShape(Rectangle())
+                .onTapGesture { showChrome() }
+                .gesture(
+                    DragGesture(minimumDistance: 12)
+                        .onEnded { value in
+                            if value.translation.height > 20 {
+                                showChrome()
+                            }
+                        })
+            Spacer()
+        }
+    }
+    }
+    @ViewBuilder private var focusExit: some View {
+    if focusMode && !fullscreen {
+        VStack {
+            HStack {
+                Button {
+                    focusMode = false
+                } label: {
+                    Image(systemName: "arrow.down.right.and.arrow.up.left")
+                        .padding(10)
+                }
+                .liquidGlassInteractive(cornerRadius: 20)
+                .padding(8)
+                Spacer()
+            }
+            Spacer()
+        }
+    }
+    }
+    @ViewBuilder private var keyboardField: some View {
+    // Invisible field that captures keyboard input.
+    TextField("", text: $keyboardText)
+        .focused($keyboardFocused)
+        .opacity(0.01)
+        .frame(width: 1, height: 1)
+        .autocorrectionDisabled()
+        .textInputAutocapitalization(.never)
+        .onChange(of: keyboardText) { old, new in
+            if suppressKeyboardChange {
+                suppressKeyboardChange = false
+                return
+            }
+            if new.count > old.count {
+                vnc.typeText(String(new.dropFirst(old.count)))
+            } else if new.count < old.count {
+                vnc.key(0xff08, down: true)   // BackSpace
+                vnc.key(0xff08, down: false)
+            }
+            if new.count > 64 {
+                suppressKeyboardChange = true
+                keyboardText = ""
+            }
+        }
+        .onSubmit {
+            vnc.key(0xff0d, down: true)       // Return
+            vnc.key(0xff0d, down: false)
+        }
+    }
     private func showChrome() {
         chromeVisible = true
         chromeHideTask?.cancel()

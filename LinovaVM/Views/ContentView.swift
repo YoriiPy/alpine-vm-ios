@@ -18,27 +18,7 @@ struct ContentView: View {
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 0) {
-                if !focusMode && !fullscreen {
-                    statusBar
-                    TipView(QuickMenuTip())
-                        .padding(.horizontal, 8)
-                }
-                DisplayView(vm: vm, vnc: vm.vnc, focusMode: $focusMode,
-                            fullscreen: $fullscreen)
-                    .frame(maxHeight: .infinity)
-                    .ignoresSafeArea(fullscreen ? .all : [], edges: .all)
-                if !focusMode && !fullscreen {
-                    TerminalView(store: vm.consoleStore)
-                        .frame(height: 140)
-                    if vm.state == .downloading {
-                        ProgressView(value: vm.downloadProgress)
-                            .padding(.horizontal)
-                    }
-                    quickCommands
-                    inputBar
-                }
-            }
+            mainColumn
             .background(Color.black)
             .navigationTitle(focusMode || fullscreen ? "" : "LinovaVM")
             .toolbar(focusMode || fullscreen ? .hidden : .automatic, for: .navigationBar)
@@ -50,51 +30,7 @@ struct ContentView: View {
             .persistentSystemOverlays(fullscreen ? .hidden : .automatic)
             .defersSystemGestures(on: fullscreen ? .top : [])
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button {
-                        Task { await vm.start() }
-                    } label: {
-                        Label("Запуск", systemImage: "play.fill")
-                    }
-                    .disabled(vm.state == .running || vm.state == .booting || vm.state == .downloading)
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    HStack {
-                        Button {
-                            vm.stop()
-                        } label: {
-                            Label("Стоп", systemImage: "stop.fill")
-                        }
-                        .disabled(vm.state != .running)
-                        Button {
-                            showInbox = true
-                        } label: {
-                            Label("Инбокс", systemImage: "tray.and.arrow.down")
-                        }
-                        Button {
-                            showLessons = true
-                        } label: {
-                            Label("Уроки", systemImage: "graduationcap")
-                        }
-                        Button {
-                            showMedia = true
-                        } label: {
-                            Label("Медиа", systemImage: "film.stack")
-                        }
-                        Button {
-                            showPalette = true
-                        } label: {
-                            Label("Команды", systemImage: "magnifyingglass")
-                        }
-                        Button {
-                            showSettings = true
-                        } label: {
-                            Label("Настройки", systemImage: "gearshape")
-                        }
-                    }
-                }
-            }
+            .toolbar { toolbarItems }
             .sheet(isPresented: $showOnboarding) {
                 OnboardingView(shown: $showOnboarding)
                     .environmentObject(vm)
@@ -135,6 +71,75 @@ struct ContentView: View {
         }
     }
 
+
+    @ViewBuilder private var mainColumn: some View {
+VStack(spacing: 0) {
+    if !focusMode && !fullscreen {
+        statusBar
+        TipView(QuickMenuTip())
+            .padding(.horizontal, 8)
+    }
+    DisplayView(vm: vm, vnc: vm.vnc, focusMode: $focusMode,
+                fullscreen: $fullscreen)
+        .frame(maxHeight: .infinity)
+        .ignoresSafeArea(fullscreen ? .all : [], edges: .all)
+    if !focusMode && !fullscreen {
+        TerminalView(store: vm.consoleStore)
+            .frame(height: 140)
+        if vm.state == .downloading {
+            ProgressView(value: vm.downloadProgress)
+                .padding(.horizontal)
+        }
+        quickCommands
+        inputBar
+    }
+}
+    }
+    @ToolbarContentBuilder private var toolbarItems: some ToolbarContent {
+    ToolbarItem(placement: .topBarLeading) {
+        Button {
+            Task { await vm.start() }
+        } label: {
+            Label("Запуск", systemImage: "play.fill")
+        }
+        .disabled(vm.state == .running || vm.state == .booting || vm.state == .downloading)
+    }
+    ToolbarItem(placement: .topBarTrailing) {
+        HStack {
+            Button {
+                vm.stop()
+            } label: {
+                Label("Стоп", systemImage: "stop.fill")
+            }
+            .disabled(vm.state != .running)
+            Button {
+                showInbox = true
+            } label: {
+                Label("Инбокс", systemImage: "tray.and.arrow.down")
+            }
+            Button {
+                showLessons = true
+            } label: {
+                Label("Уроки", systemImage: "graduationcap")
+            }
+            Button {
+                showMedia = true
+            } label: {
+                Label("Медиа", systemImage: "film.stack")
+            }
+            Button {
+                showPalette = true
+            } label: {
+                Label("Команды", systemImage: "magnifyingglass")
+            }
+            Button {
+                showSettings = true
+            } label: {
+                Label("Настройки", systemImage: "gearshape")
+            }
+        }
+    }
+    }
     private var statusBar: some View {
         HStack {
             Circle()
