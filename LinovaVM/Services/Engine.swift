@@ -119,7 +119,34 @@ final class Engine {
             let stage = "qemu_init engine=\(JITManager.engineKind) debuggerNow=\(JITManager.isDebuggerAttachedNow) sound=\(config.soundEnabled) gpu=\(config.graphicsMode.rawValue) cores=\(config.effectiveCores) ramMB=\(config.memoryMB)"
             UserDefaults.standard.set(stage, forKey: "vmLaunchStage")
             UserDefaults.standard.set(true, forKey: "vmWasRunning")
+            // Flush now: UserDefaults writes are async, and a
+            // crash in qemu_init would take the unsynced marker
+            // with it — next launch must show the reason.
+            UserDefaults.standard.synchronize()
             Stability.journalNow("launch stage: \(stage)")
+            // Final JIT gate in the engine thread, right before
+            // qemu_init: the controller gate ran earlier, and a
+            // debugger that detached since (snapshot/preflight
+            // delay, LocalDevVPN toggled) must produce a clear
+            // error here, never a TXM brk crash. Without JIT
+            // the source engine cannot run on iOS 26/27 at all,
+            // so there is no slow mode to fall back to — pause
+            // with instructions instead of dying.
+            if #available(iOS 26.0, *),
+               JITManager.engineKind != "extract",
+               !JITManager.isDebuggerAttachedNow {
+                UserDefaults.standard.set(false, forKey: "vmWasRunning")
+                UserDefaults.standard.removeObject(forKey: "vmLaunchStage")
+                UserDefaults.standard.synchronize()
+                Stability.journalNow("qemu_init blocked: no debugger attached")
+                self?.onError?("JIT не подключён — запуск остановлен, чтобы приложение не вылетело. Включи LocalDevVPN + StikDebug (legacy.js) и нажми «Продолжить».")
+                cArgs.forEach { free($0) }
+                cEnv.forEach { free($0) }
+                self?.running = false
+                self?.hasRun = false
+                self?.onExit?()
+                return
+            }
             let rc = qemu_init(Int32(args.count), &cArgs, &cEnv)
             Stability.journalNow("qemu_init rc=\(rc)")
             if rc == 0 {
@@ -201,6 +228,20 @@ final class Engine {
     /// no-JIT or the TCI extract engine: single-thread TCG,
     /// less heat and no pointless host threads.
     static func accelArg(_ config: VMConfig) -> String {
+        // iOS 26/27 TXM + legacy.js: the code-cache region is
+        // prepared through the debugger breakpoint protocol.
+        // MTTCG vCPU threads racing into first translation
+        // while that region is being prepared is the prime
+        // suspect for the crash right after engine start
+        // (before the first VNC frame) on iPhone 16. Single-
+        // thread TCG until a first frame is proven on device;
+        // tb-size capped at 128 MB so the debugger prepares
+        // a small region fast instead of timing out on 512 MB.
+        if #available(iOS 26.0, *),
+           JITManager.engineKind != "extract" {
+            let tb = min(config.effectiveTBSizeMB, 128)
+            return "tcg,thread=single,tb-size=\(tb)"
+        }
         let multi = config.effectiveCores > 1 && JITManager.isAvailable
         return "tcg,thread=\(multi ? "multi" : "single"),tb-size=\(config.effectiveTBSizeMB)"
     }

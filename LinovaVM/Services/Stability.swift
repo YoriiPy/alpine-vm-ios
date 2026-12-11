@@ -46,6 +46,7 @@ enum Stability {
                 try? fh.seek(toOffset: 0)
             }
             try? fh.write(contentsOf: Data(line.utf8))
+            try? fh.synchronize()
         } else {
             try? line.write(to: url, atomically: true, encoding: .utf8)
         }

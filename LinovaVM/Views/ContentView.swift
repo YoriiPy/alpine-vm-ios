@@ -100,7 +100,8 @@ VStack(spacing: 0) {
         Button {
             Task { await vm.start() }
         } label: {
-            Label("Запуск", systemImage: "play.fill")
+            Label(vm.state == .waitingJIT ? "Продолжить" : "Запуск",
+                  systemImage: "play.fill")
         }
         .disabled(vm.state == .running || vm.state == .booting || vm.state == .downloading)
     }
@@ -150,6 +151,7 @@ VStack(spacing: 0) {
         switch vm.state {
         case .stopped: return "Остановлена"
         case .error: return "Ошибка"
+        case .waitingJIT: return "Ожидание JIT · образ готов"
         case .downloading: return "Скачивание образа · \(pct)%"
         case .booting: return "Запуск Linux · \(pct)%"
         case .running:

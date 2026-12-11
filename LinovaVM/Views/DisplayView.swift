@@ -541,6 +541,7 @@ struct LoadingOverlayView: View {
     private var isDownloading: Bool { vm.state == .downloading }
     private var isBooting: Bool {
         vm.state == .booting || vm.state == .running
+            || vm.state == .waitingJIT
     }
     private var percent: Int {
         let value: Double = isDownloading
@@ -607,6 +608,17 @@ struct LoadingOverlayView: View {
                                      ? Color.orange : Color.primary)
                     .font(.footnote)
                     .padding(.horizontal)
+                if vm.state == .waitingJIT {
+                    Button {
+                        Task { await vm.start() }
+                    } label: {
+                        Text("JIT включён — продолжить")
+                            .font(.headline)
+                            .padding(.horizontal, 20)
+                            .padding(.vertical, 10)
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
                 if !JITManager.isAvailable {
                     DisclosureGroup(isExpanded: $showJITHelp) {
                         Text(JITManager.statusText)

@@ -31,6 +31,7 @@ final class VMController: ObservableObject {
     private var bootMilestoneTotal = 7
     private var bootConsoleTail = ""
     @Published var lastError: String = ""
+    private var jitWaitTimer: Timer?
     @Published var bootStartedAt: Date?
     @Published var config = VMConfig() {
         didSet {
@@ -310,14 +311,20 @@ final class VMController: ObservableObject {
         // a second tap / App Intent could interleave a second
         // start. imageBusy: never download the same pack twice
         // into the same files from install + start.
-        guard state == .stopped || state == .error,
+        guard state == .stopped || state == .error
+              || state == .waitingJIT,
               !startInProgress, !imageBusy else { return }
+        let continuingAfterJITWait = state == .waitingJIT
+        jitWaitTimer?.invalidate()
+        jitWaitTimer = nil
         startInProgress = true
         defer { startInProgress = false }
         engineFailed = false
         config.sanitize()
-        resetBootProgress()
-        downloadProgress = 0
+        if !continuingAfterJITWait {
+            resetBootProgress()
+            downloadProgress = 0
+        }
         lastError = ""
         bootStartedAt = Date()
         // No JIT gate before download: LocalDevVPN (needed for
@@ -358,11 +365,19 @@ final class VMController: ObservableObject {
         if (JITManager.engineKind == "source" || JITManager.engineKind == "gpu"),
            #available(iOS 26.0, *),
            !JITManager.isDebuggerAttachedNow {
-            lastError = "JIT не подключён — запуск остановлен, чтобы приложение не вылетело. Образ уже скачан."
-            bootStatus = lastError
-            append("Запуск остановлен: нужен StikDebug + legacy.js, отладчик сейчас не подключён. Образ уже скачан, повторно качать не надо.\n")
-            Stability.journalNow("launch blocked by JIT gate, engine=\(JITManager.engineKind)")
-            state = .error
+            // Not an error and not a crash: pause here. The
+            // image is already downloaded (that part works
+            // without LocalDevVPN); the user can now turn
+            // LocalDevVPN + StikDebug/legacy.js on and press
+            // Continue — or we notice the debugger ourselves
+            // and continue automatically. No app restart, no
+            // re-download.
+            lastError = ""
+            bootStatus = "Образ готов. Включи LocalDevVPN и StikDebug (legacy.js), затем нажми «Продолжить» — перезапуск и повторная загрузка не нужны."
+            append("Пауза перед запуском: образ скачан, жду JIT. Включи LocalDevVPN + StikDebug legacy.js и нажми «Продолжить».\n")
+            Stability.journalNow("waiting for JIT, engine=\(JITManager.engineKind)")
+            state = .waitingJIT
+            startJITWaitPoll()
             return
         }
         if config.autoSnapshotMode == .onStart
@@ -437,6 +452,29 @@ final class VMController: ObservableObject {
             bootStatus = lastError
             append("Ошибка запуска: \(error.localizedDescription)\n")
             state = .error
+        }
+    }
+
+    /// While waiting for JIT, poll the debugger gate every
+    /// 2 s and continue the same launch automatically once
+    /// StikDebug attaches — JIT can be enabled at any moment
+    /// after the download, no restart, no re-download. The
+    /// Continue button does the same check immediately.
+    private func startJITWaitPoll() {
+        jitWaitTimer?.invalidate()
+        jitWaitTimer = Timer.scheduledTimer(
+            withTimeInterval: 2, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.state == .waitingJIT else {
+                    self?.jitWaitTimer?.invalidate()
+                    self?.jitWaitTimer = nil
+                    return
+                }
+                if JITManager.isDebuggerAttachedNow {
+                    self.append("JIT подключён — продолжаю запуск.\n")
+                    await self.start()
+                }
+            }
         }
     }
 

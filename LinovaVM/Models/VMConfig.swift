@@ -428,6 +428,7 @@ enum VMState: String {
     case booting = "Загрузка"
     case running = "Работает"
     case error = "Ошибка"
+    case waitingJIT = "Ожидание JIT"
 }
 
 /// Snapshot slot (STEAL top-5, no-name VM apps): preview thumbnail,
