@@ -157,6 +157,48 @@ uint64_t core_audio_dropped(const CoreAudioRing *r);
 void core_audio_decay(CoreAudioRing *r, size_t step_frames,
                       size_t floor_frames);
 
+// ---- Predictive frame pacing ------------------------------------------
+// When the guest renders faster than the presentation cap (30 FPS
+// cap, 60 FPS guest), requesting the next incremental update the
+// instant a frame lands makes QEMU encode and us blit frames that
+// publish-coalescing then throws away: wasted CPU on both sides,
+// and the frame that does get shown is the oldest of the burst.
+// Instead, delay the request so the next frame *arrives* at the
+// next publish slot: request_time = last_publish + interval -
+// transfer_estimate. The estimate is an EMA (alpha 1/4) of the
+// measured receive+blit time of past frames (header byte to last
+// rect; idle waiting for the guest to dirty something is NOT in
+// the sample, so a quiet desktop does not inflate it).
+// Safety rails, all returning delay 0 (= request immediately, the
+// old behaviour): no samples yet, transfer already fills the
+// interval (guest slower than cap), slot already reached. The
+// delay is hard-capped at 40 ms so a 5 FPS idle cap can never
+// add more than that to input latency on wake.
+typedef struct {
+    uint64_t ema_transfer_ns;
+    uint64_t ema_gap_ns;       // inter-arrival EMA: guest rate
+    uint64_t last_arrival_ns;
+    int32_t samples;
+} CorePacer;
+
+CorePacer core_pacer_make(void);
+// Feed one frame's receive+blit duration and its arrival time.
+// Transfer samples are clamped to 50 ms: a scheduler stall is
+// not transfer time and must not poison the estimate. The
+// inter-arrival gap EMA is the latency guard: pacing only
+// engages while the guest demonstrably outruns the cap
+// (gap < 80% of interval). At guest rate ~= cap, or on a quiet
+// desktop, delaying the request could only add input latency,
+// so the pacer stays out of the way.
+void core_pacer_observe(CorePacer *p, uint64_t transfer_ns,
+                        uint64_t arrival_ns);
+// Nanoseconds to wait before sending the next incremental-update
+// request, given now, the last publish time and the cap interval
+// (all monotonic ns; interval 0 = uncapped, always 0).
+uint64_t core_pacer_delay_ns(const CorePacer *p, uint64_t now_ns,
+                             uint64_t last_publish_ns,
+                             uint64_t interval_ns);
+
 #ifdef __cplusplus
 }
 #endif

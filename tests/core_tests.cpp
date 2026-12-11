@@ -291,6 +291,59 @@ void test_audio_ring() {
     core_audio_destroy(nullptr);
 }
 
+void test_pacer() {
+    const uint64_t MS = 1'000'000;
+    CorePacer p = core_pacer_make();
+    // No samples: immediate request (old behaviour).
+    assert(core_pacer_delay_ns(&p, 0, 0, 33 * MS) == 0);
+    assert(core_pacer_delay_ns(nullptr, 0, 0, 33 * MS) == 0);
+    core_pacer_observe(nullptr, 5 * MS, 0);  // NULL-safe
+    // Guest at 60 FPS (gap ~17 ms), cap 30 (33 ms), transfer
+    // 4 ms: published at t=100, request waits until
+    // slot(133) - transfer(4) = 129, i.e. 29 ms.
+    core_pacer_observe(&p, 4 * MS, 83 * MS);
+    core_pacer_observe(&p, 4 * MS, 100 * MS);
+    assert(core_pacer_delay_ns(&p, 100 * MS, 100 * MS, 33 * MS)
+           == 29 * MS);
+    // Already at/past request time: no delay.
+    assert(core_pacer_delay_ns(&p, 129 * MS, 100 * MS, 33 * MS) == 0);
+    assert(core_pacer_delay_ns(&p, 200 * MS, 100 * MS, 33 * MS) == 0);
+    // Uncapped: never delay.
+    assert(core_pacer_delay_ns(&p, 100 * MS, 100 * MS, 0) == 0);
+    // Latency guard: guest rate ~= cap (gap 33 ms, cap 33 ms)
+    // must NOT pace — delaying could only add input latency.
+    CorePacer same = core_pacer_make();
+    core_pacer_observe(&same, 4 * MS, 67 * MS);
+    core_pacer_observe(&same, 4 * MS, 100 * MS);
+    assert(core_pacer_delay_ns(&same, 100 * MS, 100 * MS, 33 * MS)
+           == 0);
+    // Quiet desktop (gap 500 ms clamped to 200): no pacing.
+    CorePacer quiet = core_pacer_make();
+    core_pacer_observe(&quiet, 4 * MS, 0);
+    core_pacer_observe(&quiet, 4 * MS, 500 * MS);
+    assert(core_pacer_delay_ns(&quiet, 500 * MS, 500 * MS, 33 * MS)
+           == 0);
+    // Transfer fills the interval (guest slower than cap): 0.
+    CorePacer slow = core_pacer_make();
+    core_pacer_observe(&slow, 40 * MS, 83 * MS);
+    core_pacer_observe(&slow, 40 * MS, 100 * MS);
+    assert(core_pacer_delay_ns(&slow, 100 * MS, 100 * MS, 33 * MS)
+           == 0);
+    // Idle 5 FPS cap with a fast guest: delay hard-capped at
+    // 40 ms, so wake-up latency never grows by the interval.
+    assert(core_pacer_delay_ns(&p, 100 * MS, 100 * MS, 200 * MS)
+           == 40 * MS);
+    // EMA alpha 1/4 and 50 ms sample clamp: one 500 ms stall
+    // moves a 4 ms estimate to 4 + (50-4)/4 = 15.5 ms, not 128.
+    core_pacer_observe(&p, 500 * MS, 117 * MS);
+    assert(p.ema_transfer_ns == 15'500'000);
+    // Steady samples converge back down.
+    for (int i = 0; i < 40; i++)
+        core_pacer_observe(&p, 4 * MS, (134 + i * 17) * MS);
+    assert(p.ema_transfer_ns >= 4 * MS
+           && p.ema_transfer_ns < 5 * MS);
+}
+
 }  // namespace
 
 int main() {
@@ -309,6 +362,7 @@ int main() {
     test_ring_and_msgs();
     test_copy_rect_overlap();
     test_audio_ring();
+    test_pacer();
     std::printf("core_tests: all passed\n");
     return 0;
 }

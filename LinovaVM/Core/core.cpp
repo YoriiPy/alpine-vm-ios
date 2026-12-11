@@ -619,4 +619,59 @@ void core_audio_decay(CoreAudioRing *r, size_t step_frames,
     }
 }
 
+
+CorePacer core_pacer_make(void) {
+    CorePacer p;
+    p.ema_transfer_ns = 0;
+    p.ema_gap_ns = 0;
+    p.last_arrival_ns = 0;
+    p.samples = 0;
+    return p;
+}
+
+static uint64_t ema_quarter(uint64_t ema, uint64_t sample) {
+    return sample >= ema ? ema + (sample - ema) / 4
+                         : ema - (ema - sample) / 4;
+}
+
+void core_pacer_observe(CorePacer *p, uint64_t transfer_ns,
+                        uint64_t arrival_ns) {
+    if (!p) return;
+    const uint64_t kMaxSampleNs = 50'000'000;
+    if (transfer_ns > kMaxSampleNs) transfer_ns = kMaxSampleNs;
+    if (p->samples == 0) {
+        p->ema_transfer_ns = transfer_ns;
+    } else {
+        p->ema_transfer_ns =
+            ema_quarter(p->ema_transfer_ns, transfer_ns);
+        if (arrival_ns > p->last_arrival_ns) {
+            uint64_t gap = arrival_ns - p->last_arrival_ns;
+            const uint64_t kMaxGapNs = 200'000'000;
+            if (gap > kMaxGapNs) gap = kMaxGapNs;
+            p->ema_gap_ns = p->ema_gap_ns == 0
+                ? gap
+                : ema_quarter(p->ema_gap_ns, gap);
+        }
+    }
+    p->last_arrival_ns = arrival_ns;
+    if (p->samples < 1000000) p->samples++;
+}
+
+uint64_t core_pacer_delay_ns(const CorePacer *p, uint64_t now_ns,
+                             uint64_t last_publish_ns,
+                             uint64_t interval_ns) {
+    if (!p || p->samples < 2 || interval_ns == 0) return 0;
+    // Latency guard: only pace a guest that outruns the cap.
+    if (p->ema_gap_ns == 0
+        || p->ema_gap_ns >= interval_ns * 4 / 5) return 0;
+    if (p->ema_transfer_ns >= interval_ns) return 0;
+    const uint64_t slot_ns = last_publish_ns + interval_ns;
+    if (slot_ns <= p->ema_transfer_ns) return 0;
+    const uint64_t request_ns = slot_ns - p->ema_transfer_ns;
+    if (request_ns <= now_ns) return 0;
+    const uint64_t delay = request_ns - now_ns;
+    const uint64_t kMaxDelayNs = 40'000'000;
+    return delay > kMaxDelayNs ? kMaxDelayNs : delay;
+}
+
 }  // extern "C"

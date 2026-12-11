@@ -96,6 +96,13 @@ final class VNCClient: ObservableObject {
     /// Measured presentation rate (BOOST: honest FPS for the
     /// governor/HUD instead of a guessed number).
     private var fpsMeter = core_fps_make()
+    /// Predictive pacing (BOOST): delay the next update request
+    /// so the frame arrives at the publish slot instead of being
+    /// encoded/blitted early and coalesced away. Touched only by
+    /// the message-loop thread; lastPublishNs is written under
+    /// publishLock in publishFrame and read under it here.
+    private var pacer = core_pacer_make()
+    private var lastPublishNs: UInt64 = 0
     private(set) var measuredFPS: Double = 0
     private let lock = NSLock()
     private let sendLock = NSLock()
@@ -382,6 +389,10 @@ final class VNCClient: ObservableObject {
             guard let header = recvExact(socketFD, 1) else { return }
             switch header[0] {
             case 0: // FramebufferUpdate
+                // Transfer sample starts at the header: idle time
+                // waiting for the guest to dirty a rect is not
+                // transfer time and must not inflate the EMA.
+                let recvStartNs = core_now_ns()
                 guard let rest = recvExact(socketFD, 3) else { return }
                 let rects = Int(rest[1]) << 8 | Int(rest[2])
                 for _ in 0..<rects {
@@ -445,7 +456,29 @@ final class VNCClient: ObservableObject {
                     guard recvInto(socketFD, &scratch, count: needed) else { return }
                     blit(scratch, x: x, y: y, w: w, h: h)
                 }
+                let arrivalNs = core_now_ns()
+                core_pacer_observe(&pacer,
+                                   arrivalNs &- recvStartNs,
+                                   arrivalNs)
                 publishFrame()
+                // Predictive pacing: if the guest outruns the
+                // presentation cap, hold the request so the next
+                // frame lands on the publish slot (core caps the
+                // hold at 40 ms; 0 = old immediate behaviour).
+                // Sleeping on this dedicated thread is safe: the
+                // only server messages that can wait are bell /
+                // cut-text, and disconnect shutdown still wakes
+                // the following recv.
+                publishLock.lock()
+                let lastPub = lastPublishNs
+                publishLock.unlock()
+                let delayNs = core_pacer_delay_ns(
+                    &pacer, core_now_ns(), lastPub,
+                    UInt64(minPublishInterval * 1_000_000_000))
+                if delayNs > 0 {
+                    Thread.sleep(forTimeInterval:
+                        Double(delayNs) / 1_000_000_000)
+                }
                 requestUpdate(socketFD, incremental: true)
             case 1: // SetColourMapEntries — skip
                 guard let rest = recvExact(socketFD, 5) else { return }
@@ -561,6 +594,7 @@ final class VNCClient: ObservableObject {
         lastPublish = now
         frameDirty = false
         let nowNs = core_now_ns()
+        lastPublishNs = nowNs
         core_fps_push(&fpsMeter, nowNs)
         measuredFPS = core_fps_value(&fpsMeter, nowNs)
         frameVersion &+= 1
