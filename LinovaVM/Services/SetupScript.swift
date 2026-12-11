@@ -66,7 +66,7 @@ enum SetupScript {
         // frame is guest CPU + VNC pixels. Plain window dragging
         // is dramatically cheaper under TCG.
         "mkdir -p /home/gasan/.config/xfce4/xfconf/xfce-perchannel-xml",
-        "printf '%s' '<?xml version="1.0" encoding="UTF-8"?><channel name="xfwm4" version="1.0"><property name="general" type="empty"><property name="use_compositing" type="bool" value="false"/></property></channel>' > /home/gasan/.config/xfce4/xfconf/xfce-perchannel-xml/xfwm4.xml",
+        "printf '%s' '<?xml version=\"1.0\" encoding=\"UTF-8\"?><channel name=\"xfwm4\" version=\"1.0\"><property name=\"general\" type=\"empty\"><property name=\"use_compositing\" type=\"bool\" value=\"false\"/></property></channel>' > /home/gasan/.config/xfce4/xfconf/xfce-perchannel-xml/xfwm4.xml",
         "chown -R gasan:gasan /home/gasan/.config",
         // Graphics env: no vsync blocking in Mesa (the VNC frame
         // pacing already limits presentation; a guest-side vblank
