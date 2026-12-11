@@ -35,7 +35,11 @@ final class VMController: ObservableObject {
                 config.profile = .custom
                 normalizingConfig = false
             }
-            vnc.clipboardEnabled = config.clipboardSync
+            if let data = UserDefaults.standard.data(forKey: guestShortcutsKey),
+           let saved = try? JSONDecoder().decode([GuestShortcut].self, from: data) {
+            guestShortcuts = saved.filter { $0.isValid }
+        }
+        vnc.clipboardEnabled = config.clipboardSync
             if !config.idleSaverEnabled, vnc.idleThrottled {
                 vnc.idleThrottled = false
                 applyGovernor()
@@ -48,6 +52,8 @@ final class VMController: ObservableObject {
     /// separately so applying a preset never destroys it.
     @Published var customProfile: VMConfig?
     @Published var snapshots: [Snapshot] = []
+    /// COMBO #12: user guest-app shortcuts (builtins are static).
+    @Published var guestShortcuts: [GuestShortcut] = []
     /// COMBO governor output, shown in UI so the FPS cap is never
     /// a mystery: "20 FPS · устройство горячее".
     @Published var governorText: String = ""
@@ -90,6 +96,7 @@ final class VMController: ObservableObject {
     private let configKey = "vmConfig"
     private let snapshotsKey = "snapshots"
     private let customProfileKey = "customProfile"
+    private let guestShortcutsKey = "guestShortcuts"
 
     init() {
         if let data = UserDefaults.standard.data(forKey: configKey),
@@ -625,6 +632,62 @@ final class VMController: ObservableObject {
             send(preset.warmupCommand)
         }
         send("LBU_BACKUPDIR=/media/vda1 lbu commit -d 2>/dev/null; echo [пресет установлен и сохранён]")
+    }
+
+    // MARK: - COMBO #12: guest app shortcuts x profiles
+
+    /// One tap: FPS cap applies live; the shortcut profile only
+    /// applies while stopped (guest RAM/cores cannot change on a
+    /// running VM), then the app launches in the guest desktop.
+    func launchShortcut(_ shortcut: GuestShortcut) {
+        var sc = shortcut
+        sc.sanitize()
+        guard sc.isValid else { return }
+        if state != .running, let profile = sc.profile {
+            var cfg = config
+            cfg.apply(profile)
+            config = cfg
+            append("[Ярлык «\(sc.name)»: профиль «\(profile.rawValue)» применён, запусти Linux и нажми ярлык ещё раз]\n")
+            return
+        }
+        guard state == .running else { return }
+        if sc.fpsLimit > 0 {
+            config.fpsLimit = sc.fpsLimit
+        }
+        usage.recordAction()
+        append("[Ярлык «\(sc.name)»]\n")
+        send("DISPLAY=:0 nohup " + sc.command + " >/dev/null 2>&1 &")
+    }
+
+    func addShortcut(name: String, command: String) {
+        var sc = GuestShortcut(name: name, command: command)
+        sc.sanitize()
+        guard sc.isValid, guestShortcuts.count < 50 else { return }
+        guestShortcuts.append(sc)
+        saveGuestShortcuts()
+    }
+
+    func deleteShortcut(_ shortcut: GuestShortcut) {
+        guestShortcuts.removeAll { $0.id == shortcut.id }
+        saveGuestShortcuts()
+    }
+
+    /// All shortcuts (builtins + user) as one small JSON file.
+    func exportShortcutsURL() -> URL? {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        guard let data = try? encoder.encode(
+            GuestShortcut.builtins + guestShortcuts) else { return nil }
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("linovavm-shortcuts.json")
+        try? data.write(to: url)
+        return url
+    }
+
+    private func saveGuestShortcuts() {
+        if let data = try? JSONEncoder().encode(guestShortcuts) {
+            UserDefaults.standard.set(data, forKey: guestShortcutsKey)
+        }
     }
 
     func sendControlC() {

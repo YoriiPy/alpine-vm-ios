@@ -20,6 +20,9 @@ struct SettingsView: View {
     @State private var showImporter = false
     @State private var importStatus = ""
     @State private var readiness: VMReadiness.Report?
+    @State private var showAddShortcut = false
+    @State private var shortcutName = ""
+    @State private var shortcutCommand = ""
 
     private func presetReceipt(_ r: PresetReceipt) -> String {
         let minutes: Int = JITManager.isAvailable ? r.minutesJIT : r.minutesNoJIT
@@ -483,6 +486,67 @@ struct SettingsView: View {
                 .foregroundStyle(.secondary)
         }
     }
+    @ViewBuilder private var section16: some View {
+        Section("Ярлыки приложений") {
+            ForEach(GuestShortcut.builtins) { sc in
+                shortcutRow(sc, deletable: false)
+            }
+            ForEach(vm.guestShortcuts) { sc in
+                shortcutRow(sc, deletable: true)
+            }
+            Button {
+                shortcutName = ""
+                shortcutCommand = ""
+                showAddShortcut = true
+            } label: {
+                Label("Свой ярлык", systemImage: "plus.circle")
+            }
+            if let url = vm.exportShortcutsURL() {
+                ShareLink(item: url) {
+                    Label("Экспорт ярлыков JSON",
+                          systemImage: "square.and.arrow.up")
+                }
+            }
+            Text("Один тап: лимит FPS ярлыка применяется сразу, приложение запускается в рабочем столе гостя. Профиль ярлыка применяется, только пока Linux остановлен: память и ядра работающей VM на лету не меняются. Приложение должно быть установлено пресетом или apk.")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        }
+    }
+    @ViewBuilder private func shortcutRow(_ sc: GuestShortcut,
+                                          deletable: Bool) -> some View {
+        HStack {
+            Button {
+                vm.launchShortcut(sc)
+                if vm.state == .running { dismiss() }
+            } label: {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(sc.name).foregroundStyle(.primary)
+                    Text(shortcutHint(sc))
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            Spacer()
+            if deletable {
+                Button(role: .destructive) {
+                    vm.deleteShortcut(sc)
+                } label: {
+                    Image(systemName: "trash")
+                }
+                .buttonStyle(.borderless)
+            }
+        }
+    }
+    private func shortcutHint(_ sc: GuestShortcut) -> String {
+        var parts: [String] = [sc.command]
+        if let profile = sc.profile {
+            parts.append(profile.rawValue)
+        }
+        if sc.fpsLimit > 0 {
+            parts.append(String(sc.fpsLimit) + " FPS")
+        }
+        return parts.joined(separator: " · ")
+    }
     @ViewBuilder private var presetButtons: some View {
         if let preset = pendingPreset {
             Button("Установить") {
@@ -530,6 +594,7 @@ struct SettingsView: View {
         section13
         section14
         section15
+        section16
     }
     @ViewBuilder private var formContent: some View {
         Form {
@@ -591,6 +656,18 @@ struct SettingsView: View {
     private func withAlerts<V: View>(_ v: V) -> some View {
         v.alert("Переименовать снапшот", isPresented: renameDialog) {
                 renameButtons
+            }
+            .alert("Свой ярлык", isPresented: $showAddShortcut) {
+                TextField("Название", text: $shortcutName)
+                TextField("Команда в госте, напр. firefox",
+                          text: $shortcutCommand)
+                Button("Сохранить") {
+                    vm.addShortcut(name: shortcutName,
+                                   command: shortcutCommand)
+                }
+                Button("Отмена", role: .cancel) {}
+            } message: {
+                Text("Команда одной строкой, запускается в рабочем столе гостя (DISPLAY=:0).")
             }
             .alert("Свой профиль", isPresented: $showSaveCustom) {
                 customButtons
