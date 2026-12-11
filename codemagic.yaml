@@ -1,0 +1,177 @@
+# Codemagic — второй CI параллельно GitHub Actions (.github/workflows/build-ipa.yml).
+# Те же шаги: движок (план А из исходников, фолбэк план Б из UTM SE),
+# XcodeGen, xcodebuild без подписи, упаковка IPA артефактом.
+#
+# Бесплатный тариф Codemagic: 500 минут Mac mini M2 в месяц на личном
+# аккаунте, 1 сборка одновременно, сброс 1-го числа. Сборка движка из
+# исходников долгая (десятки минут) — для быстрой проверки есть workflow
+# build-ipa-extract (готовые фреймворки из UTM SE).
+#
+# Нужен iOS 26 SDK (Liquid Glass glassEffect, рантайм-фолбэк iOS 17),
+# поэтому xcode: latest и проверка SDK в первом шаге: на старом Xcode
+# сборка упадёт сразу с понятной причиной, а не посреди компиляции.
+
+definitions:
+  env: &env
+    xcode: latest
+    vars:
+      ENGINE: source
+  scripts: &scripts
+    - name: Check Xcode and iOS SDK
+      script: |
+        xcodebuild -version
+        SDK=$(xcrun --sdk iphoneos --show-sdk-version)
+        echo "iPhoneOS SDK: $SDK"
+        case "$SDK" in
+          26.*|2[7-9].*|[3-9][0-9].*) ;;
+          *) echo "ERROR: нужен iOS 26 SDK для Liquid Glass, на раннере $SDK"; exit 1 ;;
+        esac
+    - name: Install build tools
+      script: |
+        brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
+        if [ ! -d Frameworks/qemu-aarch64-softmmu.framework ]; then
+          brew install bison pkg-config gettext glib-utils nasm make meson cmake || true
+          brew install llvm || true
+          python3 -m pip install --break-system-packages six pyparsing setuptools pyyaml distlib mako || \
+            python3 -m pip install six pyparsing setuptools pyyaml distlib mako
+        fi
+    - name: Build engine (plan A, fallback plan B)
+      script: |
+        # Кэш Codemagic не знает про изменения скриптов: сверяем штамп.
+        STAMP=$(cat scripts/build-engine.sh scripts/build-engine-gpu.sh scripts/fetch-engine.sh | shasum -a 256 | cut -d' ' -f1)
+        if [ -d Frameworks/qemu-aarch64-softmmu.framework ] && [ "$(cat Frameworks/.engine-stamp 2>/dev/null)" = "$ENGINE:$STAMP" ]; then
+          echo "Engine from cache ($ENGINE)"
+        else
+          rm -rf Frameworks
+          case "$ENGINE" in
+            extract)
+              bash scripts/fetch-engine.sh
+              ;;
+            gpu)
+              # Без молчаливого фолбэка: GPU-сборка, упавшая в extract,
+              # выглядела бы так же, но без ускорения (см. docs/GPU.md).
+              bash scripts/build-engine-gpu.sh
+              ;;
+            *)
+              if ! bash scripts/build-engine.sh; then
+                echo "WARNING: plan A failed, using extracted UTM SE engine (plan B)"
+                rm -rf Frameworks
+                bash scripts/fetch-engine.sh
+              fi
+              ;;
+          esac
+          echo "$ENGINE:$STAMP" > Frameworks/.engine-stamp
+        fi
+    - name: Verify engine dependencies
+      script: |
+        echo "Frameworks present:"
+        ls Frameworks
+        otool -L Frameworks/qemu-aarch64-softmmu.framework/qemu-aarch64-softmmu
+        python3 - <<'PYEOF'
+        import pathlib, re, subprocess, sys
+        fw_dir = pathlib.Path("Frameworks")
+        present = {p.name[:-len(".framework")] for p in fw_dir.glob("*.framework")}
+        missing = set()
+        for fw in sorted(present):
+            binary = fw_dir / f"{fw}.framework" / fw
+            out = subprocess.run(["otool", "-L", str(binary)],
+                                 capture_output=True, text=True).stdout
+            for dep in re.findall(r"@rpath/([^/]+)\.framework/", out):
+                if dep not in present:
+                    missing.add(dep)
+        if missing:
+            sys.exit(f"Missing @rpath frameworks: {sorted(missing)}")
+        print("All @rpath dependencies present:", len(present), "frameworks")
+        PYEOF
+    - name: Sync project.yml framework list with Frameworks/
+      script: |
+        python3 - <<'PYEOF'
+        import pathlib, re
+        present = sorted(p.name[:-len(".framework")]
+                         for p in pathlib.Path("Frameworks").glob("*.framework"))
+        deps = "\n".join(
+            f"      - framework: Frameworks/{fw}.framework\n"
+            f"        embed: true\n        codeSign: true"
+            for fw in present)
+        yml = pathlib.Path("project.yml").read_text()
+        yml = re.sub(r"(    dependencies:\n)(?:.*\n)*?(    info:)",
+                     lambda m: m.group(1) + deps + "\n" + m.group(2), yml, count=1)
+        pathlib.Path("project.yml").write_text(yml)
+        print("project.yml dependencies:", present)
+        PYEOF
+    - name: Generate Xcode project
+      script: xcodegen generate
+    - name: Build unsigned app
+      script: |
+        xcodebuild -project LinovaVM.xcodeproj \
+          -scheme LinovaVM \
+          -configuration Release \
+          -sdk iphoneos \
+          -derivedDataPath build \
+          CODE_SIGNING_ALLOWED=NO \
+          build
+    - name: Package IPA
+      script: |
+        APP=build/Build/Products/Release-iphoneos/LinovaVM.app
+        test -d "$APP" || { echo "ERROR: LinovaVM.app not produced"; find build -maxdepth 4; exit 1; }
+        test -d "$APP/Frameworks/qemu-aarch64-softmmu.framework" || { echo "ERROR: QEMU engine missing from app bundle"; ls "$APP"; exit 1; }
+        plutil -p "$APP/Info.plist" | head -30
+        mkdir -p Payload
+        cp -R "$APP" Payload/
+        zip -qry LinovaVM.ipa Payload
+        echo "IPA size:"
+        du -h LinovaVM.ipa
+        echo "Frameworks inside IPA:"
+        unzip -l LinovaVM.ipa | grep -o 'Frameworks/[^/]*\.framework' | sort -u
+
+workflows:
+  build-ipa:
+    name: Build IPA (engine from source, fallback extract)
+    instance_type: mac_mini_m2
+    max_build_duration: 120
+    environment:
+      <<: *env
+    cache:
+      cache_paths:
+        - $CM_BUILD_DIR/Frameworks
+    triggering:
+      events:
+        - push
+      branch_patterns:
+        - pattern: main
+          include: true
+          source: true
+      cancel_previous_builds: true
+    scripts: *scripts
+    artifacts:
+      - LinovaVM.ipa
+
+  build-ipa-extract:
+    name: Build IPA fast (engine from UTM SE)
+    instance_type: mac_mini_m2
+    max_build_duration: 120
+    environment:
+      xcode: latest
+      vars:
+        ENGINE: extract
+    cache:
+      cache_paths:
+        - $CM_BUILD_DIR/Frameworks
+    scripts: *scripts
+    artifacts:
+      - LinovaVM.ipa
+
+  build-ipa-gpu:
+    name: Build IPA GPU experimental (VirGL/Venus)
+    instance_type: mac_mini_m2
+    max_build_duration: 120
+    environment:
+      xcode: latest
+      vars:
+        ENGINE: gpu
+    cache:
+      cache_paths:
+        - $CM_BUILD_DIR/Frameworks
+    scripts: *scripts
+    artifacts:
+      - LinovaVM.ipa
