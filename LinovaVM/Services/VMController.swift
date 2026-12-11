@@ -13,6 +13,14 @@ final class VMController: ObservableObject {
     /// the terminal view observes it.
     let consoleStore = ConsoleStore()
     @Published var downloadProgress: Double = 0
+    /// Human boot phase shown on the loading screen (download %,
+    /// engine start, waiting for first VNC frame, timeout hint).
+    /// Before this the loading screen was a static spinner: a
+    /// download, a qemu_init failure and a hung VNC all looked
+    /// identical for minutes.
+    @Published var bootStatus: String = ""
+    @Published var lastError: String = ""
+    @Published var bootStartedAt: Date?
     @Published var config = VMConfig() {
         didSet {
             // FPS/governor/profile changes apply live, not only
@@ -159,6 +167,8 @@ final class VMController: ObservableObject {
                 self.vnc.disconnect()
                 self.usage.sessionStopped()
                 self.append("\n[Ошибка: \(message)]\n")
+                self.lastError = message
+                self.bootStatus = message
                 self.state = .error
             }
         }
@@ -254,8 +264,12 @@ final class VMController: ObservableObject {
         engineFailed = false
         config.sanitize()
         downloadProgress = 0
+        lastError = ""
+        bootStartedAt = Date()
+        bootStatus = "Проверка образа Alpine…"
         if await !store.isImageReady {
             state = .downloading
+            bootStatus = "Скачивание образа Alpine (первый запуск, ~35 МБ)…"
             append("Скачиваю \(await store.activePack.title) (aarch64)…\n")
             do {
                 try await store.downloadImages { [weak self] p in
@@ -269,6 +283,8 @@ final class VMController: ObservableObject {
                     }
                 }
             } catch {
+                lastError = "Ошибка загрузки образа: \(error.localizedDescription). Проверь интернет и нажми Запуск ещё раз."
+                bootStatus = lastError
                 append("Ошибка загрузки: \(error.localizedDescription)\n")
                 state = .error
                 return
@@ -283,6 +299,9 @@ final class VMController: ObservableObject {
             await makeGhostBackup()
         }
         state = .booting
+        bootStatus = JITManager.isAvailable
+            ? "Запуск движка QEMU…"
+            : "Запуск движка QEMU без JIT — загрузка может занять несколько минут…"
         append("Загрузка Alpine Linux…\n")
         let paths = Engine.Paths(
             kernel: await store.kernelPath,
@@ -308,6 +327,8 @@ final class VMController: ObservableObject {
                                              disk: paths.disk) {
             append("[Проверка перед стартом: \(problem)]\n")
             Stability.journal("preflight blocked: \(problem)")
+            lastError = problem
+            bootStatus = problem
             state = .error
             return
         }
@@ -316,6 +337,7 @@ final class VMController: ObservableObject {
             UserDefaults.standard.set(true, forKey: "vmWasRunning")
             Stability.journal("guest started profile=\(config.profile.rawValue) gpu=\(plan.config.graphicsMode.rawValue) safe=\(config.safeMode)")
             state = .running
+            bootStatus = "Движок запущен, жду первый кадр экрана (VNC)…"
             startVNCWatchdog()
             usage.sessionStarted()
             if config.enableGraphics {
@@ -331,6 +353,8 @@ final class VMController: ObservableObject {
                 }
             }
         } catch {
+            lastError = "Ошибка запуска: \(error.localizedDescription)"
+            bootStatus = lastError
             append("Ошибка запуска: \(error.localizedDescription)\n")
             state = .error
         }
@@ -346,8 +370,14 @@ final class VMController: ObservableObject {
             Task { @MainActor in
                 guard let self, self.state == .running,
                       self.config.enableGraphics, !self.vnc.connected,
-                      self.vncReconnects < 12 else { return }
+                      self.vncReconnects < 60 else { return }
                 self.vncReconnects += 1
+                let elapsed: Int = Int(Date().timeIntervalSince(self.bootStartedAt ?? Date()))
+                if elapsed > 90 {
+                    self.bootStatus = "Кадра нет уже \(elapsed) с. Без JIT первый запуск долгий; если консоль под экраном пуста ещё 2–3 минуты — перезапусти приложение и включи JIT именно для LinovaVM (в LiveContainer — в настройках LinovaVM внутри LiveContainer)."
+                } else {
+                    self.bootStatus = "Жду первый кадр экрана (VNC), попытка \(self.vncReconnects)…"
+                }
                 Stability.journal("vnc reconnect attempt \(self.vncReconnects)")
                 self.vnc.connect(port: self.config.vncPort)
             }

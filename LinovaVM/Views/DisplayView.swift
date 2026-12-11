@@ -110,14 +110,7 @@ struct DisplayView: View {
             .gesture(dragGesture(in: geo.size))
             .onTapGesture { keyboardFocused = true }
     } else {
-        VStack(spacing: 12) {
-            ProgressView()
-            Text(loadingText)
-                .multilineTextAlignment(.center)
-                .foregroundStyle(.secondary)
-                .font(.footnote)
-                .padding(.horizontal)
-        }
+        LoadingOverlayView(vm: vm, console: vm.consoleStore)
     }
     }
     @ViewBuilder private var chromeLayer: some View {
@@ -502,4 +495,78 @@ private struct KeyButton: Identifiable {
         .init(label: "↓", keysym: 0xff54),
         .init(label: "→", keysym: 0xff53),
     ]
+}
+
+
+/// Loading screen that actually observes the VM: download %,
+/// boot phase, elapsed time, last error and console tail.
+/// Separate struct so DisplayView itself still does not observe
+/// the whole VMController (frame redraws stay cheap); this view
+/// only exists until the first VNC frame.
+struct LoadingOverlayView: View {
+    @ObservedObject var vm: VMController
+    @ObservedObject var console: ConsoleStore
+
+    private var percentText: String {
+        let pct: Int = Int(vm.downloadProgress * 100)
+        return "Скачивание образа Alpine: \(pct)%"
+    }
+    private var statusText: String {
+        if vm.state == .error, !vm.lastError.isEmpty {
+            return vm.lastError
+        }
+        if !vm.bootStatus.isEmpty { return vm.bootStatus }
+        return "Графический Linux загружается…"
+    }
+    private var consoleTail: String {
+        let lines: [String] = console.text
+            .split(separator: "\n", omittingEmptySubsequences: true)
+            .suffix(4).map(String.init)
+        return lines.joined(separator: "\n")
+    }
+
+    var body: some View {
+        VStack(spacing: 12) {
+            if vm.state == .error {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+                    .font(.title2)
+            } else {
+                ProgressView()
+            }
+            Text(statusText)
+                .multilineTextAlignment(.center)
+                .foregroundStyle(vm.state == .error ? .orange : .secondary)
+                .font(.footnote)
+                .padding(.horizontal)
+            if vm.state == .downloading {
+                ProgressView(value: vm.downloadProgress)
+                    .padding(.horizontal, 40)
+                Text(percentText)
+                    .font(.footnote.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+            if !JITManager.isAvailable, vm.state != .error {
+                Text(JITManager.statusText)
+                    .multilineTextAlignment(.center)
+                    .foregroundStyle(.orange)
+                    .font(.caption)
+                    .padding(.horizontal)
+            }
+            if !consoleTail.isEmpty {
+                Text(consoleTail)
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.leading)
+                    .lineLimit(4)
+                    .padding(.horizontal)
+            }
+            Text("Первый запуск: после загрузки установи XFCE командой из быстрых команд под экраном.")
+                .multilineTextAlignment(.center)
+                .foregroundStyle(.secondary)
+                .font(.caption)
+                .padding(.horizontal)
+        }
+        .padding()
+    }
 }

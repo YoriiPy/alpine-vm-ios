@@ -39,9 +39,21 @@ enum JITManager {
         return true
     }
 
+    /// Heuristic: guest app inside LiveContainer. The bundle then
+    /// lives under LiveContainer's container, not its own .app.
+    static let isLiveContainer: Bool = {
+        let path: String = Bundle.main.bundleURL.path
+        return path.contains("LiveContainer")
+            || ProcessInfo.processInfo.environment["LIVECONTAINER"] != nil
+    }()
+
     static var statusText: String {
-        isAvailable
-            ? "JIT-память доступна — полная скорость эмуляции"
-            : "JIT выключен — медленный режим. Включи JIT через SideStore/AltStore (Enable JIT) или StikDebug"
+        if isAvailable {
+            return "JIT-память доступна — полная скорость эмуляции"
+        }
+        if isLiveContainer {
+            return "JIT выключен — медленный режим. В LiveContainer JIT для самого LiveContainer недостаточен: открой настройки LinovaVM внутри LiveContainer и включи JIT именно для LinovaVM, затем полностью перезапусти LinovaVM. Если пункта нет — обнови LiveContainer/SideStore; надёжнее поставить LinovaVM напрямую через SideStore и нажать Enable JIT для LinovaVM, либо запустить через StikDebug."
+        }
+        return "JIT выключен — медленный режим. Включи JIT через SideStore/AltStore (Enable JIT именно для LinovaVM) или StikDebug"
     }
 }
