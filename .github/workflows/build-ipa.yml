@@ -20,10 +20,13 @@ concurrency:
 
 jobs:
   build:
-    # macos-26 runner: needed for the iOS 26 SDK (Liquid Glass
-    # glassEffect in the app, with iOS 17 fallback at runtime).
-    # On macos-14 the app would not compile at all.
-    runs-on: macos-26
+    # macos-15 runner: its image also carries Xcode 26.x (default is
+    # 16.4, the step below selects the newest), so the iOS 26 SDK /
+    # Liquid Glass glassEffect compiles the same as on macos-26,
+    # but the macos-15 fleet is much larger and queues far less
+    # (run #18 sat queued on macos-26). On macos-14 there is no
+    # Xcode 26 at all and the app would not compile.
+    runs-on: macos-15
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
