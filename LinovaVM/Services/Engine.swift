@@ -31,6 +31,8 @@ final class Engine {
     var onOutput: ((String) -> Void)?
     var onExit: (() -> Void)?
     var onError: ((String) -> Void)?
+    var onAudioStatus: ((String) -> Void)?
+    private let guestAudio = GuestAudio()
 
     private var thread: Thread?
     private var socketFD: Int32 = -1
@@ -47,6 +49,7 @@ final class Engine {
         var sharedFolder: URL
         var serialSocket: URL
         var qmpSocket: URL
+        var audioFIFO: URL
     }
 
     enum EngineError: LocalizedError {
@@ -83,6 +86,16 @@ final class Engine {
         }
         try fh.close()
 
+        // Guest audio reader must exist before qemu_init opens
+        // the FIFO for writing (that open blocks). If it cannot
+        // start, drop the sound device entirely: audiodev=wav
+        // pointing at a regular file would grow without bound.
+        if config.soundEnabled {
+            guestAudio.onStatus = { [weak self] in self?.onAudioStatus?($0) }
+            if !guestAudio.start(fifoPath: paths.audioFIFO.path) {
+                config.soundEnabled = false
+            }
+        }
         let args = Self.arguments(config: config, paths: paths)
         running = true
         hasRun = true
@@ -108,6 +121,7 @@ final class Engine {
             } else {
                 self?.onError?("Движок QEMU не запустился (код \(rc)). Проверь настройки VM и перезапусти приложение.")
             }
+            self?.guestAudio.stop()
             cArgs.forEach { free($0) }
             cEnv.forEach { free($0) }
             self?.running = false
@@ -262,12 +276,16 @@ final class Engine {
             ]
         }
         if config.soundEnabled {
-            // Opt-in experiment, default off: guest sound card.
-            // The minimal engine is built without audio backends,
-            // so audiodev=none gives the guest a silent card and
-            // QEMU may refuse the device entirely — same honesty
-            // rules as hardware graphics (see Settings warning).
-            a += ["-audiodev", "none,id=snd0",
+            // Quality guest sound (docs/AUDIO.md): virtio-sound
+            // (light, modern ALSA driver snd_virtio in modloop)
+            // into QEMU's always-compiled wav audiodev pointed
+            // at a FIFO; GuestAudio plays the lossless PCM via
+            // AVAudioEngine. Fixed 48 kHz stereo s16 = iPhone
+            // native rate, no guest resampling; 5 ms audio timer
+            // and 40 ms backend buffer keep latency low without
+            // underrun churn under TCG.
+            a += ["-audiodev",
+                  "wav,id=snd0,path=\(paths.audioFIFO.path),timer-period=5000,out.fixed-settings=on,out.frequency=48000,out.channels=2,out.format=s16,out.buffer-len=40000",
                   "-device", "virtio-sound-pci,audiodev=snd0"]
         }
         if config.enableGraphics {

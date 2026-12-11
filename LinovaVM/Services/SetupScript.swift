@@ -41,8 +41,14 @@ enum SetupScript {
         "rc-update add lightdm default",
         // A normal user for the graphical login (root GUI login is
         // blocked by LightDM by default).
-        "adduser -D -s /bin/sh gasan 2>/dev/null; echo 'gasan:alpine' | chpasswd; addgroup gasan wheel; addgroup gasan video; addgroup gasan input",
+        "adduser -D -s /bin/sh gasan 2>/dev/null; echo 'gasan:alpine' | chpasswd; addgroup gasan wheel; addgroup gasan video; addgroup gasan input; addgroup gasan audio",
         "apk add doas && echo 'permit persist :wheel' > /etc/doas.conf",
+        // Guest sound minimum: ALSA userland for virtio-sound
+        // (snd_virtio module ships in modloop). alsa-utils gives
+        // aplay/speaker-test; PipeWire comes with the media
+        // preset for desktop apps. No daemon needed for ALSA.
+        "apk add alsa-utils alsa-lib",
+        "modprobe snd_virtio 2>/dev/null; ls /dev/snd 2>/dev/null; true",
         // SSH for file transfer from the phone/PC.
         "apk add openssh && rc-update add sshd default",
         // ACPI power button: Engine.stop() sends QMP

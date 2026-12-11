@@ -231,10 +231,10 @@ struct VMConfig: Codable, Equatable {
     /// VNC cut-text clipboard iOS ↔ guest, both directions.
     var clipboardSync: Bool = true
     var mouseMode: MouseModeSetting = .touch
-    /// Guest sound card (virtio-sound), opt-in experiment: the
-    /// minimal engine is built without audio backends, so there is
-    /// no audible output yet and QEMU may refuse the device.
-    /// Default off, never enabled by a profile.
+    /// Guest sound: virtio-sound -> QEMU wav audiodev -> FIFO ->
+    /// AVAudioEngine, lossless 48 kHz stereo PCM (docs/AUDIO.md).
+    /// Default off (zero cost when off), never enabled by a
+    /// profile or imported file; guest needs alsa-utils/pipewire.
     var soundEnabled: Bool = false
     /// Forward host sshPort → guest :22 over slirp user networking.
     var sshForwarding: Bool = true
@@ -501,7 +501,7 @@ enum Preset: String, CaseIterable {
         case .codeServer: return "code-server"
         case .ssh: return "openssh"
         case .office: return "libreoffice"
-        case .media: return "ffmpeg, imagemagick"
+        case .media: return "ffmpeg, imagemagick, звук PipeWire"
         case .games: return "mesa, retroarch, supertuxkart"
         case .games3D: return "llvmpipe, Minetest, SuperTuxKart, диагностика GL"
         }
@@ -557,7 +557,7 @@ enum Preset: String, CaseIterable {
         case .office:
             return "apk add libreoffice"
         case .media:
-            return "apk add ffmpeg imagemagick"
+            return "apk add ffmpeg imagemagick alsa-utils pipewire pipewire-alsa pipewire-pulse wireplumber && mkdir -p /home/gasan/.config/autostart && printf '%s\\n' '[Desktop Entry]' 'Type=Application' 'Name=PipeWire' 'Exec=sh -c \"pipewire & wireplumber & pipewire-pulse &\"' > /home/gasan/.config/autostart/pipewire.desktop && chown -R gasan:gasan /home/gasan/.config/autostart"
         case .games:
             return "apk add mesa-dri-gallium mesa-vulkan-swrast retroarch supertuxkart"
         case .games3D:

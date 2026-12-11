@@ -276,11 +276,11 @@ struct SettingsView: View {
     }
     @ViewBuilder private var section8: some View {
         Section("Звук, мышь и буфер обмена") {
-            Toggle("Звук гостя (эксперимент)", isOn: $vm.config.soundEnabled)
+            Toggle("Звук гостя (48 кГц стерео)", isOn: $vm.config.soundEnabled)
             if vm.config.soundEnabled {
-                Text("Эксперимент: звуковая карта virtio-sound без вывода звука — движок собран без аудио-бэкендов, Linux может не запуститься. По умолчанию выключено.")
+                Text("virtio-sound → lossless PCM 48 кГц → динамик iPhone, задержка ~170 мс. В госте нужны alsa-utils или PipeWire (пресет «Медиа и картинки» ставит всё). Применяется при следующем запуске Linux.")
                     .font(.footnote)
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(.secondary)
             }
             Picker("Режим мыши", selection: $vm.config.mouseMode) {
                 ForEach(MouseModeSetting.allCases, id: \.self) { m in

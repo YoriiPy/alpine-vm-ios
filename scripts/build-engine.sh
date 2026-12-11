@@ -22,7 +22,9 @@
 #   * cut: spice client/server, gstreamer, usbredir/libusb, swtpm,
 #     openssl/gcrypt, opus, soup/phodav, webkit/angle, llvm, hypervisor
 #     (no HVF: TCG only), docs, guest-agent, tools, capstone, plugins,
-#     xen/kvm, smartcard, audio backends.
+#     xen/kvm, smartcard, external audio backends (coreaudio is
+#     macOS-only; guest sound uses QEMU's built-in wav audiodev
+#     -> FIFO -> AVAudioEngine, see docs/AUDIO.md).
 #   * kept: slirp (user networking + SSH port-forward), zstd, jpeg/png
 #     (VNC encoding), glib stack, libucontext (coroutines).
 #   * virtio-9p/virtfs is NOT enabled: QEMU virtfs needs a Linux host,

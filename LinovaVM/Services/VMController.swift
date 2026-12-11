@@ -121,6 +121,9 @@ final class VMController: ObservableObject {
            let saved = try? JSONDecoder().decode([GuestShortcut].self, from: data) {
             guestShortcuts = saved.filter { $0.isValid }
         }
+        engine.onAudioStatus = { [weak self] text in
+            Task { @MainActor in self?.append("[\(text)]\n") }
+        }
         engine.onOutput = { [weak self] text in
             Task { @MainActor in self?.append(text) }
         }
@@ -311,7 +314,8 @@ final class VMController: ObservableObject {
             disk: await store.diskPath,
             sharedFolder: await store.sharedFolder,
             serialSocket: await store.serialSocket,
-            qmpSocket: await store.qmpSocket)
+            qmpSocket: await store.qmpSocket,
+            audioFIFO: await store.audioFIFO)
         // Thermal launch plan: shrink this launch (never the saved
         // profile) when hot/low-power/no-JIT. Reason is shown.
         var plan = DeviceGovernor.launchPlan(config)

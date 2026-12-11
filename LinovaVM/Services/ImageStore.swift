@@ -77,6 +77,11 @@ actor ImageStore {
     var qmpSocket: URL {
         FileManager.default.temporaryDirectory.appendingPathComponent("alpine-qmp.sock")
     }
+    /// FIFO the QEMU wav audiodev writes guest PCM into
+    /// (see GuestAudio); tmp, never persisted.
+    var audioFIFO: URL {
+        FileManager.default.temporaryDirectory.appendingPathComponent("linovavm-audio.fifo")
+    }
 
     private func folder(for pack: ImagePack) -> URL {
         // Default pack: historic flat Documents layout (compat).
