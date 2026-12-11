@@ -34,15 +34,15 @@ NEON (vld2 deinterleave + vcvt) в ядре, точный масштаб 1/32768
 
 До (первая версия): чанки 20 мс в AVAudioPlayerNode, предбуфер
 6 чанков = 120 мс, потолок очереди 480 мс, IO-буфер 10 мс,
-QEMU timer 5 мс / buffer-len 40 мс, PipeWire quantum 1024
+QEMU timer 5 мс / buffer-length 40 мс, PipeWire quantum 1024
 (~21 мс), poll через sleep 5 мс. Итого ≈ **170 мс**.
 
 Сейчас:
 
 - `-audiodev wav,id=snd0,path=…,timer-period=1000,`
   `out.fixed-settings=on,out.frequency=48000,out.channels=2,`
-  `out.format=s16,out.buffer-len=10000`
-  (timer-period и buffer-len — микросекунды: 1 мс и 10 мс).
+  `out.format=s16,out.buffer-length=10000`
+  (timer-period и buffer-length — микросекунды: 1 мс и 10 мс).
 - `-device virtio-sound-pci,audiodev=snd0`
 - Хост: AVAudioSession `.playback` + mixWithOthers,
   preferredSampleRate 48000, запрос IO-буфера 3 мс (факт
@@ -61,7 +61,7 @@ QEMU timer 5 мс / buffer-len 40 мс, PipeWire quantum 1024
   min 128 / max 512 — drop-in в пресете «Медиа и картинки».
 
 Оценка задержки сейчас: период гостя ~5 мс (PipeWire; прямой
-ALSA зависит от приложения) + QEMU buffer-len 10 мс + timer
+ALSA зависит от приложения) + QEMU buffer-length 10 мс + timer
 1 мс + stdio/FIFO-всплески до ~20 мс + цель кольца 25 мс +
 IO ~3–5 мс ≈ **45–70 мс** типично. Честный пол: stdio-буферизацию
 wav-бэкенда QEMU снаружи не настроить — это оставшийся крупный

@@ -336,7 +336,7 @@ struct VMConfig: Codable, Equatable {
             enableGraphics = true; enableSharedFolder = true
             autoPauseEnabled = true; autoSnapshotMode = .off
             autoSnapshotKeep = 3; clipboardSync = true
-            mouseMode = .touch; soundEnabled = false
+            mouseMode = .touch
             idleSaverEnabled = true; idleTimeoutSec = 300
         case .balance, .dev:
             cpuCores = 2; memoryMB = 768; diskGB = 4; jitCacheMB = 256
@@ -347,7 +347,7 @@ struct VMConfig: Codable, Equatable {
             enableGraphics = true; enableSharedFolder = true
             autoPauseEnabled = true; autoSnapshotMode = .off
             autoSnapshotKeep = 3; clipboardSync = true
-            mouseMode = .touch; soundEnabled = false
+            mouseMode = .touch
             idleSaverEnabled = true; idleTimeoutSec = 180
         case .battery:
             cpuCores = 2; memoryMB = 512; diskGB = 4; jitCacheMB = 128
@@ -358,7 +358,7 @@ struct VMConfig: Codable, Equatable {
             enableGraphics = true; enableSharedFolder = true
             autoPauseEnabled = true; autoSnapshotMode = .off
             autoSnapshotKeep = 3; clipboardSync = true
-            mouseMode = .touch; soundEnabled = false
+            mouseMode = .touch
             idleSaverEnabled = true; idleTimeoutSec = 60
         case .cold:
             cpuCores = 1; memoryMB = 512; diskGB = 4; jitCacheMB = 128
@@ -369,7 +369,7 @@ struct VMConfig: Codable, Equatable {
             enableGraphics = true; enableSharedFolder = true
             autoPauseEnabled = true; autoSnapshotMode = .off
             autoSnapshotKeep = 3; clipboardSync = true
-            mouseMode = .touch; soundEnabled = false
+            mouseMode = .touch
             idleSaverEnabled = true; idleTimeoutSec = 60
         case .games:
             cpuCores = 4; memoryMB = 1536; diskGB = 8; jitCacheMB = 512
@@ -380,7 +380,7 @@ struct VMConfig: Codable, Equatable {
             enableGraphics = true; enableSharedFolder = true
             autoPauseEnabled = true; autoSnapshotMode = .off
             autoSnapshotKeep = 3; clipboardSync = true
-            mouseMode = .touch; soundEnabled = false
+            mouseMode = .touch
             idleSaverEnabled = true; idleTimeoutSec = 300
         case .server:
             cpuCores = 2; memoryMB = 512; diskGB = 8; jitCacheMB = 128
@@ -391,7 +391,7 @@ struct VMConfig: Codable, Equatable {
             enableGraphics = false; enableSharedFolder = false
             autoPauseEnabled = false; autoSnapshotMode = .off
             autoSnapshotKeep = 3; clipboardSync = true
-            mouseMode = .touch; soundEnabled = false
+            mouseMode = .touch
             idleSaverEnabled = true; idleTimeoutSec = 60
         case .school:
             cpuCores = 2; memoryMB = 512; diskGB = 2; jitCacheMB = 128
@@ -402,7 +402,7 @@ struct VMConfig: Codable, Equatable {
             enableGraphics = true; enableSharedFolder = true
             autoPauseEnabled = true; autoSnapshotMode = .off
             autoSnapshotKeep = 3; clipboardSync = true
-            mouseMode = .touch; soundEnabled = false
+            mouseMode = .touch
             idleSaverEnabled = true; idleTimeoutSec = 180
         case .custom:
             break // detailed settings stay exactly as the user left them

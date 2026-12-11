@@ -19,7 +19,7 @@ import AVFoundation
 /// in the render path.
 ///
 /// Latency estimate: guest period (PipeWire quantum 256 ≈ 5 ms,
-/// ALSA app-dependent) + QEMU buffer-len 10 ms + timer 1 ms +
+/// ALSA app-dependent) + QEMU buffer-length 10 ms + timer 1 ms +
 /// stdio/FIFO burstiness up to ~20 ms + ring target 25 ms +
 /// IO buffer ~3-5 ms ≈ 45-70 ms typical, vs ~170 ms before.
 /// Honest floor: QEMU's wav backend stdio buffering cannot be
@@ -186,7 +186,13 @@ final class GuestAudio {
                 if errno == EINTR || errno == EAGAIN { continue }
                 break
             }
-            if n == 0 { continue }  // no writer yet; keep waiting
+            if n == 0 {
+                // Writer closed after streaming: POLLHUP would
+                // spin this loop until stop(). Before the first
+                // bytes it just means QEMU has not opened yet.
+                if announced { break }
+                continue
+            }
             var offset = 0
             var total = leftover + n
             // QEMU writes a 44-byte WAV header first; after it the

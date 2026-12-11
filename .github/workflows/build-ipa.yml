@@ -51,8 +51,9 @@ jobs:
       - name: Install build tools
         if: steps.cache-engine.outputs.cache-hit != 'true' && (inputs.engine || 'source') != 'extract'
         run: |
-          brew install bison pkg-config gettext glib-utils nasm make meson cmake || true
-          brew install llvm || true
+          echo "/opt/homebrew/opt/bison/bin:/opt/homebrew/opt/gettext/bin:/opt/homebrew/opt/glib-utils/bin" >> "$GITHUB_PATH"
+          brew install bison pkg-config gettext glib-utils nasm make meson cmake
+          brew install llvm
           python3 -m pip install --break-system-packages six pyparsing setuptools pyyaml distlib mako || \
             python3 -m pip install six pyparsing setuptools pyyaml distlib mako
 
@@ -60,7 +61,19 @@ jobs:
         id: build-engine
         if: steps.cache-engine.outputs.cache-hit != 'true' && (inputs.engine || 'source') == 'source'
         continue-on-error: true
-        run: bash scripts/build-engine.sh
+        run: |
+          set -o pipefail
+          bash scripts/build-engine.sh 2>&1 | tee engine-build.log || {
+            # Surface the real plan A failure as public annotations:
+            # step logs need sign-in, annotations do not. Without
+            # this the extract fallback masked the root cause.
+            grep -iE 'error|failed|must install|not found|PATCH FAILED' engine-build.log | tail -10 | while IFS= read -r line; do
+              esc=$(printf '%s' "$line" | sed 's/%/%25/g; s/\r/%0D/g' | cut -c1-400)
+              echo "::error::plan A: $esc"
+            done
+            echo "::error::plan A tail: $(tail -5 engine-build.log | tr '\n' ' ' | cut -c1-500)"
+            exit 1
+          }
 
       # Experimental GPU engine (docs/GPU.md): VirGL/Venus stack.
       # No silent fallback to extract: a GPU build that fell back

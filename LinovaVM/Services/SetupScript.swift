@@ -27,15 +27,15 @@ enum SetupScript {
         // Data partition on /dev/vda (FAT) if not present yet.
         "apk add dosfstools e2fsprogs util-linux",
         "lsblk /dev/vda",
-        "if ! blkid /dev/vda1 >/dev/null 2>&1; then echo -e 'o\\nn\\np\\n1\\n\\n\\nw' | fdisk /dev/vda; mkfs.vfat -n ALPINE /dev/vda1; fi",
+        "if [ ! -b /dev/vda1 ]; then echo -e 'o\\nn\\np\\n1\\n\\n\\nw' | fdisk /dev/vda; mdev -s; mkfs.vfat -n ALPINE /dev/vda1; fi",
         // sync+mdev+retry: simulation showed mount right after
         // mkfs.vfat can fail with Invalid argument until the
         // partition device settles.
         "sync; mdev -s; sleep 1; mkdir -p /media/vda1; mount /dev/vda1 /media/vda1 || { sleep 2; mdev -s; mount /dev/vda1 /media/vda1; }",
         // apk cache + overlay persistence on the data partition.
-        "setup-apkcache /media/vda1/cache",
+        "mountpoint -q /media/vda1 && setup-apkcache /media/vda1/cache || echo 'ОШИБКА: /media/vda1 не смонтирован, данные не сохранятся'",
         // Graphical desktop + login manager + dbus.
-        "apk add xfce4 xfce4-terminal lightdm-gtk-greeter dbus elogind polkit-elogind",
+        "apk add xfce4 xfce4-terminal lightdm-gtk-greeter dbus elogind polkit-elogind xorg-server xf86-input-libinput mesa-dri-gallium",
         "rc-update add dbus default",
         "rc-update add elogind default",
         "rc-update add lightdm default",
@@ -92,7 +92,9 @@ enum SetupScript {
         // world): without this the XFCE config above and the
         // user's files vanish on reboot.
         "lbu include /home/gasan",
-        "LBU_BACKUPDIR=/media/vda1 lbu commit -d",
+        "mkdir -p /etc/local.d && printf '#!/bin/sh\\nmkdir -p /media/modloop\\nmount -t squashfs -o ro /dev/vdb /media/modloop 2>/dev/null\\nln -sfn /media/modloop/modules /lib/modules\\nmodprobe snd_virtio 2>/dev/null\\nmodprobe evdev 2>/dev/null\\n' > /etc/local.d/linovavm.start && chmod +x /etc/local.d/linovavm.start && rc-update add local default",
+        "grep -q '^ttyAMA0' /etc/inittab || echo 'ttyAMA0::respawn:/bin/login -f root' >> /etc/inittab",
+        "mountpoint -q /media/vda1 && LBU_BACKUPDIR=/media/vda1 lbu commit -d || echo 'ОШИБКА: lbu commit пропущен, /media/vda1 не смонтирован'",
         "echo '=== Setup done. Starting LightDM now; after reboot it starts by itself. Login: gasan / alpine ==='",
         "rc-service zram-init start; rc-service dbus start; rc-service elogind start; rc-service sshd start; rc-service acpid start; rc-service lightdm start",
     ]

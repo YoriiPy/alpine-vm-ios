@@ -39,8 +39,8 @@ if [ -f Frameworks/qemu-aarch64-softmmu.framework/qemu-aarch64-softmmu ] && [ "$
   echo "Engine from cache ($ENGINE)"
 else
   if [ "$ENGINE" != "extract" ]; then
-    brew install bison pkg-config gettext glib-utils nasm make meson cmake || true
-    brew install llvm || true
+    brew install bison pkg-config gettext glib-utils nasm make meson cmake
+    brew install llvm
     python3 -m pip install --break-system-packages six pyparsing setuptools pyyaml distlib mako || \
       python3 -m pip install six pyparsing setuptools pyyaml distlib mako
   fi
@@ -65,6 +65,13 @@ else
     echo "WARNING: requested $ENGINE, packaged engine is $ACTUAL"
   fi
 fi
+
+# Stamp the ACTUAL engine kind into the bundle (same as GitHub
+# workflow): without this, non-GitHub CI shipped the stale
+# engine-kind.txt and the app lied about JIT availability.
+ACTUAL_KIND="$(cut -d: -f1 Frameworks/.engine-stamp 2>/dev/null || echo "$ENGINE")"
+echo "$ACTUAL_KIND" > LinovaVM/Resources/engine-kind.txt
+echo "Engine kind stamped: $ACTUAL_KIND"
 
 echo "== Verify engine dependencies =="
 ls Frameworks

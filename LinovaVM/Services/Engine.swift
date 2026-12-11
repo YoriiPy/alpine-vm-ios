@@ -190,11 +190,9 @@ final class Engine {
         // every name here exists in the netboot initramfs (verified by
         // unpacking initramfs-virt: virtio_blk, virtio_net, virtio-gpu,
         // xhci-hcd, usbhid, hid-generic, squashfs, loop, overlay, vfat).
-        let bootargs = [
+        var bootargsList = [
             "console=ttyAMA0,115200",
             "earlycon=pl011,0x9000000",
-            "ip=dhcp",
-            "alpine_repo=https://dl-cdn.alpinelinux.org/alpine/v3.21/main",
             "modules=virtio_blk,virtio_net,virtio-gpu,xhci-hcd,usbhid,hid-generic,squashfs,loop,overlay,vfat",
             "pkgs=alpine-base",
             // Less guest work for the JIT to translate: quieter
@@ -212,7 +210,12 @@ final class Engine {
             "audit=0",
             "init_on_alloc=0",
             "init_on_free=0",
-        ].joined(separator: " ")
+        ]
+        if config.enableNetwork {
+            bootargsList += ["ip=dhcp",
+                "alpine_repo=https://dl-cdn.alpinelinux.org/alpine/v3.21/main"]
+        }
+        let bootargs = bootargsList.joined(separator: " ")
 
         var a: [String] = [
             "qemu-system-aarch64",
@@ -272,7 +275,7 @@ final class Engine {
                 : "user,id=net0"
             a += [
                 "-netdev", netdev,
-                "-device", "virtio-net-pci,netdev=net0",
+                "-device", "virtio-net-pci,netdev=net0,romfile=",
             ]
         }
         if config.soundEnabled {
@@ -282,14 +285,14 @@ final class Engine {
             // at a FIFO; GuestAudio plays the lossless PCM via
             // AVAudioSourceNode + lock-free ring. Fixed 48 kHz
             // stereo s16 = iPhone native rate, no guest
-            // resampling. timer-period/buffer-len are
+            // resampling. timer-period/buffer-length are
             // microseconds: 1 ms timer + 10 ms backend buffer is
             // the low-latency floor; the adaptive ring target
             // (25-80 ms) absorbs the underrun jitter this
             // creates under TCG instead of a fixed big buffer.
             a += ["-audiodev",
-                  "wav,id=snd0,path=\(paths.audioFIFO.path),timer-period=1000,out.fixed-settings=on,out.frequency=48000,out.channels=2,out.format=s16,out.buffer-len=10000",
-                  "-device", "virtio-sound-pci,audiodev=snd0"]
+                  "wav,id=snd0,path=\(paths.audioFIFO.path),timer-period=1000,out.fixed-settings=on,out.frequency=48000,out.channels=2,out.format=s16,out.buffer-length=10000",
+                  "-device", "virtio-sound-pci,audiodev=snd0,streams=1"]
         }
         if config.enableGraphics {
             // Graphical display: virtio-gpu rendered by our own VNC

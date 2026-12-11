@@ -46,6 +46,22 @@ if [ "$(uname)" != "Darwin" ]; then
   exit 1
 fi
 
+# Homebrew keg-only tools are not linked into PATH: system bison is
+# 2.3 and UTM check_env requires >= 2.4 (their CI adds the brew
+# bison bin dir to PATH explicitly). Same for gettext msgfmt and
+# glib-utils. Without this plan A died in check_env on every CI and
+# silently fell back to the no-JIT extract engine.
+if command -v brew >/dev/null 2>&1; then
+  for pkg in bison gettext glib-utils llvm; do
+    d="$(brew --prefix "$pkg" 2>/dev/null)/bin"
+    [ -d "$d" ] && PATH="$d:$PATH"
+  done
+  export PATH
+fi
+echo "bison: $(command -v bison) $(bison -V | head -1)"
+echo "msgfmt: $(command -v msgfmt || echo MISSING)"
+echo "glib-mkenums: $(command -v glib-mkenums || echo MISSING)"
+
 mkdir -p "$WORK"
 cd "$WORK"
 

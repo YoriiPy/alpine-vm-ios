@@ -45,8 +45,8 @@ definitions:
           echo "Engine from cache ($ENGINE)"
         else
           if [ "$ENGINE" != "extract" ]; then
-            brew install bison pkg-config gettext glib-utils nasm make meson cmake || true
-            brew install llvm || true
+            brew install bison pkg-config gettext glib-utils nasm make meson cmake
+            brew install llvm
             python3 -m pip install --break-system-packages six pyparsing setuptools pyyaml distlib mako || \
               python3 -m pip install six pyparsing setuptools pyyaml distlib mako
           fi
@@ -77,6 +77,9 @@ definitions:
             echo "WARNING: requested $ENGINE, packaged engine is $ACTUAL"
           fi
         fi
+        ACTUAL_KIND="$(cut -d: -f1 Frameworks/.engine-stamp 2>/dev/null || echo "$ENGINE")"
+        echo "$ACTUAL_KIND" > LinovaVM/Resources/engine-kind.txt
+        echo "Engine kind stamped: $ACTUAL_KIND"
     - name: Verify engine dependencies
       script: |
         echo "Frameworks present:"

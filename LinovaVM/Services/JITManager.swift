@@ -34,8 +34,25 @@ enum JITManager {
         return rc == 0 && (flags & CS_DEBUGGED) != 0
     }()
 
-    static let isAvailable: Bool = engineKind != "extract"
-        && (probe() || isDebuggerAttached)
+    /// Debugger attached RIGHT NOW (P_TRACED), the same gate QEMU
+    /// checks when allocating the code cache. CS_DEBUGGED stays
+    /// set after detach and must not open the gate alone.
+    static var isDebuggerAttachedNow: Bool {
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid()]
+        var info = kinfo_proc()
+        var size = MemoryLayout<kinfo_proc>.stride
+        return sysctl(&mib, 4, &info, &size, nil, 0) == 0
+            && (info.kp_proc.p_flag & 0x800) != 0 // P_TRACED
+    }
+
+    /// Fail-closed: only a known source/gpu engine can JIT.
+    /// "unknown" (CI did not stamp) must not promise JIT.
+    /// Computed, not cached: the debugger can attach after the
+    /// app opens (StikDebug waits for the VM start breakpoint).
+    static var isAvailable: Bool {
+        (engineKind == "source" || engineKind == "gpu")
+            && isDebuggerAttachedNow
+    }
 
     /// Host page size: the TCG code cache is page-aligned by QEMU;
     /// probing with a sub-page size could succeed where a real
@@ -64,7 +81,7 @@ enum JITManager {
     static let isLiveContainer: Bool = {
         let path: String = Bundle.main.bundleURL.path
         return path.contains("LiveContainer")
-            || ProcessInfo.processInfo.environment["LIVECONTAINER"] != nil
+            || ProcessInfo.processInfo.environment["LC_HOME_PATH"] != nil
     }()
 
     /// Which QEMU engine CI bundled (engine-kind.txt, written by
@@ -83,14 +100,15 @@ enum JITManager {
         if engineKind == "extract" {
             return "В этой сборке движок UTM SE без JIT (план Б): Linux работает медленно, скрипты не помогут. Нужна сборка с движком из исходников (план А)."
         }
+        if engineKind != "source" && engineKind != "gpu" {
+            return "Вид движка не определён (CI не поставил штамп): JIT не обещаем. Нужна сборка плана А."
+        }
         if isAvailable {
-            return isDebuggerAttached
-                ? "Отладчик подключён — JIT должен работать (iOS 26/27 TXM: нужен legacy.js, не universal.js)"
-                : "JIT-память доступна — полная скорость эмуляции"
+            return "Отладчик подключён сейчас — JIT должен работать (iOS 26/27: нужен legacy.js, не universal.js)"
         }
         if isLiveContainer {
-            return "JIT выключен — медленный режим. iOS 26/27 + TXM (A15+): одного Launch with JIT мало, нужен скрипт. LiveContainer: Settings → JIT → enabler StikDebug; долгое нажатие LinovaVM → Settings → Launch with JIT вкл → JIT Launch Script → Select → legacy.js из On My iPhone → StikDebug → scripts (НЕ universal.js: движок QEMU UTM говорит на legacy-протоколе). В StikDebug включи Silent Audio и Always Run Scripts, LocalDevVPN подключён, затем Run LinovaVM из LiveContainer. JIT для самого LiveContainer заранее не включай."
+            return "JIT выключен — на iOS 26/27 Linux без StikDebug+legacy.js не запустится (source-движок требует отладчик при старте VM). одного Launch with JIT мало, нужен скрипт. LiveContainer: Settings → JIT → enabler StikDebug; долгое нажатие LinovaVM → Settings → Launch with JIT вкл → JIT Launch Script → Select → legacy.js из On My iPhone → StikDebug → scripts (НЕ universal.js: движок QEMU UTM говорит на legacy-протоколе). В StikDebug включи Silent Audio и Always Run Scripts, LocalDevVPN подключён, затем Run LinovaVM из LiveContainer, включи Use LiveContainer Bundle ID в настройках гостя, StikDebug и LocalDevVPN не закрывай до загрузки гостя (скрипт ждёт нажатия «Запуск» VM). JIT для самого LiveContainer заранее не включай."
         }
-        return "JIT выключен — медленный режим. iOS 26/27 TXM: запусти через StikDebug с назначенным legacy.js (не universal.js), LocalDevVPN включён. SideStore Enable JIT на TXM не работает."
+        return "JIT выключен — на iOS 26/27 Linux без StikDebug+legacy.js не запустится: запусти через StikDebug с назначенным legacy.js (не universal.js), LocalDevVPN включён. SideStore Enable JIT на TXM не работает."
     }
 }

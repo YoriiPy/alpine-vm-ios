@@ -443,7 +443,7 @@ final class VNCClient: ObservableObject {
             case 1: // SetColourMapEntries — skip
                 guard let rest = recvExact(socketFD, 5) else { return }
                 let count = Int(rest[3]) << 8 | Int(rest[4])
-                _ = recvExact(socketFD, count * 6)
+                guard recvExact(socketFD, count * 6) != nil else { return }
             case 2: // Bell — ignore
                 break
             case 3: // ServerCutText — guest clipboard -> iOS clipboard
@@ -454,10 +454,12 @@ final class VNCClient: ObservableObject {
                     // Clipboard bomb guard: consume in chunks,
                     // never allocate the claimed length.
                     guard len <= 67_108_864, discardExact(socketFD, len) else { return }
-                } else if len > 0, let data = recvExact(socketFD, len),
-                   clipboardEnabled,
+                } else if len > 0 {
+                    guard let data = recvExact(socketFD, len) else { return }
+                    if clipboardEnabled,
                    let text = String(bytes: data, encoding: .utf8) {
                     DispatchQueue.main.async { UIPasteboard.general.string = text }
+                    }
                 }
             default:
                 return

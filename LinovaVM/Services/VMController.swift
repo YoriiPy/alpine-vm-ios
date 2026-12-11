@@ -270,6 +270,20 @@ final class VMController: ObservableObject {
         downloadProgress = 0
         lastError = ""
         bootStartedAt = Date()
+        // Source QEMU on iOS 26/27 fatals in tcg_region_init when
+        // no debugger is attached at VM start (legacy.js brk
+        // protocol) — it does not fall back to slow interpretation.
+        // Gate here, before snapshot/download/qemu_init, so the
+        // user gets instructions instead of a dead process.
+        if (JITManager.engineKind == "source" || JITManager.engineKind == "gpu"),
+           #available(iOS 26.0, *),
+           !JITManager.isDebuggerAttachedNow {
+            lastError = JITManager.statusText
+            bootStatus = lastError
+            append("Запуск остановлен: нужен StikDebug + legacy.js, отладчик сейчас не подключён.\n")
+            state = .error
+            return
+        }
         bootStatus = "Проверка образа Alpine…"
         if await !store.isImageReady {
             state = .downloading
