@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import Combine
 
 /// STEAL (JetBrains Local History): per-file revisions outside git,
 /// so "I broke one config" is fixed in seconds instead of rolling

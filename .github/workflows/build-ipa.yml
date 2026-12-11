@@ -31,7 +31,8 @@ jobs:
       - name: Select newest Xcode
         run: |
           ls /Applications | grep -i xcode || true
-          LATEST=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -1)
+          LATEST=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -1 || true)
+          if [ -z "$LATEST" ]; then echo "::error::No Xcode found in /Applications"; exit 1; fi
           echo "Selecting $LATEST"
           sudo xcode-select -s "$LATEST/Contents/Developer"
           xcodebuild -version
@@ -45,9 +46,9 @@ jobs:
           key: engine-${{ inputs.engine || 'source' }}-${{ hashFiles('scripts/build-engine.sh', 'scripts/build-engine-gpu.sh', 'scripts/fetch-engine.sh') }}
 
       - name: Install build tools
-        if: steps.cache-engine.outputs.cache-hit != 'true'
+        if: steps.cache-engine.outputs.cache-hit != 'true' && (inputs.engine || 'source') != 'extract'
         run: |
-          brew install xcodegen bison pkg-config gettext glib-utils nasm make meson cmake || true
+          brew install bison pkg-config gettext glib-utils nasm make meson cmake || true
           brew install llvm || true
           python3 -m pip install --break-system-packages six pyparsing setuptools pyyaml distlib mako || \
             python3 -m pip install six pyparsing setuptools pyyaml distlib mako
@@ -71,15 +72,6 @@ jobs:
           echo "::warning::Using extracted UTM SE engine (plan B)"
           bash scripts/fetch-engine.sh
 
-      # Save cache only for the engine actually requested: a source
-      # build that fell back to extract must not poison engine-source.
-      - name: Save engine cache
-        if: steps.cache-engine.outputs.cache-hit != 'true' && ((inputs.engine || 'source') == 'extract' || steps.build-engine.outcome == 'success' || inputs.engine == 'gpu')
-        uses: actions/cache/save@v4
-        with:
-          path: Frameworks
-          key: engine-${{ inputs.engine || 'source' }}-${{ hashFiles('scripts/build-engine.sh', 'scripts/build-engine-gpu.sh', 'scripts/fetch-engine.sh') }}
-
       - name: Verify engine dependencies
         run: |
           echo "Frameworks present:"
@@ -93,8 +85,13 @@ jobs:
           missing = set()
           for fw in sorted(present):
               binary = fw_dir / f"{fw}.framework" / fw
-              out = subprocess.run(["otool", "-L", str(binary)],
-                                   capture_output=True, text=True).stdout
+              if not binary.is_file():
+                  sys.exit(f"Framework binary missing: {binary}")
+              r = subprocess.run(["otool", "-L", str(binary)],
+                                 capture_output=True, text=True)
+              if r.returncode != 0:
+                  sys.exit(f"otool failed for {binary}: {r.stderr.strip()}")
+              out = r.stdout
               for dep in re.findall(r"@rpath/([^/]+)\.framework/", out):
                   if dep not in present:
                       missing.add(dep)
@@ -102,6 +99,17 @@ jobs:
               sys.exit(f"Missing @rpath frameworks: {sorted(missing)}")
           print("All @rpath dependencies present:", len(present), "frameworks")
           PYEOF
+
+      # Save cache only for the engine actually requested and only
+      # after dependency verification passed: a source build that
+      # fell back to extract must not poison engine-source, and a
+      # broken engine must not be cached until the scripts change.
+      - name: Save engine cache
+        if: steps.cache-engine.outputs.cache-hit != 'true' && ((inputs.engine || 'source') == 'extract' || steps.build-engine.outcome == 'success' || inputs.engine == 'gpu')
+        uses: actions/cache/save@v4
+        with:
+          path: Frameworks
+          key: engine-${{ inputs.engine || 'source' }}-${{ hashFiles('scripts/build-engine.sh', 'scripts/build-engine-gpu.sh', 'scripts/fetch-engine.sh') }}
 
       - name: Sync project.yml framework list with Frameworks/
         run: |
@@ -113,9 +121,13 @@ jobs:
               f"      - framework: Frameworks/{fw}.framework\n"
               f"        embed: true\n        codeSign: true"
               for fw in present)
+          if "qemu-aarch64-softmmu" not in present:
+              raise SystemExit(f"qemu-aarch64-softmmu.framework missing, present: {present}")
           yml = pathlib.Path("project.yml").read_text()
-          yml = re.sub(r"(    dependencies:\n)(?:.*\n)*?(    info:)",
-                       lambda m: m.group(1) + deps + "\n" + m.group(2), yml, count=1)
+          yml, n = re.subn(r"(    dependencies:\n)(?:.*\n)*?(    info:)",
+                           lambda m: m.group(1) + deps + "\n" + m.group(2), yml, count=1)
+          if n != 1:
+              raise SystemExit("project.yml: dependencies block not found, not synced")
           pathlib.Path("project.yml").write_text(yml)
           print("project.yml dependencies:", present)
           PYEOF
@@ -132,6 +144,7 @@ jobs:
             -scheme LinovaVM \
             -configuration Release \
             -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
             -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO \
             build
@@ -141,7 +154,18 @@ jobs:
           APP=build/Build/Products/Release-iphoneos/LinovaVM.app
           test -d "$APP" || { echo "::error::LinovaVM.app not produced"; find build -maxdepth 4; exit 1; }
           test -d "$APP/Frameworks/qemu-aarch64-softmmu.framework" || { echo "::error::QEMU engine missing from app bundle"; ls "$APP"; exit 1; }
-          plutil -p "$APP/Info.plist" | head -30
+          plutil -p "$APP/Info.plist" | head -30 || true
+          # Ad-hoc sign with entitlements (Xcode built unsigned):
+          # otherwise the IPA carries no entitlements for
+          # SideStore/AltStore to preserve. Frameworks first.
+          for fw in "$APP"/Frameworks/*.framework; do
+            [ -d "$fw" ] || continue
+            codesign --force --sign - "$fw"
+          done
+          codesign --force --sign - \
+            --entitlements LinovaVM/Resources/LinovaVM.entitlements "$APP"
+          codesign --verify --deep "$APP"
+          rm -rf Payload LinovaVM.ipa
           mkdir -p Payload
           cp -R "$APP" Payload/
           zip -qry LinovaVM.ipa Payload
@@ -152,7 +176,11 @@ jobs:
           {
             echo "## LinovaVM IPA"
             echo "- Size: $(du -h LinovaVM.ipa | cut -f1)"
-            echo "- Engine: ${{ inputs.engine || 'source' }} (fallback to extract on failure)"
+            if [ "${{ steps.build-engine.outcome }}" = "failure" ]; then
+              echo "- Engine: extract (plan A failed, fallback plan B)"
+            else
+              echo "- Engine: ${{ inputs.engine || 'source' }}"
+            fi
             echo "- Install: SideStore/AltStore, then enable JIT (see README)"
           } >> "$GITHUB_STEP_SUMMARY"
 

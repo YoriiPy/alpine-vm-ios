@@ -46,6 +46,7 @@ void core_dirty_add(CoreDirty *d, int fb_w, int fb_h,
 // Batching keyboard text into ONE write instead of 2*N writes is
 // the win; the builders themselves are branch-light byte stores.
 
+// NULL out (or NULL keysyms / count <= 0) returns 0, writes nothing.
 int core_pointer_msg(uint8_t *out, int x, int y, uint8_t buttons);
 int core_key_msg(uint8_t *out, uint32_t keysym, int down);
 // Down+up pair per keysym, all keysyms in one buffer.
@@ -71,6 +72,7 @@ double core_fps_value(const CoreFPS *f, uint64_t now_ns);
 // memcpy (two at wrap), never an allocation, never a String
 // concatenation. Drain copies out the pending bytes for the UI.
 typedef struct CoreRing CoreRing;
+// capacity 0 returns NULL; all ring calls tolerate NULL.
 CoreRing *core_ring_create(size_t capacity);
 void core_ring_destroy(CoreRing *r);
 void core_ring_write(CoreRing *r, const uint8_t *data, size_t len);
@@ -82,6 +84,9 @@ size_t core_ring_pending(const CoreRing *r);
 uint64_t core_now_ns(void);
 
 // CRC32C via ARM crc32 instructions (asm): snapshot/capsule hashes.
+// Raw CRC register: pass 0xFFFFFFFF in and XOR the result with
+// 0xFFFFFFFF for the standard CRC32C check value; chain by feeding
+// the previous raw result back in. NULL data returns crc unchanged.
 uint32_t core_crc32c(const uint8_t *data, size_t len, uint32_t crc);
 // Dirty-tile population via NEON cnt: partial vs full upload choice.
 int core_popcount64(uint64_t mask);

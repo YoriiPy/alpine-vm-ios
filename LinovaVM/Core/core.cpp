@@ -54,6 +54,25 @@ inline void copy_row(uint8_t *dst, const uint8_t *src, size_t bytes) {
     std::memcpy(dst, src, bytes);
 }
 
+// Clip rect (x,y,w,h) to fb_w x fb_h in int64 so guest-controlled
+// coordinates near INT_MIN/INT_MAX cannot overflow int arithmetic.
+// On success returns true and the clipped origin/size; (ox,oy) is
+// how many source pixels were skipped on the left/top.
+inline bool clip_rect(int fb_w, int fb_h, int x, int y, int w, int h,
+                      int *cx, int *cy, int *cw, int *ch,
+                      int *ox, int *oy) {
+    if (fb_w <= 0 || fb_h <= 0 || w <= 0 || h <= 0) return false;
+    const int64_t x0 = std::max<int64_t>(x, 0);
+    const int64_t y0 = std::max<int64_t>(y, 0);
+    const int64_t x1 = std::min<int64_t>((int64_t)x + w, fb_w);
+    const int64_t y1 = std::min<int64_t>((int64_t)y + h, fb_h);
+    if (x1 <= x0 || y1 <= y0) return false;
+    *cx = (int)x0; *cy = (int)y0;
+    *cw = (int)(x1 - x0); *ch = (int)(y1 - y0);
+    *ox = (int)(x0 - x); *oy = (int)(y0 - y);
+    return true;
+}
+
 inline void move_row(uint8_t *dst, const uint8_t *src, size_t bytes) {
     // Overlap-safe: memmove is NEON-optimised in libSystem.
     std::memmove(dst, src, bytes);
@@ -65,15 +84,14 @@ extern "C" {
 
 void core_blit(uint8_t *fb, int fb_w, int fb_h,
                const uint8_t *src, int x, int y, int w, int h) {
-    if (!fb || !src || w <= 0 || h <= 0 || fb_w <= 0 || fb_h <= 0) return;
+    if (!fb || !src) return;
     // Clip on all four sides: a rect hanging off the left/top edge
     // must skip the corresponding source pixels, never write
     // before the framebuffer (stability: guest-controlled coords).
-    const int cx = std::max(x, 0), cy = std::max(y, 0);
-    const int cw = std::min(w - (cx - x), fb_w - cx);
-    const int rows = std::min(h - (cy - y), fb_h - cy);
-    if (cw <= 0 || rows <= 0) return;
-    const uint8_t *s0 = src + ((size_t)(cy - y) * w + (cx - x)) * 4;
+    int cx, cy, cw, rows, ox, oy;
+    if (!clip_rect(fb_w, fb_h, x, y, w, h, &cx, &cy, &cw, &rows, &ox, &oy))
+        return;
+    const uint8_t *s0 = src + ((size_t)oy * w + ox) * 4;
     for (int r = 0; r < rows; ++r) {
         if (r + 1 < rows) prefetch_read(s0 + (size_t)(r + 1) * w * 4);
         copy_row(fb + ((size_t)(cy + r) * fb_w + cx) * 4,
@@ -84,16 +102,19 @@ void core_blit(uint8_t *fb, int fb_w, int fb_h,
 void core_copy_rect(uint8_t *fb, int fb_w, int fb_h,
                     int sx, int sy, int dx, int dy, int w, int h) {
     if (!fb || w <= 0 || h <= 0 || fb_w <= 0 || fb_h <= 0) return;
-    // Joint clip: shifting the destination window left/up must
-    // shift the source window by the same amount.
-    if (dx < 0) { sx -= dx; w += dx; dx = 0; }
-    if (dy < 0) { sy -= dy; h += dy; dy = 0; }
-    if (sx < 0) { dx -= sx; w += sx; sx = 0; }
-    if (sy < 0) { dy -= sy; h += sy; sy = 0; }
-    const int row_bytes = std::min({w, fb_w - dx, fb_w - sx}) * 4;
-    if (row_bytes <= 0) return;
-    const int rows = std::min({h, fb_h - dy, fb_h - sy});
-    if (rows <= 0) return;
+    // Joint clip in int64 (guest coords): shifting the destination
+    // window left/up must shift the source window by the same amount.
+    int64_t gsx = sx, gsy = sy, gdx = dx, gdy = dy, gw = w, gh = h;
+    if (gdx < 0) { gsx -= gdx; gw += gdx; gdx = 0; }
+    if (gdy < 0) { gsy -= gdy; gh += gdy; gdy = 0; }
+    if (gsx < 0) { gdx -= gsx; gw += gsx; gsx = 0; }
+    if (gsy < 0) { gdy -= gsy; gh += gsy; gsy = 0; }
+    gw = std::min({gw, (int64_t)fb_w - gdx, (int64_t)fb_w - gsx});
+    gh = std::min({gh, (int64_t)fb_h - gdy, (int64_t)fb_h - gsy});
+    if (gw <= 0 || gh <= 0) return;
+    sx = (int)gsx; sy = (int)gsy; dx = (int)gdx; dy = (int)gdy;
+    const int row_bytes = (int)gw * 4;
+    const int rows = (int)gh;
     // Overlap: copy away from the overlap direction.
     if (dy > sy) {
         for (int r = rows - 1; r >= 0; --r) {
@@ -113,13 +134,14 @@ void core_copy_rect(uint8_t *fb, int fb_w, int fb_h,
     }
 }
 
-void core_dirty_reset(CoreDirty *d) { d->valid = 0; }
+void core_dirty_reset(CoreDirty *d) { if (d) d->valid = 0; }
 
 void core_dirty_add(CoreDirty *d, int fb_w, int fb_h,
                     int x, int y, int w, int h) {
-    const int cx = std::max(x, 0), cy = std::max(y, 0);
-    const int cw = std::min(w, fb_w - cx), ch = std::min(h, fb_h - cy);
-    if (cw <= 0 || ch <= 0) return;
+    if (!d) return;
+    int cx, cy, cw, ch, ox, oy;
+    if (!clip_rect(fb_w, fb_h, x, y, w, h, &cx, &cy, &cw, &ch, &ox, &oy))
+        return;
     if (!d->valid) {
         d->x0 = cx; d->y0 = cy; d->x1 = cx + cw; d->y1 = cy + ch;
         d->valid = 1;
@@ -132,6 +154,7 @@ void core_dirty_add(CoreDirty *d, int fb_w, int fb_h,
 }
 
 int core_pointer_msg(uint8_t *out, int x, int y, uint8_t buttons) {
+    if (!out) return 0;
     out[0] = 5; out[1] = buttons;
     out[2] = (uint8_t)(x >> 8); out[3] = (uint8_t)x;
     out[4] = (uint8_t)(y >> 8); out[5] = (uint8_t)y;
@@ -139,6 +162,7 @@ int core_pointer_msg(uint8_t *out, int x, int y, uint8_t buttons) {
 }
 
 int core_key_msg(uint8_t *out, uint32_t keysym, int down) {
+    if (!out) return 0;
     out[0] = 4; out[1] = down ? 1 : 0; out[2] = 0; out[3] = 0;
     out[4] = (uint8_t)(keysym >> 24); out[5] = (uint8_t)(keysym >> 16);
     out[6] = (uint8_t)(keysym >> 8);  out[7] = (uint8_t)keysym;
@@ -146,6 +170,7 @@ int core_key_msg(uint8_t *out, uint32_t keysym, int down) {
 }
 
 int core_type_msgs(uint8_t *out, const uint32_t *keysyms, int count) {
+    if (!out || !keysyms || count <= 0) return 0;
     int n = 0;
     for (int i = 0; i < count; ++i) {
         n += core_key_msg(out + n, keysyms[i], 1);
@@ -157,17 +182,25 @@ int core_type_msgs(uint8_t *out, const uint32_t *keysyms, int count) {
 CoreFPS core_fps_make(void) { CoreFPS f{}; return f; }
 
 void core_fps_push(CoreFPS *f, uint64_t now_ns) {
+    if (!f) return;
+    f->head &= 127;
+    if (f->count < 0) f->count = 0;
+    if (f->count > 128) f->count = 128;
     f->ts[f->head] = now_ns;
     f->head = (f->head + 1) & 127;
     if (f->count < 128) ++f->count;
 }
 
 double core_fps_value(const CoreFPS *f, uint64_t now_ns) {
+    if (!f) return 0;
     const uint64_t window = 1000000000ull;  // 1 s
+    const int count = std::min(std::max(f->count, 0), 128);
     int n = 0;
-    for (int i = 0; i < f->count; ++i) {
+    for (int i = 0; i < count; ++i) {
         int idx = (f->head - 1 - i) & 127;
-        if (now_ns - f->ts[idx] > window) break;
+        // A timestamp in the future (clock step) counts as fresh,
+        // not as unsigned-underflow ancient.
+        if (f->ts[idx] <= now_ns && now_ns - f->ts[idx] > window) break;
         ++n;
     }
     return (double)n;
@@ -182,6 +215,7 @@ struct CoreRing {
 };
 
 CoreRing *core_ring_create(size_t capacity) {
+    if (capacity == 0) return nullptr;  // write/drain divide by cap
     auto *r = new CoreRing;
     r->buf = new uint8_t[capacity];
     r->cap = capacity;
@@ -196,6 +230,7 @@ void core_ring_destroy(CoreRing *r) {
 }
 
 void core_ring_write(CoreRing *r, const uint8_t *data, size_t len) {
+    if (!r || !data || len == 0 || r->cap == 0) return;
     if (len >= r->cap) {  // keep only the newest capacity bytes
         data += len - r->cap;
         len = r->cap;
@@ -211,6 +246,7 @@ void core_ring_write(CoreRing *r, const uint8_t *data, size_t len) {
 }
 
 size_t core_ring_drain(CoreRing *r, uint8_t *out, size_t cap) {
+    if (!r || !out || cap == 0 || r->cap == 0) return 0;
     size_t n = std::min(cap, r->size);
     size_t first = std::min(n, r->cap - r->head);
     std::memcpy(out, r->buf + r->head, first);
@@ -220,7 +256,7 @@ size_t core_ring_drain(CoreRing *r, uint8_t *out, size_t cap) {
     return n;
 }
 
-size_t core_ring_pending(const CoreRing *r) { return r->size; }
+size_t core_ring_pending(const CoreRing *r) { return r ? r->size : 0; }
 
 uint64_t core_now_ns(void) {
     struct timespec ts;
@@ -231,9 +267,8 @@ uint64_t core_now_ns(void) {
 }  // extern "C"
 
 // ---- Assembly-supercharged extras --------------------------------------
-// Declared in core.h via the same C ABI; kept here so the header
-// stays the single surface Swift sees. (Declarations appended to
-// core.h by the build; see docs/BOOST.md "Ассемблер".)
+// Declared in core.h via the same C ABI; the header stays the
+// single surface Swift sees (see docs/BOOST.md "Ассемблер").
 extern "C" {
 
 // CRC32C (Castagnoli) with the ARM crc32 instructions: one
@@ -242,6 +277,7 @@ extern "C" {
 // comes close; __crc32cd intrinsic exists but the asm form
 // avoids header/feature-test friction in the Xcode build.
 uint32_t core_crc32c(const uint8_t *data, size_t len, uint32_t crc) {
+    if (!data) return crc;
 #if defined(__aarch64__)
     uint32_t c = crc;
     while (len >= 8) {
@@ -287,9 +323,13 @@ int core_popcount64(uint64_t mask) {
 // by popcount ratio.
 int core_dirty_tiles(uint64_t *mask, int tiles_x, int fb_w, int fb_h,
                      int x, int y, int w, int h) {
-    const int cx = std::max(x, 0), cy = std::max(y, 0);
-    const int cw = std::min(w, fb_w - cx), ch = std::min(h, fb_h - cy);
-    if (cw <= 0 || ch <= 0) return 0;
+    // tiles_x must cover the whole frame width, else tile indices
+    // alias into the next row's bits (or past the mask).
+    if (!mask || fb_w <= 0 || fb_h <= 0 || (int64_t)tiles_x * 64 < fb_w)
+        return 0;
+    int cx, cy, cw, ch, ox, oy;
+    if (!clip_rect(fb_w, fb_h, x, y, w, h, &cx, &cy, &cw, &ch, &ox, &oy))
+        return 0;
     const int tx0 = cx >> 6, ty0 = cy >> 6;
     const int tx1 = (cx + cw - 1) >> 6, ty1 = (cy + ch - 1) >> 6;
     int added = 0;
@@ -305,6 +345,7 @@ int core_dirty_tiles(uint64_t *mask, int tiles_x, int fb_w, int fb_h,
 }
 
 int core_dirty_tile_count(const uint64_t *mask, int words) {
+    if (!mask || words <= 0) return 0;
     int n = 0;
     for (int i = 0; i < words; ++i) n += core_popcount64(mask[i]);
     return n;
@@ -318,7 +359,11 @@ int core_dirty_tile_count(const uint64_t *mask, int words) {
 // union), while diagonal changes stay a few small rectangles.
 int core_dirty_runs(const uint64_t *mask, int tiles_x, int tiles_y,
                     int fb_w, int fb_h, CoreRect *out, int out_cap) {
-    if (!mask || !out || tiles_x <= 0 || tiles_y <= 0) return -1;
+    if (!mask || !out || tiles_x <= 0 || tiles_y <= 0 ||
+        fb_w <= 0 || fb_h <= 0 || out_cap < 0)
+        return -1;
+    if ((int64_t)tiles_x * 64 < fb_w || (int64_t)tiles_y * 64 < fb_h)
+        return -1;  // mask layout does not cover the frame
     int count = 0;
     int prev_start = 0, prev_count = 0;  // rects ending at previous row
     for (int ty = 0; ty < tiles_y; ++ty) {
@@ -375,13 +420,16 @@ int core_choose_upload(int64_t union_px, int64_t tile_px, int runs,
                        int64_t full_px) {
     if (full_px <= 0 || (union_px <= 0 && tile_px <= 0)) return 0;
     const int64_t kCallPx = 16384;
+    // Compare without adding the call charge to a pixel area, so
+    // absurd inputs near INT64_MAX cannot overflow into a win.
     int64_t best = full_px;
     int plan = 3;
-    if (union_px > 0 && union_px + kCallPx < best) {
+    if (union_px > 0 && union_px < best - kCallPx) {
         best = union_px + kCallPx;
         plan = 1;
     }
-    if (tile_px > 0 && runs > 0 &&
+    if (tile_px > 0 && runs > 0 && tile_px < best &&
+        (int64_t)runs < (best - tile_px) / kCallPx + 1 &&
         tile_px + (int64_t)runs * kCallPx < best) {
         plan = 2;
     }

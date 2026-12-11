@@ -5,6 +5,10 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 ENGINE="${ENGINE:-source}"
+case "$ENGINE" in
+  source|extract|gpu) ;;
+  *) echo "ERROR: ENGINE must be source|extract|gpu, got '$ENGINE'" >&2; exit 1 ;;
+esac
 
 echo "== Xcode / iOS SDK =="
 # Выбираем самый новый Xcode на раннере, если есть несколько.
@@ -18,38 +22,48 @@ xcodebuild -version
 SDK=$(xcrun --sdk iphoneos --show-sdk-version)
 echo "iPhoneOS SDK: $SDK"
 case "$SDK" in
-  26.*|2[7-9].*|[3-9][0-9].*) ;;
+  26|26.*|2[7-9].*|[3-9][0-9].*) ;;
   *) echo "ERROR: нужен iOS 26 SDK для Liquid Glass, на раннере $SDK"; exit 1 ;;
 esac
 
 echo "== Build tools =="
 brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
-if [ ! -d Frameworks/qemu-aarch64-softmmu.framework ]; then
-  brew install bison pkg-config gettext glib-utils nasm make meson cmake || true
-  brew install llvm || true
-  python3 -m pip install --break-system-packages six pyparsing setuptools pyyaml distlib mako || \
-    python3 -m pip install six pyparsing setuptools pyyaml distlib mako
-fi
 
 echo "== Engine ($ENGINE) =="
-# Кэш CI не знает про изменения скриптов: сверяем штамп.
+# Кэш CI не знает про изменения скриптов: сверяем штамп. Штамп
+# пишется по ФАКТИЧЕСКОМУ движку: fallback extract под штампом
+# source отравил бы кэш (следующий source-ран молча взял бы extract
+# и никогда не перепробовал план А).
 STAMP=$(cat scripts/build-engine.sh scripts/build-engine-gpu.sh scripts/fetch-engine.sh | shasum -a 256 | cut -d' ' -f1)
-if [ -d Frameworks/qemu-aarch64-softmmu.framework ] && [ "$(cat Frameworks/.engine-stamp 2>/dev/null)" = "$ENGINE:$STAMP" ]; then
+if [ -f Frameworks/qemu-aarch64-softmmu.framework/qemu-aarch64-softmmu ] && [ "$(cat Frameworks/.engine-stamp 2>/dev/null)" = "$ENGINE:$STAMP" ]; then
   echo "Engine from cache ($ENGINE)"
 else
+  if [ "$ENGINE" != "extract" ]; then
+    brew install bison pkg-config gettext glib-utils nasm make meson cmake || true
+    brew install llvm || true
+    python3 -m pip install --break-system-packages six pyparsing setuptools pyyaml distlib mako || \
+      python3 -m pip install six pyparsing setuptools pyyaml distlib mako
+  fi
   rm -rf Frameworks
+  ACTUAL="$ENGINE"
   case "$ENGINE" in
     extract) bash scripts/fetch-engine.sh ;;
     gpu) bash scripts/build-engine-gpu.sh ;;  # без молчаливого фолбэка, docs/GPU.md
-    *)
+    source)
       if ! bash scripts/build-engine.sh; then
         echo "WARNING: plan A failed, using extracted UTM SE engine (plan B)"
         rm -rf Frameworks
         bash scripts/fetch-engine.sh
+        ACTUAL="extract"
       fi
       ;;
   esac
-  echo "$ENGINE:$STAMP" > Frameworks/.engine-stamp
+  test -f Frameworks/qemu-aarch64-softmmu.framework/qemu-aarch64-softmmu || {
+    echo "ERROR: engine build produced no qemu-aarch64-softmmu binary" >&2; exit 1; }
+  echo "$ACTUAL:$STAMP" > Frameworks/.engine-stamp
+  if [ "$ACTUAL" != "$ENGINE" ]; then
+    echo "WARNING: requested $ENGINE, packaged engine is $ACTUAL"
+  fi
 fi
 
 echo "== Verify engine dependencies =="
@@ -62,7 +76,12 @@ present = {p.name[:-len(".framework")] for p in fw_dir.glob("*.framework")}
 missing = set()
 for fw in sorted(present):
     binary = fw_dir / f"{fw}.framework" / fw
-    out = subprocess.run(["otool", "-L", str(binary)], capture_output=True, text=True).stdout
+    if not binary.is_file():
+        sys.exit(f"Framework binary missing: {binary}")
+    r = subprocess.run(["otool", "-L", str(binary)], capture_output=True, text=True)
+    if r.returncode != 0:
+        sys.exit(f"otool failed for {binary}: {r.stderr.strip()}")
+    out = r.stdout
     for dep in re.findall(r"@rpath/([^/]+)\.framework/", out):
         if dep not in present:
             missing.add(dep)
@@ -78,9 +97,13 @@ present = sorted(p.name[:-len(".framework")] for p in pathlib.Path("Frameworks")
 deps = "\n".join(
     f"      - framework: Frameworks/{fw}.framework\n        embed: true\n        codeSign: true"
     for fw in present)
+if "qemu-aarch64-softmmu" not in present:
+    raise SystemExit(f"qemu-aarch64-softmmu.framework missing, present: {present}")
 yml = pathlib.Path("project.yml").read_text()
-yml = re.sub(r"(    dependencies:\n)(?:.*\n)*?(    info:)",
-             lambda m: m.group(1) + deps + "\n" + m.group(2), yml, count=1)
+yml, n = re.subn(r"(    dependencies:\n)(?:.*\n)*?(    info:)",
+                 lambda m: m.group(1) + deps + "\n" + m.group(2), yml, count=1)
+if n != 1:
+    raise SystemExit("project.yml: dependencies block not found, not synced")
 pathlib.Path("project.yml").write_text(yml)
 print("project.yml dependencies:", present)
 PYEOF
@@ -91,6 +114,7 @@ xcodebuild -project LinovaVM.xcodeproj \
   -scheme LinovaVM \
   -configuration Release \
   -sdk iphoneos \
+  -destination 'generic/platform=iOS' \
   -derivedDataPath build \
   CODE_SIGNING_ALLOWED=NO \
   build
@@ -99,7 +123,20 @@ echo "== Package IPA =="
 APP=build/Build/Products/Release-iphoneos/LinovaVM.app
 test -d "$APP" || { echo "ERROR: LinovaVM.app not produced"; find build -maxdepth 4; exit 1; }
 test -d "$APP/Frameworks/qemu-aarch64-softmmu.framework" || { echo "ERROR: QEMU engine missing from app bundle"; ls "$APP"; exit 1; }
-plutil -p "$APP/Info.plist" | head -30
+plutil -p "$APP/Info.plist" | head -30 || true
+# Ad-hoc sign with entitlements: Xcode built unsigned
+# (CODE_SIGNING_ALLOWED=NO), so without this the IPA carries no
+# entitlements at all and get-task-allow / increased-memory-limit
+# never reach SideStore/AltStore to preserve. Frameworks first,
+# then the app (deep signing would stamp app entitlements onto
+# every framework).
+for fw in "$APP"/Frameworks/*.framework; do
+  [ -d "$fw" ] || continue
+  codesign --force --sign - "$fw"
+done
+codesign --force --sign - \
+  --entitlements LinovaVM/Resources/LinovaVM.entitlements "$APP"
+codesign --verify --deep "$APP"
 rm -rf Payload LinovaVM.ipa
 mkdir -p Payload
 cp -R "$APP" Payload/

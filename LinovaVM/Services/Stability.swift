@@ -5,6 +5,11 @@ import Darwin
 /// Everything here is cheap and local — no network, no guest
 /// cooperation needed, so it works exactly when things are broken.
 enum Stability {
+    /// journal() is called from the main actor, the QEMU thread
+    /// and the VNC thread; without a lock two appends (or an
+    /// append racing the 256 KB truncate) interleave/lose lines.
+    private static let journalLock = NSLock()
+
     static var journalURL: URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory,
                                             in: .userDomainMask)[0]
@@ -15,6 +20,8 @@ enum Stability {
     /// Append one timestamped line; journal is capped so a crash
     /// loop cannot fill the disk it is supposed to protect.
     static func journal(_ event: String) {
+        journalLock.lock()
+        defer { journalLock.unlock() }
         let line = "\(ISO8601DateFormatter().string(from: Date())) \(event)\n"
         let url = journalURL
         if let fh = try? FileHandle(forWritingTo: url) {
@@ -70,10 +77,14 @@ enum Stability {
     static func safeModeConfig(_ config: VMConfig) -> VMConfig {
         var c = config
         c.cpuCores = 1
-        c.memoryMB = 512
+        // Only shrink: a 256 MB / 640x360 setup must not grow
+        // in the mode meant to boot on minimal resources.
+        c.memoryMB = min(512, config.memoryMB)
         c.graphicsMode = .software
-        c.displayOverrideWidth = 854
-        c.displayOverrideHeight = 480
+        if c.displayWidth > 854 {
+            c.displayOverrideWidth = 854
+            c.displayOverrideHeight = 480
+        }
         c.cpuOverride = 1
         c.jitCacheOverrideMB = 128
         return c

@@ -2,6 +2,12 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct SettingsView: View {
+    private func profileTitle(_ p: Profile) -> String {
+        if p == .custom {
+            return vm.customProfile?.customProfileName ?? vm.config.customProfileName
+        }
+        return p.rawValue
+    }
     @EnvironmentObject var vm: VMController
     @Environment(\.dismiss) var dismiss
     @State private var confirmReset = false
@@ -77,10 +83,7 @@ struct SettingsView: View {
                                                 .foregroundStyle(.green)
                                         }
                                     }
-                                    Text(p == .custom
-                                         ? (vm.customProfile?.customProfileName
-                                            ?? vm.config.customProfileName)
-                                         : p.rawValue)
+                                    Text(profileTitle(p))
                                         .font(.subheadline.bold())
                                         .foregroundStyle(.primary)
                                         .multilineTextAlignment(.leading)
@@ -585,6 +588,7 @@ private struct SnapshotPreview: View {
         .background(.quaternary)
         .clipShape(RoundedRectangle(cornerRadius: 6))
         .task(id: snap.id) {
+            image = nil
             if let url = await vm.snapshotPreviewURL(snap),
                let data = try? Data(contentsOf: url) {
                 image = UIImage(data: data)

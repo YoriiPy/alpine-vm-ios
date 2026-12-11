@@ -82,6 +82,10 @@ enum SetupScript {
         "mkdir -p /etc/lightdm/lightdm.conf.d && printf '[Seat:*]\\nautologin-user=gasan\\nautologin-user-timeout=0\\n' > /etc/lightdm/lightdm.conf.d/99-autologin.conf",
         // Save everything into the apkovl overlay on /dev/vda1.
         "lbu include /root",
+        // /home is not in the default apkovl (only /etc + apk
+        // world): without this the XFCE config above and the
+        // user's files vanish on reboot.
+        "lbu include /home/gasan",
         "LBU_BACKUPDIR=/media/vda1 lbu commit -d",
         "echo '=== Setup done. Starting LightDM now; after reboot it starts by itself. Login: gasan / alpine ==='",
         "rc-service zram-init start; rc-service dbus start; rc-service elogind start; rc-service sshd start; rc-service acpid start; rc-service lightdm start",

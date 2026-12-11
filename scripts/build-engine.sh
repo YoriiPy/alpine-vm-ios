@@ -146,14 +146,30 @@ if not GPU:
     s = s.replace(old_deps, new_deps)
 
 # --- final build sequence: no spice client, no Vulkan/D3D drivers ---
-sub("build_spice_client\n", "")
+# Remove EVERY call site (any indent), not just the first at column
+# 0: a surviving call would build against sources download_all no
+# longer fetches. The "name () {" definition does not match.
+def sub_calls(name):
+    global s
+    s, n = re.subn(rf"(?m)^[ \t]*{name}[ \t]*$", ":", s)
+    if n == 0:
+        sys.exit(f"PATCH FAILED: no call site found for {name}")
+    print(f"{name} calls neutralized: {n}")
+
+sub_calls("build_spice_client")
 if not GPU:
-    sub("build_vulkan_drivers\n", "")
-sub("build_d3d_drivers\n", "")
+    sub_calls("build_vulkan_drivers")
+sub_calls("build_d3d_drivers")
 
 # --- gst tail: gstreamer is not built, remove_shared_gst_plugins
-# would find(1) a missing dir and kill the set -e script at the end
-s, n = re.subn(r"(?m)^remove_shared_gst_plugins.*$", ":", s)
+# would find(1) a missing dir and kill the set -e script at the end.
+# Neutralize call sites only: the definition line
+# "remove_shared_gst_plugins () {" must survive, or its body is
+# orphaned and the patched script is a bash syntax error.
+s, n = re.subn(r"(?m)^[ \t]*remove_shared_gst_plugins(?:[ \t]+(?!\()[^\n]*)?$",
+               ":", s)
+if n == 0:
+    sys.exit("PATCH FAILED: no remove_shared_gst_plugins call site found")
 print(f"remove_shared_gst_plugins calls neutralized: {n}")
 
 # --- QEMU configure: one target, VNC graphics, TCG JIT, everything else off ---

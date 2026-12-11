@@ -1,4 +1,5 @@
 import Foundation
+import Combine
 
 /// STEAL (Telegram Saved Messages): an inbox folder that is the
 /// single obvious place for files moving iOS <-> guest.
@@ -79,7 +80,9 @@ final class InboxStore: ObservableObject {
     /// only needs coreutils/busybox base64, present in Alpine.
     func guestTransferLines(for item: Item) -> [String]? {
         guard item.size <= Self.serialLimit,
-              let data = try? Data(contentsOf: item.url) else { return nil }
+              !item.name.contains("\n"), !item.name.contains("\r"),
+              let data = try? Data(contentsOf: item.url),
+              Int64(data.count) <= Self.serialLimit else { return nil }
         let b64 = data.base64EncodedString()
         let safeName = item.name.replacingOccurrences(of: "'", with: "_")
         var lines = ["mkdir -p ~/Inbox && cat > ~/Inbox/'\(safeName)'.b64 <<'ALPINE_EOF'"]

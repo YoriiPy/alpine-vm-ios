@@ -178,6 +178,75 @@ void test_copy_rect_clipping() {
     assert(fb2[8] == 1);
 }
 
+void test_dirty_negative_coords() {
+    // Rect hanging off the left/top edge: only the on-screen part
+    // counts. Regression: cw used to be min(w, fb_w-cx), so a rect
+    // at (-32,-32,64,64) dirtied 64x64 instead of 32x32, and a
+    // fully off-screen rect dirtied the corner.
+    CoreDirty d{};
+    core_dirty_reset(&d);
+    core_dirty_add(&d, 128, 128, -32, -32, 64, 64);
+    assert(d.valid && d.x0 == 0 && d.y0 == 0 && d.x1 == 32 && d.y1 == 32);
+    CoreDirty off{};
+    core_dirty_reset(&off);
+    core_dirty_add(&off, 128, 128, -100, 0, 50, 50);
+    assert(!off.valid);
+    core_dirty_add(nullptr, 128, 128, 0, 0, 10, 10);  // no crash
+    core_dirty_reset(nullptr);
+
+    Mask m(128, 128);
+    m.dirty(-32, -32, 64, 64);  // only tile (0,0)
+    assert(m.tiles() == 1);
+    Mask off2(128, 128);
+    off2.dirty(-100, 0, 50, 50);
+    assert(off2.tiles() == 0);
+}
+
+void test_ring_and_msgs() {
+    assert(core_ring_create(0) == nullptr);
+    assert(core_ring_pending(nullptr) == 0);
+    CoreRing *r = core_ring_create(8);
+    assert(r != nullptr);
+    const uint8_t in1[] = "abcdefghij";  // longer than capacity
+    core_ring_write(r, in1, 10);
+    assert(core_ring_pending(r) == 8);
+    uint8_t out[16] = {};
+    assert(core_ring_drain(r, out, sizeof out) == 8);
+    assert(std::memcmp(out, "cdefghij", 8) == 0);
+    // Wrap: write 6, drain 4, write 6 -> oldest 4 overwritten.
+    core_ring_write(r, (const uint8_t *)"123456", 6);
+    assert(core_ring_drain(r, out, 4) == 4);
+    core_ring_write(r, (const uint8_t *)"ABCDEF", 6);
+    assert(core_ring_pending(r) == 8);
+    assert(core_ring_drain(r, out, sizeof out) == 8);
+    assert(std::memcmp(out, "56ABCDEF", 8) == 0);
+    core_ring_destroy(r);
+    core_ring_destroy(nullptr);
+
+    uint8_t msg[32] = {};
+    assert(core_pointer_msg(msg, 0x1234, 0x00ff, 1) == 6);
+    assert(msg[0] == 5 && msg[1] == 1 && msg[2] == 0x12 && msg[3] == 0x34);
+    assert(msg[4] == 0x00 && msg[5] == 0xff);
+    assert(core_pointer_msg(nullptr, 0, 0, 0) == 0);
+    const uint32_t ks[] = {0x61, 0xff0d};
+    assert(core_type_msgs(msg, ks, 2) == 32);
+    assert(msg[0] == 4 && msg[1] == 1 && msg[7] == 0x61);
+    assert(msg[8] == 4 && msg[9] == 0);  // key-up pair
+    assert(core_type_msgs(msg, ks, 0) == 0);
+    assert(core_type_msgs(nullptr, ks, 2) == 0);
+}
+
+void test_copy_rect_overlap() {
+    // Overlapping move down: must copy bottom-up or rows smear.
+    uint8_t fb[2 * 4 * 4] = {};
+    for (int i = 0; i < 8; ++i) fb[i * 4] = (uint8_t)i;
+    core_copy_rect(fb, 2, 4, 0, 0, 0, 1, 2, 3);
+    assert(fb[0] == 0 && fb[4] == 1);          // row 0 untouched
+    assert(fb[8] == 0 && fb[12] == 1);         // row 1 = old row 0
+    assert(fb[16] == 2 && fb[20] == 3);        // row 2 = old row 1
+    assert(fb[24] == 4 && fb[28] == 5);        // row 3 = old row 2
+}
+
 }  // namespace
 
 int main() {
@@ -192,6 +261,9 @@ int main() {
     test_crc_and_fps_still_work();
     test_blit_clipping();
     test_copy_rect_clipping();
+    test_dirty_negative_coords();
+    test_ring_and_msgs();
+    test_copy_rect_overlap();
     std::printf("core_tests: all passed\n");
     return 0;
 }

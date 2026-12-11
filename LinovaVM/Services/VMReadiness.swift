@@ -145,7 +145,10 @@ enum VMReadiness {
     /// No JIT and heat both raise drain per useful frame.
     static func sessionBudget(_ i: Inputs) -> Int? {
         guard !i.charging, i.batteryLevel > 0.15 else { return nil }
-        var drainPerHour = 10.0 + 8.0 * Double(max(5, i.fpsCap)) / 60.0
+        // Cap the presentation term at 60 FPS: a manual 120/240
+        // limit cannot present faster than the display refresh,
+        // and must not quadruple the drain estimate.
+        var drainPerHour = 10.0 + 8.0 * Double(min(60, max(5, i.fpsCap))) / 60.0
         if !i.jitAvailable { drainPerHour *= 1.3 }
         if i.thermalSeverity >= 2 { drainPerHour *= 1.2 }
         if i.lowPowerMode { drainPerHour *= 0.8 }

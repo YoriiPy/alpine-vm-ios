@@ -28,10 +28,6 @@ enum DeviceGovernor {
     /// aggressive+cool (battery/cold profiles) cuts early and hard.
     /// Critical heat is always respected — no setting cooks the phone.
     static func decide(userLimit: Int, config: VMConfig) -> Decision {
-        // Explicit user choice (30/60/unlimited) is never overridden.
-        if userLimit > 0 {
-            return Decision(fpsCap: userLimit, reason: "лимит задан вручную")
-        }
         let thermal = ProcessInfo.processInfo.thermalState
         let lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
         if !UIDevice.current.isBatteryMonitoringEnabled {
@@ -66,11 +62,20 @@ enum DeviceGovernor {
         case .balanced: caps = [60, 45, 20, 10]
         case .aggressive: caps = [45, 30, 15, 5]
         }
+        // Explicit user/profile choice wins normally — but
+        // critical heat is always respected (see header): a
+        // profile-pinned 30 FPS must not cook the phone, and the
+        // cap must never *raise* a lower manual limit either.
+        if userLimit > 0, severity < 3 {
+            return Decision(fpsCap: userLimit, reason: "лимит задан вручную")
+        }
         if severity > 0 {
             let why = ["", "тёплое устройство, держим sustained-скорость без троттлинга",
                        "устройство горячее, снижаем FPS",
                        "устройство перегрето, бережём CPU для JIT"][severity]
-            return Decision(fpsCap: caps[severity], reason: why)
+            let cap = userLimit > 0 ? min(userLimit, caps[severity])
+                                    : caps[severity]
+            return Decision(fpsCap: cap, reason: why)
         }
         let saverCap = config.governorAggressiveness == .aggressive ? 15
             : config.governorAggressiveness == .gentle ? 30 : 20
@@ -131,7 +136,7 @@ extension DeviceGovernor {
 
         if thermal == .critical {
             c.cpuOverride = 1; c.jitCacheOverrideMB = 128
-            c.displayOverrideWidth = 854; c.displayOverrideHeight = 480
+            shrinkDisplay(&c, toWidth: 854, height: 480)
             return (c, "перегрев: 1 ядро, кэш JIT 128 МБ, 854×480 — холод важнее пика")
         }
         // Thermal limit: cool shrinks already when merely warm,
@@ -143,7 +148,7 @@ extension DeviceGovernor {
                 || config.governorAggressiveness == .aggressive)
         if shrinkHard || shrinkWarm || lowPower || (!charging && battery >= 0 && battery < 0.15) {
             c.cpuOverride = 2; c.jitCacheOverrideMB = 256
-            c.displayOverrideWidth = 960; c.displayOverrideHeight = 540
+            shrinkDisplay(&c, toWidth: 960, height: 540)
             return (c, "тепло/батарея: до 2 ядер, кэш JIT до 256 МБ, 960×540 — sustained без троттлинга")
         }
         if !JITManager.isAvailable {
@@ -156,6 +161,17 @@ extension DeviceGovernor {
             return (c, "тепло в пределах лимита профиля: ресурсы целиком, FPS режет губернатор")
         }
         return (c, "холодно и JIT включён: полный профиль")
+    }
+
+    /// The plan only ever shrinks: a battery/cold/server profile
+    /// already at 854x480 (or a manual 640x360) must not be
+    /// *raised* to the thermal tier's 960x540.
+    private static func shrinkDisplay(_ c: inout VMConfig,
+                                      toWidth w: Int, height h: Int) {
+        if c.displayWidth > w {
+            c.displayOverrideWidth = w
+            c.displayOverrideHeight = h
+        }
     }
 }
 
@@ -182,10 +198,15 @@ extension DeviceGovernor {
     static func resolutionStep(measuredFPS: Double, fpsCap: Int,
                                thermal: ProcessInfo.ThermalState) -> Int {
         guard fpsCap > 0, measuredFPS >= 8 else { return 0 }
-        if measuredFPS < Double(fpsCap) * 0.7 { return -1 }
+        // Presentation cannot exceed the display refresh: a
+        // manual 120/240 ("без лимита") cap is not a target the
+        // guest can hit, and comparing against it would step
+        // the resolution down to the ladder floor every session.
+        let target = Double(min(fpsCap, 60))
+        if measuredFPS < target * 0.7 { return -1 }
         // Step back up only with real headroom and a cool device:
         // raising pixels into a hot phone re-enters throttling.
-        if measuredFPS >= Double(fpsCap) * 0.95,
+        if measuredFPS >= target * 0.95,
            thermal == .nominal || thermal == .fair {
             return 1
         }

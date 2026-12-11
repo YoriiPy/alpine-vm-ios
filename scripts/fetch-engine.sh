@@ -53,7 +53,9 @@ WANTED=(
 if [ -f "$STAMP" ] && [ "$(cat "$STAMP")" = "$UTM_VERSION" ]; then
   missing=0
   for fw in "${WANTED[@]}"; do
-    [ -d "$FRAMEWORKS_DIR/$fw.framework" ] || missing=1
+    # Binary, not just the directory: a partial cache restore can
+    # leave empty .framework shells behind a matching stamp.
+    [ -f "$FRAMEWORKS_DIR/$fw.framework/$fw" ] || missing=1
   done
   if [ "$missing" -eq 0 ]; then
     echo "Frameworks already extracted (UTM SE $UTM_VERSION), skipping download."
@@ -89,7 +91,8 @@ find "$FRAMEWORKS_DIR" -maxdepth 1 -name '*.framework' -exec rm -rf {} +
 
 for fw in "${WANTED[@]}"; do
   echo "Extracting $fw.framework"
-  unzip -q "$TMP/UTM-SE.ipa" "Payload/UTM SE.app/Frameworks/$fw.framework/*" -d "$TMP/x"
+  unzip -q "$TMP/UTM-SE.ipa" "Payload/UTM SE.app/Frameworks/$fw.framework/*" -d "$TMP/x" || {
+    echo "ERROR: $fw.framework not found in UTM SE IPA" >&2; exit 1; }
   src="$TMP/x/Payload/UTM SE.app/Frameworks/$fw.framework"
   if [ ! -d "$src" ]; then
     echo "ERROR: $fw.framework not found in UTM SE IPA" >&2

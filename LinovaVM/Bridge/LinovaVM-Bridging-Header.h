@@ -13,9 +13,16 @@
 // Declared without const so Swift can pass its mutable C string
 // arrays directly; the real signature is const-qualified, which is
 // ABI-identical.
+#ifdef __cplusplus
+extern "C" {
+#endif
 int qemu_init(int argc, char *argv[], char *envp[]);
 void qemu_main_loop(void);
 void qemu_cleanup(void);
+#ifdef __cplusplus
+}
+#endif
 
-// Low-level C++/NEON core (LinovaVM/Core): hot paths.
-#include "core.h"
+// Low-level C++/NEON core (LinovaVM/Core): hot paths. Relative
+// include so the header resolves without HEADER_SEARCH_PATHS.
+#include "../Core/core.h"

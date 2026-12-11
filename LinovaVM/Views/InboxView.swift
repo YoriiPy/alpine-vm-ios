@@ -81,7 +81,7 @@ struct InboxView: View {
         }
     }
 
-    private func send(_ item: Item) {
+    private func send(_ item: InboxStore.Item) {
         guard let lines = inbox.guestTransferLines(for: item) else {
             notice = "Файл больше 2 МБ — передай через SCP: scp -P \(vm.config.sshPort) файл root@localhost:/root/Inbox/"
             return

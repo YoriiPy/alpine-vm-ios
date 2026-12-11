@@ -468,8 +468,8 @@ struct DisplayView: View {
         let originY = (size.height - drawnH) / 2
         let x = Int((point.x - originX) / scale)
         let y = Int((point.y - originY) / scale)
-        return (min(max(x, 0), vnc.guestWidth - 1),
-                min(max(y, 0), vnc.guestHeight - 1))
+        return (min(max(x, 0), max(vnc.guestWidth - 1, 0)),
+                min(max(y, 0), max(vnc.guestHeight - 1, 0)))
     }
 }
 

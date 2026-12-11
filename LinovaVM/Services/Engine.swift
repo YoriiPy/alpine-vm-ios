@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 /// Runs Alpine Linux (aarch64) on the QEMU ARM64 engine bundled with
 /// the app. Console is a Unix-socket serial port; control (shutdown,
@@ -55,7 +56,13 @@ final class Engine {
         }
     }
 
-    func start(config: VMConfig, paths: Paths) throws {
+    func start(config rawConfig: VMConfig, paths: Paths) throws {
+        // Never trust numeric fields blindly (sshPort is a free
+        // TextField): a negative diskGB would trap in UInt64()
+        // below and an out-of-range port makes QEMU refuse to
+        // start with no useful message.
+        var config = rawConfig
+        config.sanitize()
         guard !running else { return }
         guard !hasRun else { throw EngineError.alreadyRan }
         try? FileManager.default.removeItem(at: paths.serialSocket)
@@ -123,8 +130,14 @@ final class Engine {
     /// Hard quit via QMP (no guest cooperation).
     func forceStop() {
         qmpCommand("quit")
-        if socketFD >= 0 { close(socketFD); socketFD = -1 }
-        if qmpFD >= 0 { close(qmpFD); qmpFD = -1 }
+        // shutdown, not close: the reader threads are blocked in
+        // read() on these fds. Closing would let the fd number be
+        // reused (e.g. by VNC) while a reader still holds it, and
+        // that reader would steal bytes from the new socket. The
+        // engine runs once per process, so leaking the two fds
+        // until exit is the safe trade.
+        if socketFD >= 0 { shutdown(socketFD, Int32(SHUT_RDWR)); socketFD = -1 }
+        if qmpFD >= 0 { shutdown(qmpFD, Int32(SHUT_RDWR)); qmpFD = -1 }
     }
 
     func pause() { qmpCommand("stop") }
@@ -132,12 +145,24 @@ final class Engine {
 
     func send(_ text: String) {
         guard socketFD >= 0 else { return }
-        text.withCString { ptr in
-            _ = write(socketFD, ptr, strlen(ptr))
+        // Full write loop: a partial write silently truncates a
+        // guest command (or a base64 inbox chunk) mid-line.
+        let bytes = Array(text.utf8)
+        bytes.withUnsafeBufferPointer { buf in
+            var sent = 0
+            while sent < buf.count {
+                let n = write(socketFD, buf.baseAddress! + sent,
+                              buf.count - sent)
+                if n < 0, errno == EINTR { continue }
+                if n <= 0 { return }
+                sent += n
+            }
         }
     }
 
-    static func arguments(config: VMConfig, paths: Paths) -> [String] {
+    static func arguments(config rawConfig: VMConfig, paths: Paths) -> [String] {
+        var config = rawConfig
+        config.sanitize()
         // Diskless Alpine: no root=, network repo, DHCP over slirp.
         // modules= lists what the initramfs must load before switch_root;
         // every name here exists in the netboot initramfs (verified by
@@ -217,8 +242,11 @@ final class Engine {
         if config.enableNetwork {
             // Wide settings: NAT with or without the SSH forward.
             // No network at all = isolated guest (no netdev device).
+            // Bind loopback only: bare "tcp::port" listens on
+            // every interface, exposing guest SSH (known
+            // gasan/alpine login from SetupScript) to the LAN.
             let netdev = config.sshForwarding
-                ? "user,id=net0,hostfwd=tcp::\(config.sshPort)-:22"
+                ? "user,id=net0,hostfwd=tcp:127.0.0.1:\(config.sshPort)-:22"
                 : "user,id=net0"
             a += [
                 "-netdev", netdev,
@@ -284,7 +312,17 @@ final class Engine {
 
     private func qmpSend(_ text: String) {
         guard qmpFD >= 0 else { return }
-        text.withCString { _ = write(qmpFD, $0, strlen($0)) }
+        let bytes = Array(text.utf8)
+        bytes.withUnsafeBufferPointer { buf in
+            var sent = 0
+            while sent < buf.count {
+                let n = write(qmpFD, buf.baseAddress! + sent,
+                              buf.count - sent)
+                if n < 0, errno == EINTR { continue }
+                if n <= 0 { return }
+                sent += n
+            }
+        }
     }
 
     // MARK: - Serial socket

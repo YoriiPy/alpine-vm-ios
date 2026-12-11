@@ -147,6 +147,7 @@ actor ImageStore {
             let base = done
             let weight = weights[index]
             try await downloadWithFallback(pack: pack, file: file.name,
+                                           minBytes: file.minBytes,
                                            to: dest) {
                 progress(base + $0 * weight)
             }
@@ -176,6 +177,12 @@ actor ImageStore {
             try writeManifest(pack)
             return false
         }
+        // An empty/subset manifest must not verify as "OK".
+        guard manifest.files.count == Self.files.count,
+              Set(manifest.files.map(\.name))
+                == Set(Self.files.map(\.name)) else {
+            throw ImageStoreError.hashMismatch("image-manifest.json")
+        }
         for entry in manifest.files {
             let url = folder(for: pack).appendingPathComponent(entry.name)
             guard fileSize(url) == entry.bytes,
@@ -192,11 +199,10 @@ actor ImageStore {
         else { return }
         let dir = folder(for: pack)
         if pack.id == Self.catalog[0].id {
-            for file in Self.files {
-                let url = dir.appendingPathComponent(file.name)
-                if fm.fileExists(atPath: url.path) {
-                    try fm.removeItem(at: url)
-                }
+            var urls = Self.files.map { dir.appendingPathComponent($0.name) }
+            urls.append(dir.appendingPathComponent("image-manifest.json"))
+            for url in urls where fm.fileExists(atPath: url.path) {
+                try fm.removeItem(at: url)
             }
         } else if fm.fileExists(atPath: dir.path) {
             try fm.removeItem(at: dir)
@@ -260,7 +266,7 @@ actor ImageStore {
     // MARK: - Download with mirror fallback
 
     private func downloadWithFallback(
-        pack: ImagePack, file: String, to dest: URL,
+        pack: ImagePack, file: String, minBytes: Int64, to dest: URL,
         progress: @escaping @Sendable (Double) -> Void
     ) async throws {
         let path = "\(pack.channel)/releases/aarch64/netboot/\(file)"
@@ -270,6 +276,13 @@ actor ImageStore {
         for url in urls {
             do {
                 try await download(url, to: dest, progress: progress)
+                // Size is validated here, not only by the caller:
+                // a truncated/HTML body from the CDN must fall
+                // back to the mirror, not abort the whole pack.
+                guard fileSize(dest) >= minBytes else {
+                    try? fm.removeItem(at: dest)
+                    throw ImageStoreError.tooSmall(file)
+                }
                 return
             } catch {
                 lastError = error
@@ -297,6 +310,7 @@ enum ImageStoreError: LocalizedError {
     case tooSmall(String)
     case hashMismatch(String)
     case notInstalled
+    case httpStatus(Int)
 
     var errorDescription: String? {
         switch self {
@@ -306,6 +320,8 @@ enum ImageStoreError: LocalizedError {
             return "SHA-256 файла \(name) не совпал — образ повреждён, перекачай его"
         case .notInstalled:
             return "Образ не установлен"
+        case .httpStatus(let code):
+            return "Сервер образов ответил HTTP \(code), попробуй ещё раз"
         }
     }
 }
@@ -339,6 +355,17 @@ private final class FileDownloader: NSObject, URLSessionDownloadDelegate {
 
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
                     didFinishDownloadingTo location: URL) {
+        // URLSession treats an HTTP 404/500 body as a successful
+        // download; without this check an error page would be
+        // moved into place as if it were a kernel image.
+        if let http = downloadTask.response as? HTTPURLResponse,
+           !(200...299).contains(http.statusCode) {
+            continuation?.resume(
+                throwing: ImageStoreError.httpStatus(http.statusCode))
+            continuation = nil
+            session.finishTasksAndInvalidate()
+            return
+        }
         // The temp file is deleted when this returns; move it out first.
         let keep = FileManager.default.temporaryDirectory
             .appendingPathComponent("alpine-dl-\(UUID().uuidString)")

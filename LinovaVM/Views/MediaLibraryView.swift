@@ -152,9 +152,9 @@ final class MediaPlayerModel: ObservableObject {
         }
     }
 
-    func stop(save: Bool) {
+    func stop(save shouldSave: Bool) {
         if let player {
-            if save { save(at: player.currentTime().seconds) }
+            if shouldSave { save(at: player.currentTime().seconds) }
             if let timeObserver {
                 player.removeTimeObserver(timeObserver)
                 self.timeObserver = nil
@@ -345,7 +345,7 @@ private struct MediaRow: View {
                 .font(.title2)
                 .foregroundStyle(.tint)
         }
-        .task { await loadMeta() }
+        .task(id: item.id) { await loadMeta() }
     }
 
     private var detailText: String {
@@ -358,6 +358,10 @@ private struct MediaRow: View {
     }
 
     private func loadMeta() async {
+        // Row views are reused for other items: never keep the
+        // previous file's thumbnail/duration (or block its load).
+        thumbnail = nil
+        durationText = ""
         let asset = AVURLAsset(url: item.url)
         if let duration = try? await asset.load(.duration),
            duration.seconds.isFinite, duration.seconds > 0 {
