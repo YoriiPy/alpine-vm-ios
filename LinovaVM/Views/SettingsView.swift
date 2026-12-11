@@ -21,6 +21,11 @@ struct SettingsView: View {
     @State private var importStatus = ""
     @State private var readiness: VMReadiness.Report?
 
+    private func presetReceipt(_ r: PresetReceipt) -> String {
+        let minutes: Int = JITManager.isAvailable ? r.minutesJIT : r.minutesNoJIT
+        let jit: String = JITManager.isAvailable ? "с JIT" : "без JIT"
+        return "Пакеты: " + r.packages + "\nРазмер: ≈" + String(r.sizeMB) + " МБ\nВремя: ≈" + String(minutes) + " мин " + jit + " (оценка)\nПеред установкой делается контрольная точка."
+    }
     @ViewBuilder private var section0: some View {
         Section("Активность") {
             UsageRingsView(usage: vm.usage)
@@ -499,7 +504,7 @@ struct SettingsView: View {
             } message: {
                 if let preset = pendingPreset {
                     let r = preset.receipt
-                    Text("Пакеты: \(r.packages)\nРазмер: ≈\(r.sizeMB) МБ\nВремя: ≈\(JITManager.isAvailable ? r.minutesJIT : r.minutesNoJIT) мин \(JITManager.isAvailable ? "с JIT" : "без JIT") (оценка)\nПеред установкой делается контрольная точка.")
+                    Text(presetReceipt(r))
                 }
             }
             .confirmationDialog(
