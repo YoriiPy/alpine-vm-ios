@@ -116,7 +116,7 @@ final class Engine {
             // inside it (TXM/JIT brk without legacy.js) kills
             // the process, so the reason must already be on
             // disk for the next launch to show it on screen.
-            let stage = "qemu_init engine=\(JITManager.engineKind) pTraced=\(JITManager.isDebuggerAttachedNow) csDebugged=\(JITManager.isDebuggerAttached) liveContainer=\(JITManager.isLiveContainer) accel=\(Self.accelArg(config)) sound=\(config.soundEnabled) gpu=\(config.graphicsMode.rawValue) cores=\(config.effectiveCores) ramMB=\(config.memoryMB)"
+            let stage = "qemu_init engine=\(JITManager.engineKind) pTraced=\(JITManager.isDebuggerAttachedNow) csDebugged=\(JITManager.isDebuggerAttached) tunnel=\(JITManager.tunnelState) attempt=\(JITManager.qemuInitCrashCount + 1) liveContainer=\(JITManager.isLiveContainer) accel=\(Self.accelArg(config)) sound=\(config.soundEnabled) gpu=\(config.graphicsMode.rawValue) cores=\(config.effectiveCores) ramMB=\(config.memoryMB)"
             UserDefaults.standard.set(stage, forKey: "vmLaunchStage")
             UserDefaults.standard.set(true, forKey: "vmWasRunning")
             // Flush now: UserDefaults writes are async, and a
@@ -132,14 +132,20 @@ final class Engine {
             // the source engine cannot run on iOS 26/27 at all,
             // so there is no slow mode to fall back to — pause
             // with instructions instead of dying.
+            // Tunnel gate: P_TRACED can outlive LocalDevVPN
+            // (another VPN replaced it), but the utun cannot.
+            // No tunnel at all = legacy brk has nobody to
+            // answer it — clear error, never a crash. An
+            // "other-utun" proceeds: tunnel IP may be custom.
+            let tunnelDead = JITManager.tunnelState == "none"
             if #available(iOS 26.0, *),
                JITManager.engineKind != "extract",
-               !JITManager.isDebuggerAttachedNow {
+               !JITManager.isDebuggerAttachedNow || tunnelDead {
                 UserDefaults.standard.set(false, forKey: "vmWasRunning")
                 UserDefaults.standard.removeObject(forKey: "vmLaunchStage")
                 UserDefaults.standard.synchronize()
-                Stability.journalNow("qemu_init blocked: no debugger attached")
-                self?.onError?("JIT не подключён (P_TRACED=нет) — запуск остановлен, чтобы приложение не вылетело. \(JITManager.diagnosticText). Включи LocalDevVPN + StikDebug (legacy.js) и нажми «Продолжить».")
+                Stability.journalNow("qemu_init blocked: debugger/tunnel gate")
+                self?.onError?("JIT не готов — запуск остановлен, чтобы приложение не вылетело. \(JITManager.diagnosticText). Включи LocalDevVPN (туннель 10.7.*) + StikDebug (legacy.js), другой VPN выключи, и нажми «Продолжить».")
                 cArgs.forEach { free($0) }
                 cEnv.forEach { free($0) }
                 self?.running = false
@@ -151,6 +157,9 @@ final class Engine {
             Stability.journalNow("qemu_init rc=\(rc)")
             if rc == 0 {
                 UserDefaults.standard.set("running", forKey: "vmLaunchStage")
+                // Engine proven: leave auto safe mode.
+                UserDefaults.standard.set(0, forKey: "qemuInitCrashCount")
+                UserDefaults.standard.synchronize()
             }
             if rc == 0 {
                 self?.connectSerial(path: paths.serialSocket.path)
@@ -234,12 +243,18 @@ final class Engine {
         // while that region is being prepared is the prime
         // suspect for the crash right after engine start
         // (before the first VNC frame) on iPhone 16. Single-
-        // thread TCG until a first frame is proven on device;
-        // tb-size capped at 128 MB so the debugger prepares
-        // a small region fast instead of timing out on 512 MB.
+        // thread TCG until a first frame is proven on device.
+        // tb-size capped at 32 MB: legacy.js prepares the
+        // region page by page through debugserver (16 KB
+        // pages), so 128 MB = 8192 debugger writes before
+        // the first instruction — slow enough to look dead
+        // or time out. 32 MB = 2048 writes, still a usable
+        // code cache for Alpine/XFCE. After a qemu_init
+        // crash, auto safe mode drops to 16 MB.
         if #available(iOS 26.0, *),
            JITManager.engineKind != "extract" {
-            let tb = min(config.effectiveTBSizeMB, 128)
+            let cap = JITManager.qemuInitCrashCount > 0 ? 16 : 32
+            let tb = min(config.effectiveTBSizeMB, cap)
             return "tcg,thread=single,tb-size=\(tb)"
         }
         let multi = config.effectiveCores > 1 && JITManager.isAvailable

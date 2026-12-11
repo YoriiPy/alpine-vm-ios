@@ -633,7 +633,7 @@ struct LoadingOverlayView: View {
                         .foregroundStyle(.primary)
                         .multilineTextAlignment(.center)
                         .padding(.horizontal)
-                    Text("P_TRACED: \(vm.jitAttachedNow ? "да" : "нет") · движок: \(JITManager.engineKind) · скрипт приложению не виден, нужен legacy.js")
+                    Text("P_TRACED: \(vm.jitAttachedNow ? "да" : "нет") · туннель: \(JITManager.tunnelState) · движок: \(JITManager.engineKind) · скрипт приложению не виден, нужен legacy.js")
                         .font(.caption2.monospaced())
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)

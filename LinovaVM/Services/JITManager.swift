@@ -45,6 +45,46 @@ enum JITManager {
             && (info.kp_proc.p_flag & 0x800) != 0 // P_TRACED
     }
 
+    /// LocalDevVPN tunnel liveness via interfaces (API check
+    /// Gasan suggested): P_TRACED survives a dead tunnel, but
+    /// the utun interface does not. LocalDevVPN defaults:
+    /// Tunnel IP 10.7.1.1, Device IP 10.7.0.1 — any 10.7.*
+    /// address on a utun means its tunnel is up. Returns the
+    /// address, "other-utun" (some VPN, maybe custom tunnel
+    /// IP), or nil (no VPN tunnel at all = LocalDevVPN off).
+    static var tunnelState: String {
+        var head: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&head) == 0, let first = head else {
+            return "unknown"
+        }
+        defer { freeifaddrs(head) }
+        var sawUtun = false
+        var cur: UnsafeMutablePointer<ifaddrs>? = first
+        while let ifa = cur {
+            cur = ifa.pointee.ifa_next
+            let name = String(cString: ifa.pointee.ifa_name)
+            guard name.hasPrefix("utun"),
+                  let addr = ifa.pointee.ifa_addr,
+                  addr.pointee.sa_family == sa_family_t(AF_INET)
+            else { continue }
+            sawUtun = true
+            var sin = UnsafeRawPointer(addr)
+                .load(as: sockaddr_in.self)
+            var buf = [CChar](repeating: 0, count: 64)
+            inet_ntop(AF_INET, &sin.sin_addr, &buf,
+                      socklen_t(buf.count))
+            let ip = String(cString: buf)
+            if ip.hasPrefix("10.7.") { return ip }
+        }
+        return sawUtun ? "other-utun" : "none"
+    }
+
+    /// Consecutive qemu_init crashes (reset on first success):
+    /// drives the auto safe engine mode (smaller tb, 1 core).
+    static var qemuInitCrashCount: Int {
+        UserDefaults.standard.integer(forKey: "qemuInitCrashCount")
+    }
+
     /// Fail-closed: only a known source/gpu engine can JIT.
     /// "unknown" (CI did not stamp) must not promise JIT.
     /// Computed, not cached: the debugger can attach after the
@@ -106,7 +146,7 @@ enum JITManager {
     /// download crash: gate saw a debugger, qemu_init died.
     static var diagnosticText: String {
         let v = ProcessInfo.processInfo.operatingSystemVersion
-        return "движок \(engineKind), P_TRACED=\(isDebuggerAttachedNow ? "да" : "нет"), CS_DEBUGGED=\(isDebuggerAttached ? "да" : "нет"), LiveContainer=\(isLiveContainer ? "да" : "нет"), iOS \(v.majorVersion).\(v.minorVersion), скрипт приложению не виден (нужен legacy.js)"
+        return "движок \(engineKind), P_TRACED=\(isDebuggerAttachedNow ? "да" : "нет"), CS_DEBUGGED=\(isDebuggerAttached ? "да" : "нет"), туннель LocalDevVPN=\(tunnelState), LiveContainer=\(isLiveContainer ? "да" : "нет"), iOS \(v.majorVersion).\(v.minorVersion), скрипт приложению не виден (нужен legacy.js)"
     }
 
     /// Precise crash reason from the persisted launch stage,
@@ -123,9 +163,13 @@ enum JITManager {
         }
         let traced = field("pTraced") ?? field("debuggerNow")
         let tb = field("accel") ?? "tb-size не записан (старая сборка)"
-        let facts = "движок \(field("engine") ?? "?"), P_TRACED=\(traced ?? "?"), CS_DEBUGGED=\(field("csDebugged") ?? "?"), \(tb), ядер \(field("cores") ?? "?"), RAM \(field("ramMB") ?? "?") МБ"
+        let tunnel = field("tunnel") ?? "не записан"
+        let facts = "движок \(field("engine") ?? "?"), P_TRACED=\(traced ?? "?"), CS_DEBUGGED=\(field("csDebugged") ?? "?"), туннель=\(tunnel), \(tb), ядер \(field("cores") ?? "?"), RAM \(field("ramMB") ?? "?") МБ, попытка \(field("attempt") ?? "1")"
         if traced == "true" {
-            return "Вылет внутри qemu_init, хотя отладчик БЫЛ подключён (\(facts)). Значит дело не в отсутствии JIT: legacy.js не обработал brk — выбран universal.js/нет скрипта, либо LocalDevVPN был выключен или заменён другим VPN (туннель StikDebug мёртв, а P_TRACED остался). Имя скрипта приложению не видно. Выключи другой VPN, включи LocalDevVPN, проверь в LiveContainer для LinovaVM: Launch with JIT + legacy.js, затем «Запуск»."
+            let tunnelHint = tunnel == "none"
+                ? "Туннеля LocalDevVPN в момент старта НЕ было (нет utun) — он был выключен, brk отвечать было некому."
+                : "Туннель был (\(tunnel)), значит вероятнее скрипт: выбран universal.js/нет скрипта вместо legacy.js, либо StikDebug не запустил скрипт."
+            return "Вылет внутри qemu_init, хотя отладчик БЫЛ подключён (\(facts)). \(tunnelHint) Имя скрипта приложению не видно. Следующий запуск сам пойдёт в безопасном режиме движка (tb-size меньше, 1 ядро, без звука). Проверь: другой VPN выключен, LocalDevVPN включён, в LiveContainer для LinovaVM Launch with JIT + legacy.js, затем «Запуск»."
         }
         if traced == "false" {
             return "Вылет внутри qemu_init без отладчика (\(facts)): StikDebug отвалился между проверкой JIT и стартом движка. Включи LocalDevVPN + StikDebug (legacy.js) и нажми «Запуск»."

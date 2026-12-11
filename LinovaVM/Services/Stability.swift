@@ -101,7 +101,7 @@ enum Stability {
             c.displayOverrideHeight = 480
         }
         c.cpuOverride = 1
-        c.jitCacheOverrideMB = 128
+        c.jitCacheOverrideMB = 32
         return c
     }
 }

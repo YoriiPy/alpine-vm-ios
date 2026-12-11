@@ -168,6 +168,15 @@ final class VMController: ObservableObject {
             // Show the reason on screen, not only in console:
             // crash at qemu_init almost always = JIT/TXM gate
             // (no debugger or wrong script) on source engine.
+            if stage.hasPrefix("qemu_init") {
+                // Next start auto-shrinks the engine (tb 16 MB,
+                // 1 core, no sound) instead of repeating the
+                // exact crash; reset on first qemu_init success.
+                UserDefaults.standard.set(
+                    JITManager.qemuInitCrashCount + 1,
+                    forKey: "qemuInitCrashCount")
+                UserDefaults.standard.synchronize()
+            }
             let reason = stage.hasPrefix("qemu_init")
                 ? JITManager.crashExplanation(stage: stage)
                 : "Приложение завершилось при работающей Alpine (стадия: \(stage)). При проблемах включи безопасный режим в настройках."
@@ -432,6 +441,16 @@ final class VMController: ObservableObject {
             plan = (config: Stability.safeModeConfig(plan.config),
                     reason: "безопасный режим: 1 ядро, до 512 МБ, программная графика")
             append("[Безопасный режим включён]\n")
+        }
+        if JITManager.qemuInitCrashCount > 0 {
+            // Auto safe engine mode after a qemu_init crash:
+            // same shrink + no sound device, tb cap drops to
+            // 16 MB in Engine.accelArg. Saved profile untouched.
+            var c = Stability.safeModeConfig(plan.config)
+            c.soundEnabled = false
+            plan = (config: c,
+                    reason: "авто-безопасный режим движка после вылета: tb-size 16 МБ, 1 ядро, без звука")
+            append("[Авто-безопасный режим движка после вылета qemu_init]\n")
         }
         append("[JIT/тепло: \(plan.reason)]\n")
         // Preflight the *planned* config: checking the full
