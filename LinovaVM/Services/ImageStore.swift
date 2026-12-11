@@ -42,9 +42,24 @@ actor ImageStore {
                   detail: "Разработческая ветка: самое свежее, возможны сюрпризы",
                   approxMB: 37, badge: "эксперимент"),
     ]
-    private static let cdn = "https://dl-cdn.alpinelinux.org/alpine"
-    private static let mirror =
-        "https://mirror.math.princeton.edu/pub/alpinelinux"
+    /// Public Alpine mirrors in many countries + our own GitHub
+    /// Releases mirror. If one domain is blocked or LocalDevVPN
+    /// breaks its DNS route, the next mirror is tried automatically.
+    /// All serve the identical official files; SHA-256 is recorded.
+    private static let mirrors = [
+        "https://dl-cdn.alpinelinux.org/alpine",
+        "https://mirror.yandex.ru/mirrors/alpine",
+        "https://mirror.leaseweb.com/alpine",
+        "https://mirror.math.princeton.edu/pub/alpinelinux",
+        "https://mirrors.tuna.tsinghua.edu.cn/alpine",
+        "https://mirrors.ustc.edu.cn/alpine",
+        "https://ams.edge.kernel.org/alpine",
+        "https://mirrors.dotsrc.org/alpine",
+        "https://ftp.halifax.rwth-aachen.de/alpine",
+        "https://mirror1.hs-esslingen.de/pub/Mirrors/alpine",
+        "https://ftp.acc.umu.se/mirror/alpinelinux.org",
+        "https://mirror.csclub.uwaterloo.ca/alpine",
+    ]
     private static let activeKey = "activeImagePack"
     /// (file name, minimum plausible bytes) — kernel ~9.7 MB,
     /// initrd ~8.7 MB, modloop ~16.4 MB at 3.21.
@@ -274,15 +289,20 @@ actor ImageStore {
         progress: @escaping @Sendable (Double) -> Void
     ) async throws {
         let path = "\(pack.channel)/releases/aarch64/netboot/\(file)"
-        let urls = ["\(Self.cdn)/\(path)", "\(Self.mirror)/\(path)"]
-            .compactMap(URL.init(string:))
+        var urls = Self.mirrors.map { "\($0)/\(path)" }
+        // Own repository mirror (parent uploads the trio to the
+        // alpine-images release): GitHub is often reachable when
+        // Alpine domains are blocked.
+        urls.append(
+            "https://github.com/YoriiPy/alpine-vm-ios/releases/download/alpine-images/\(pack.channel)-\(file)")
+        let urlList = urls.compactMap(URL.init(string:))
         var lastError: Error = ImageStoreError.notInstalled
-        // Two rounds over CDN+mirror with backoff: LocalDevVPN
+        // Three rounds over all mirrors with backoff: LocalDevVPN
         // (needed for StikDebug JIT) breaks plain downloads for
         // some users, and a transient VPN/DNS failure must not
         // abort the whole 35 MB pack on the first hiccup.
-        for round in 0..<2 {
-            for url in urls {
+        for round in 0..<3 {
+            for url in urlList {
                 do {
                     try await download(url, to: dest, progress: progress)
                     // Size is validated here, not only by the caller:
@@ -297,8 +317,9 @@ actor ImageStore {
                     lastError = error
                 }
             }
-            if round == 0 {
-                try? await Task.sleep(nanoseconds: 2_000_000_000)
+            if round < 2 {
+                try? await Task.sleep(
+                    nanoseconds: UInt64(round + 1) * 2_000_000_000)
             }
         }
         throw ImageStoreError.network(file, lastError.localizedDescription)
@@ -345,7 +366,7 @@ enum ImageStoreError: LocalizedError {
 private final class FileDownloader: NSObject, URLSessionDownloadDelegate {
     private let progress: @Sendable (Double) -> Void
     private var continuation: CheckedContinuation<URL, Error>?
-    private var retriedWithResumeData = false
+    private var resumeRetries = 0
 
     init(progress: @escaping @Sendable (Double) -> Void) {
         self.progress = progress
@@ -406,8 +427,8 @@ private final class FileDownloader: NSObject, URLSessionDownloadDelegate {
         // 35 MB on mobile data should not restart from zero.
         let resumeData = (error as NSError)
             .userInfo[NSURLSessionDownloadTaskResumeData] as? Data
-        if let resumeData, !retriedWithResumeData {
-            retriedWithResumeData = true
+        if let resumeData, resumeRetries < 5 {
+            resumeRetries += 1
             session.downloadTask(withResumeData: resumeData).resume()
             return
         }
