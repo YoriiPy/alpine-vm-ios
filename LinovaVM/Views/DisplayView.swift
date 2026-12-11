@@ -623,12 +623,19 @@ struct LoadingOverlayView: View {
                     .font(.footnote)
                     .padding(.horizontal)
                 if vm.state == .waitingJIT {
-                    JITLightning(on: JITManager.isAvailable)
+                    JITLightning(on: vm.jitAttachedNow)
                         .padding(14)
                         .liquidGlassTinted(.green, cornerRadius: 999)
-                    Text("Образ готов. Включи LocalDevVPN и JIT в LiveContainer — запуск продолжится сам.")
+                    Text(vm.jitWaitManualOnly
+                         ? "Образ скачан. Выключи VPN загрузки, включи LocalDevVPN + StikDebug (legacy.js) и нажми кнопку ниже — сам запуск не пойдёт."
+                         : "Образ готов. Включи LocalDevVPN и JIT в LiveContainer — запуск продолжится сам.")
                         .font(.footnote)
                         .foregroundStyle(.primary)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal)
+                    Text("P_TRACED: \(vm.jitAttachedNow ? "да" : "нет") · движок: \(JITManager.engineKind) · скрипт приложению не виден, нужен legacy.js")
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
                         .padding(.horizontal)
                     Button {

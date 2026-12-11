@@ -96,6 +96,43 @@ enum JITManager {
         return text.trimmingCharacters(in: .whitespacesAndNewlines)
     }()
 
+    /// One-line facts for the error screen/journal. The script
+    /// name (legacy.js vs universal.js) is NOT visible from
+    /// inside the process — only P_TRACED/CS_DEBUGGED are.
+    /// P_TRACED alone is necessary, not sufficient: it stays
+    /// set when LocalDevVPN is replaced by another VPN, while
+    /// the StikDebug tunnel that must answer the legacy brk
+    /// is already dead. That is exactly the Germany-VPN
+    /// download crash: gate saw a debugger, qemu_init died.
+    static var diagnosticText: String {
+        let v = ProcessInfo.processInfo.operatingSystemVersion
+        return "движок \(engineKind), P_TRACED=\(isDebuggerAttachedNow ? "да" : "нет"), CS_DEBUGGED=\(isDebuggerAttached ? "да" : "нет"), LiveContainer=\(isLiveContainer ? "да" : "нет"), iOS \(v.majorVersion).\(v.minorVersion), скрипт приложению не виден (нужен legacy.js)"
+    }
+
+    /// Precise crash reason from the persisted launch stage,
+    /// instead of guessing "JIT не подключён" when the stage
+    /// itself proves a debugger was attached.
+    static func crashExplanation(stage: String) -> String {
+        func field(_ key: String) -> String? {
+            for part in stage.split(separator: " ") {
+                if part.hasPrefix(key + "=") {
+                    return String(part.dropFirst(key.count + 1))
+                }
+            }
+            return nil
+        }
+        let traced = field("pTraced") ?? field("debuggerNow")
+        let tb = field("accel") ?? "tb-size не записан (старая сборка)"
+        let facts = "движок \(field("engine") ?? "?"), P_TRACED=\(traced ?? "?"), CS_DEBUGGED=\(field("csDebugged") ?? "?"), \(tb), ядер \(field("cores") ?? "?"), RAM \(field("ramMB") ?? "?") МБ"
+        if traced == "true" {
+            return "Вылет внутри qemu_init, хотя отладчик БЫЛ подключён (\(facts)). Значит дело не в отсутствии JIT: legacy.js не обработал brk — выбран universal.js/нет скрипта, либо LocalDevVPN был выключен или заменён другим VPN (туннель StikDebug мёртв, а P_TRACED остался). Имя скрипта приложению не видно. Выключи другой VPN, включи LocalDevVPN, проверь в LiveContainer для LinovaVM: Launch with JIT + legacy.js, затем «Запуск»."
+        }
+        if traced == "false" {
+            return "Вылет внутри qemu_init без отладчика (\(facts)): StikDebug отвалился между проверкой JIT и стартом движка. Включи LocalDevVPN + StikDebug (legacy.js) и нажми «Запуск»."
+        }
+        return "Вылет при запуске движка (\(facts); стадия: \(stage)). Проверь LocalDevVPN + StikDebug legacy.js (не universal.js)."
+    }
+
     static var statusText: String {
         if engineKind == "extract" {
             return "В этой сборке движок UTM SE без JIT (план Б): Linux работает медленно, скрипты не помогут. Нужна сборка с движком из исходников (план А)."

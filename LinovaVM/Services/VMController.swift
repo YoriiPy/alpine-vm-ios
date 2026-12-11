@@ -32,6 +32,12 @@ final class VMController: ObservableObject {
     private var bootConsoleTail = ""
     @Published var lastError: String = ""
     private var jitWaitTimer: Timer?
+    /// Forced pause after a download: only the Continue button
+    /// proceeds. Auto-continue on P_TRACED would defeat it —
+    /// P_TRACED stays set after switching LocalDevVPN to a
+    /// download VPN, while the StikDebug tunnel is dead.
+    @Published var jitWaitManualOnly = false
+    @Published var jitAttachedNow = false
     @Published var bootStartedAt: Date?
     @Published var config = VMConfig() {
         didSet {
@@ -163,8 +169,8 @@ final class VMController: ObservableObject {
             // crash at qemu_init almost always = JIT/TXM gate
             // (no debugger or wrong script) on source engine.
             let reason = stage.hasPrefix("qemu_init")
-                ? "Вылет при запуске движка. Чаще всего: JIT не подключён или выбран не legacy.js."
-                : "Приложение завершилось при работающей Alpine. При проблемах включи безопасный режим в настройках."
+                ? JITManager.crashExplanation(stage: stage)
+                : "Приложение завершилось при работающей Alpine (стадия: \(stage)). При проблемах включи безопасный режим в настройках."
             lastError = reason
             bootStatus = reason
             state = .error
@@ -255,6 +261,7 @@ final class VMController: ObservableObject {
                 }
             }
             await store.setActivePack(pack.id)
+            UserDefaults.standard.set(true, forKey: "imageJustDownloaded")
             imageStatus = "\(pack.title) установлен и выбран, SHA-256 записан"
             append("[Образ: \(pack.title) готов]\n")
         } catch {
@@ -349,6 +356,7 @@ final class VMController: ObservableObject {
                         }
                     }
                 }
+                UserDefaults.standard.set(true, forKey: "imageJustDownloaded")
             } catch {
                 lastError = "Ошибка загрузки образа: \(error.localizedDescription). Проверь интернет и нажми Запуск ещё раз."
                 bootStatus = lastError
@@ -362,9 +370,19 @@ final class VMController: ObservableObject {
         // iOS 26/27 fatals in tcg_region_init without a debugger
         // attached NOW (legacy.js brk protocol). Instruction,
         // not a crash; image stays downloaded for the retry.
+        // After a download ALWAYS pause, even if P_TRACED is
+        // set: downloading usually means LocalDevVPN was off /
+        // another VPN (Germany) was on, which kills the
+        // StikDebug tunnel while P_TRACED stays true — the
+        // gate then waved a dead tunnel into a qemu_init
+        // crash with no pause. Only the user's Continue tap,
+        // after restoring LocalDevVPN, may proceed then.
+        let justDownloaded = UserDefaults.standard
+            .bool(forKey: "imageJustDownloaded")
+        jitAttachedNow = JITManager.isDebuggerAttachedNow
         if (JITManager.engineKind == "source" || JITManager.engineKind == "gpu"),
            #available(iOS 26.0, *),
-           !JITManager.isDebuggerAttachedNow {
+           !jitAttachedNow || (justDownloaded && !continuingAfterJITWait) {
             // Not an error and not a crash: pause here. The
             // image is already downloaded (that part works
             // without LocalDevVPN); the user can now turn
@@ -373,13 +391,18 @@ final class VMController: ObservableObject {
             // and continue automatically. No app restart, no
             // re-download.
             lastError = ""
-            bootStatus = "Образ готов. Включи LocalDevVPN и StikDebug (legacy.js), затем нажми «Продолжить» — перезапуск и повторная загрузка не нужны."
-            append("Пауза перед запуском: образ скачан, жду JIT. Включи LocalDevVPN + StikDebug legacy.js и нажми «Продолжить».\n")
-            Stability.journalNow("waiting for JIT, engine=\(JITManager.engineKind)")
+            jitWaitManualOnly = justDownloaded
+            bootStatus = jitWaitManualOnly
+                ? "Образ скачан. Если качал через другой VPN — выключи его, включи LocalDevVPN и проверь StikDebug (legacy.js), затем нажми «JIT включён — продолжить». Сам запуск не пойдёт: P_TRACED мог остаться от мёртвого туннеля."
+                : "Образ готов. Включи LocalDevVPN и StikDebug (legacy.js), затем нажми «Продолжить» — перезапуск и повторная загрузка не нужны."
+            append("Пауза перед запуском: образ готов, жду подтверждения JIT (\(JITManager.diagnosticText)).\n")
+            Stability.journalNow("waiting for JIT manual=\(jitWaitManualOnly) \(JITManager.diagnosticText)")
             state = .waitingJIT
             startJITWaitPoll()
             return
         }
+        UserDefaults.standard.removeObject(forKey: "imageJustDownloaded")
+        jitWaitManualOnly = false
         if config.autoSnapshotMode == .onStart
             || config.autoSnapshotMode == .onStartAndStop,
            FileManager.default.fileExists(atPath: await store.diskPath.path) {
@@ -470,7 +493,8 @@ final class VMController: ObservableObject {
                     self?.jitWaitTimer = nil
                     return
                 }
-                if JITManager.isDebuggerAttachedNow {
+                self.jitAttachedNow = JITManager.isDebuggerAttachedNow
+                if self.jitAttachedNow, !self.jitWaitManualOnly {
                     self.append("JIT подключён — продолжаю запуск.\n")
                     await self.start()
                 }

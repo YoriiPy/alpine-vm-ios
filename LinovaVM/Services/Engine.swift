@@ -116,7 +116,7 @@ final class Engine {
             // inside it (TXM/JIT brk without legacy.js) kills
             // the process, so the reason must already be on
             // disk for the next launch to show it on screen.
-            let stage = "qemu_init engine=\(JITManager.engineKind) debuggerNow=\(JITManager.isDebuggerAttachedNow) sound=\(config.soundEnabled) gpu=\(config.graphicsMode.rawValue) cores=\(config.effectiveCores) ramMB=\(config.memoryMB)"
+            let stage = "qemu_init engine=\(JITManager.engineKind) pTraced=\(JITManager.isDebuggerAttachedNow) csDebugged=\(JITManager.isDebuggerAttached) liveContainer=\(JITManager.isLiveContainer) accel=\(Self.accelArg(config)) sound=\(config.soundEnabled) gpu=\(config.graphicsMode.rawValue) cores=\(config.effectiveCores) ramMB=\(config.memoryMB)"
             UserDefaults.standard.set(stage, forKey: "vmLaunchStage")
             UserDefaults.standard.set(true, forKey: "vmWasRunning")
             // Flush now: UserDefaults writes are async, and a
@@ -139,7 +139,7 @@ final class Engine {
                 UserDefaults.standard.removeObject(forKey: "vmLaunchStage")
                 UserDefaults.standard.synchronize()
                 Stability.journalNow("qemu_init blocked: no debugger attached")
-                self?.onError?("JIT не подключён — запуск остановлен, чтобы приложение не вылетело. Включи LocalDevVPN + StikDebug (legacy.js) и нажми «Продолжить».")
+                self?.onError?("JIT не подключён (P_TRACED=нет) — запуск остановлен, чтобы приложение не вылетело. \(JITManager.diagnosticText). Включи LocalDevVPN + StikDebug (legacy.js) и нажми «Продолжить».")
                 cArgs.forEach { free($0) }
                 cEnv.forEach { free($0) }
                 self?.running = false
