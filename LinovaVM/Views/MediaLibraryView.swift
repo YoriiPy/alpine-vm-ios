@@ -255,7 +255,7 @@ struct MediaLibraryView: View {
                     Button {
                         showImporter = true
                     } label: {
-                        Label("Импорт", systemImage: "plus")
+                        Label("Импорт", systemImage: "plus.circle.fill")
                     }
                 }
             }
@@ -316,7 +316,7 @@ struct MediaLibraryView: View {
                     model.stop(save: true)
                     store.reload()
                 } label: {
-                    Label("К списку", systemImage: "chevron.left")
+                    Label("К списку", systemImage: "chevron.left.circle.fill")
                 }
                 .buttonStyle(.bordered)
                 Spacer()

@@ -83,13 +83,13 @@ struct LessonsView: View {
                             .padding(6)
                             .liquidGlass(cornerRadius: 8)
                         HStack {
-                            Button("Выполнить") {
+                            Button("▶️ Выполнить") {
                                 vm.send(lesson.command)
                                 notice = "Команда отправлена. Подожди секунду и нажми «Проверить»."
                             }
                             .buttonStyle(.borderedProminent)
                             .disabled(vm.state != .running)
-                            Button("Проверить") { check(lesson) }
+                            Button("✅ Проверить") { check(lesson) }
                                 .buttonStyle(.bordered)
                         }
                     }

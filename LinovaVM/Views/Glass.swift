@@ -83,3 +83,129 @@ struct StatusPill: View {
         .liquidGlassTinted(color, cornerRadius: 999)
     }
 }
+
+/// Fun icon badge: white SF Symbol on a semantic gradient
+/// squircle, like iOS Settings. Cheap: one gradient, no blur.
+struct IconBadge: View {
+    let icon: String
+    let color: Color
+    var body: some View {
+        Image(systemName: icon)
+            .font(.footnote.weight(.bold))
+            .foregroundStyle(.white)
+            .frame(width: 28, height: 28)
+            .background(
+                LinearGradient(colors: [color.opacity(0.75), color],
+                               startPoint: .topLeading,
+                               endPoint: .bottomTrailing),
+                in: RoundedRectangle(cornerRadius: 8))
+            .shadow(color: color.opacity(0.35), radius: 4, y: 2)
+    }
+}
+
+/// Section header with a coloured icon badge.
+struct SectionTitle: View {
+    let text: String
+    let icon: String
+    let color: Color
+    var body: some View {
+        HStack(spacing: 8) {
+            IconBadge(icon: icon, color: color)
+            Text(text)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.primary)
+                .textCase(nil)
+        }
+        .padding(.vertical, 2)
+    }
+}
+
+/// Playful press feedback for any button: spring scale +
+/// slight brightness, no layout change, no lag.
+struct FunPressStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.94 : 1)
+            .brightness(configuration.isPressed ? 0.08 : 0)
+            .animation(.spring(response: 0.25, dampingFraction: 0.6),
+                       value: configuration.isPressed)
+    }
+}
+
+/// Tiny gradient chip for counts and states.
+struct FunChip: View {
+    let text: String
+    let color: Color
+    var body: some View {
+        Text(text)
+            .font(.caption2.weight(.bold))
+            .foregroundStyle(.white)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(
+                LinearGradient(colors: [color.opacity(0.8), color],
+                               startPoint: .leading,
+                               endPoint: .trailing),
+                in: Capsule())
+    }
+}
+
+/// Lightning that lights up when JIT turns on: grey -> glowing
+/// yellow-green with a spring pop. Driven by a Bool, cheap.
+struct JITLightning: View {
+    let on: Bool
+    var body: some View {
+        Image(systemName: "bolt.fill")
+            .font(.title2.weight(.bold))
+            .foregroundStyle(on ? Color.yellow : Color.secondary.opacity(0.5))
+            .shadow(color: on ? Color.yellow.opacity(0.9) : .clear,
+                    radius: on ? 12 : 0)
+            .scaleEffect(on ? 1.25 : 1)
+            .rotationEffect(.degrees(on ? -8 : 0))
+            .animation(.spring(response: 0.35, dampingFraction: 0.45),
+                       value: on)
+    }
+}
+
+/// One-shot celebration burst for snapshot/preset/start events:
+/// icon pops with expanding ring, then fades. Toggle `fire`.
+struct EventBurst: View {
+    let icon: String
+    let color: Color
+    let fire: Bool
+    var body: some View {
+        ZStack {
+            Circle()
+                .strokeBorder(color.opacity(fire ? 0 : 0.7), lineWidth: 3)
+                .frame(width: fire ? 90 : 30, height: fire ? 90 : 30)
+            Image(systemName: icon)
+                .font(.title.weight(.bold))
+                .foregroundStyle(color)
+                .scaleEffect(fire ? 1.3 : 0.6)
+                .opacity(fire ? 0 : 1)
+        }
+        .animation(.easeOut(duration: 0.7), value: fire)
+        .allowsHitTesting(false)
+    }
+}
+
+/// Animated progress bar with gradient shimmer head.
+struct FunProgressBar: View {
+    let value: Double
+    let color: Color
+    var body: some View {
+        GeometryReader { geo in
+            ZStack(alignment: .leading) {
+                Capsule().fill(color.opacity(0.18))
+                Capsule()
+                    .fill(LinearGradient(
+                        colors: [color.opacity(0.7), color],
+                        startPoint: .leading, endPoint: .trailing))
+                    .frame(width: max(10, geo.size.width * min(1, max(0, value))))
+                    .shadow(color: color.opacity(0.5), radius: 6)
+            }
+        }
+        .frame(height: 12)
+        .animation(.easeInOut(duration: 0.4), value: value)
+    }
+}

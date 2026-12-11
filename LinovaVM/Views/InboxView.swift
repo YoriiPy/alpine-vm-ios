@@ -27,7 +27,8 @@ struct InboxView: View {
                                 .foregroundStyle(.secondary)
                         }
                         Spacer()
-                        Button("В Linux") { send(item) }
+                        Button("🐧 В Linux") { send(item) }
+                            .tint(.green)
                             .buttonStyle(.borderedProminent)
                             .disabled(vm.state != .running)
                         ShareLink(item: item.url) {
@@ -55,7 +56,7 @@ struct InboxView: View {
             .navigationTitle("Инбокс")
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    Button("Импорт") { showImporter = true }
+                    Button("📥 Импорт") { showImporter = true }
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Готово") { dismiss() }
@@ -115,7 +116,7 @@ struct LocalHistoryView: View {
                                 .foregroundStyle(.secondary)
                         }
                         Spacer()
-                        Button("Откатить") {
+                        Button("⏪ Откатить") {
                             inbox.restore(revision)
                             restored = revision.originalName
                         }

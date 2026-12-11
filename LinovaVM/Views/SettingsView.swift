@@ -67,12 +67,12 @@ struct SettingsView: View {
         "−" + String(f.points) + " · " + f.label
     }
     @ViewBuilder private var section0: some View {
-        Section("Активность") {
+        Section(header: SectionTitle(text: "Активность", icon: "flame.fill", color: .orange)) {
             UsageRingsView(usage: vm.usage)
         }
     }
     @ViewBuilder private var section1: some View {
-        Section("Готовность VM") {
+        Section(header: SectionTitle(text: "Готовность VM", icon: "gauge.with.needle.fill", color: .green)) {
             if let r = readiness {
                 HStack(alignment: .firstTextBaseline) {
                     Text("\(r.score)")
@@ -101,14 +101,14 @@ struct SettingsView: View {
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
-            Button("Пересчитать готовность") {
+            Button("🔄 Пересчитать готовность") {
                 readiness = VMReadiness.current(config: vm.config)
             }
         }
     }
     @ViewBuilder private var section2: some View { ProfilesSection() }
     @ViewBuilder private var section3: some View {
-        Section("Своя настройка и файл профиля") {
+        Section(header: SectionTitle(text: "Своя настройка и файл профиля", icon: "person.crop.circle.fill", color: .indigo)) {
             Button {
                 customNameText = vm.config.customProfileName
                 showSaveCustom = true
@@ -155,7 +155,7 @@ struct SettingsView: View {
         }
     }
     @ViewBuilder private var section4: some View {
-        Section("Ресурсы") {
+        Section(header: SectionTitle(text: "Ресурсы", icon: "cpu.fill", color: .blue)) {
             Stepper("Ядра CPU: \(vm.config.cpuCores)",
                     value: $vm.config.cpuCores, in: 1...6)
             Stepper("Память гостя: \(vm.config.memoryMB) МБ",
@@ -175,7 +175,7 @@ struct SettingsView: View {
         }
     }
     @ViewBuilder private var section5: some View {
-        Section("Графика и FPS") {
+        Section(header: SectionTitle(text: "Графика и FPS", icon: "display", color: .purple)) {
             Toggle("Графика (XFCE)",
                    isOn: $vm.config.enableGraphics)
             Picker("Лимит FPS", selection: $vm.config.fpsLimit) {
@@ -215,7 +215,7 @@ struct SettingsView: View {
         }
     }
     @ViewBuilder private var section6: some View {
-        Section("Оптимизация и тепло") {
+        Section(header: SectionTitle(text: "Оптимизация и тепло", icon: "thermometer.sun.fill", color: .red)) {
             Picker("Губернатор", selection: $vm.config.governorAggressiveness) {
                 ForEach(GovernorAggressiveness.allCases, id: \.self) { g in
                     Text(g.rawValue).tag(g)
@@ -250,7 +250,7 @@ struct SettingsView: View {
         }
     }
     @ViewBuilder private var section7: some View {
-        Section("Сеть, диск и файлы") {
+        Section(header: SectionTitle(text: "Сеть, диск и файлы", icon: "network", color: .teal)) {
             Picker("Сеть", selection: networkMode) {
                 Text("NAT + SSH").tag(0)
                 Text("NAT без SSH").tag(1)
@@ -275,7 +275,7 @@ struct SettingsView: View {
         }
     }
     @ViewBuilder private var section8: some View {
-        Section("Звук, мышь и буфер обмена") {
+        Section(header: SectionTitle(text: "Звук, мышь и буфер обмена", icon: "speaker.wave.3.fill", color: .pink)) {
             Toggle("Звук гостя (48 кГц стерео)", isOn: $vm.config.soundEnabled)
             if vm.config.soundEnabled {
                 Text("virtio-sound → lossless PCM 48 кГц → динамик iPhone, задержка ~45–70 мс (адаптивный буфер 25–80 мс). В госте нужны alsa-utils или PipeWire (пресет «Медиа и картинки» ставит всё). Применяется при следующем запуске Linux.")
@@ -292,7 +292,7 @@ struct SettingsView: View {
         }
     }
     @ViewBuilder private var section9: some View {
-        Section("Авто-снапшоты") {
+        Section(header: SectionTitle(text: "Авто-снапшоты", icon: "camera.fill", color: .cyan)) {
             Picker("Когда делать", selection: $vm.config.autoSnapshotMode) {
                 ForEach(AutoSnapshotMode.allCases, id: \.self) { m in
                     Text(m.rawValue).tag(m)
@@ -306,7 +306,7 @@ struct SettingsView: View {
         }
     }
     @ViewBuilder private var section10: some View {
-        Section("Пресеты программ") {
+        Section(header: SectionTitle(text: "Пресеты программ", icon: "shippingbox.fill", color: .brown)) {
             ForEach(Preset.allCases, id: \.self) { preset in
                 Button {
                     pendingPreset = preset
@@ -324,7 +324,7 @@ struct SettingsView: View {
         }
     }
     @ViewBuilder private var section11: some View {
-        Section("Стабильность") {
+        Section(header: SectionTitle(text: "Стабильность", icon: "shield.fill", color: .green)) {
             Toggle("Безопасный режим запуска", isOn: $vm.config.safeMode)
             Text("1 ядро, 512 МБ, программная графика — для восстановления после сбоев профиля или экспериментальной графики. Перед стартом проверяются свободное место, диск и память; обрыв экрана сам переподключается.")
                 .font(.footnote).foregroundStyle(.secondary)
@@ -334,8 +334,8 @@ struct SettingsView: View {
         }
     }
     @ViewBuilder private var section12: some View {
-        Section("Снапшоты") {
-            Button("Сделать снапшот диска") {
+        Section(header: SectionTitle(text: "Снапшоты", icon: "photo.stack.fill", color: .blue)) {
+            Button("📸 Сделать снапшот диска") {
                 Task { await vm.makeSnapshot() }
             }
             .disabled(vm.state != .stopped)
@@ -363,7 +363,7 @@ struct SettingsView: View {
                               ? "lock.fill" : "lock.open")
                     }
                     .buttonStyle(.borderless)
-                    Button("Откат") { pendingRestore = snap }
+                    Button("⏪ Откат") { pendingRestore = snap }
                         .buttonStyle(.borderless)
                         .disabled(vm.state != .stopped)
                     Button(role: .destructive) {
@@ -387,7 +387,7 @@ struct SettingsView: View {
         }
     }
     @ViewBuilder private var section13: some View {
-        Section("JIT") {
+        Section(header: SectionTitle(text: "JIT", icon: "bolt.fill", color: .yellow)) {
             StatusPill(text: JITManager.isAvailable
                            ? "⚡ JIT включён" : "JIT не подключён",
                        color: JITManager.isAvailable ? .green : .orange)
@@ -400,7 +400,7 @@ struct SettingsView: View {
         }
     }
     @ViewBuilder private var section14: some View {
-        Section("Капсула сессии") {
+        Section(header: SectionTitle(text: "Капсула сессии", icon: "capsule.fill", color: .purple)) {
             Button {
                 shareURL = vm.sessionCapsule()
             } label: {
@@ -413,7 +413,7 @@ struct SettingsView: View {
         }
     }
     @ViewBuilder private var section15: some View {
-        Section("Магазин образов") {
+        Section(header: SectionTitle(text: "Магазин образов", icon: "arrow.down.circle.fill", color: .mint)) {
             ForEach(ImageStore.catalog) { pack in
                 VStack(alignment: .leading, spacing: 4) {
                     HStack {
@@ -468,7 +468,7 @@ struct SettingsView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
-            Button("Проверить SHA-256 активного образа") {
+            Button("🛡 Проверить SHA-256 активного образа") {
                 Task { await vm.verifyActiveImage() }
             }
             .disabled(vm.imageBusy)
@@ -486,7 +486,7 @@ struct SettingsView: View {
         }
     }
     @ViewBuilder private var section16: some View {
-        Section("Ярлыки приложений") {
+        Section(header: SectionTitle(text: "Ярлыки приложений", icon: "square.grid.2x2.fill", color: .orange)) {
             ForEach(GuestShortcut.builtins) { sc in
                 shortcutRow(sc, deletable: false)
             }
@@ -799,7 +799,7 @@ private struct ProfilesSection: View {
         return p.rawValue
     }
     var body: some View {
-        Section("Профили оптимизации") {
+        Section(header: SectionTitle(text: "Профили оптимизации", icon: "slider.horizontal.3", color: .indigo)) {
             LazyVGrid(columns: [GridItem(.flexible()),
                                 GridItem(.flexible())],
                       spacing: 10) {

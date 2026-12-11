@@ -59,7 +59,7 @@ struct OnboardingView: View {
                         shown = false
                         Task { await vm.start() }
                     } label: {
-                        Text("Запустить Linux")
+                        Text("🚀 Запустить Linux")
                             .font(.headline)
                             .frame(maxWidth: .infinity)
                             .padding()
@@ -68,6 +68,7 @@ struct OnboardingView: View {
                     .liquidGlassInteractive(cornerRadius: 20)
 
                     Button("Пропустить") { shown = false }
+                        .tint(.secondary)
                         .frame(maxWidth: .infinity)
                 }
                 .padding()

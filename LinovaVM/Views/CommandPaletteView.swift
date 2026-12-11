@@ -44,6 +44,7 @@ struct CommandPaletteView: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Закрыть") { dismiss() }
+                    .tint(.secondary)
                 }
             }
         }

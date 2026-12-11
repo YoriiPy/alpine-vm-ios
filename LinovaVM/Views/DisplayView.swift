@@ -623,10 +623,7 @@ struct LoadingOverlayView: View {
                     .font(.footnote)
                     .padding(.horizontal)
                 if vm.state == .waitingJIT {
-                    Image(systemName: "bolt.fill")
-                        .font(.title)
-                        .foregroundStyle(.green)
-                        .symbolEffect(.pulse)
+                    JITLightning(on: JITManager.isAvailable)
                         .padding(14)
                         .liquidGlassTinted(.green, cornerRadius: 999)
                     Text("Образ готов. Включи LocalDevVPN и JIT в LiveContainer — запуск продолжится сам.")
