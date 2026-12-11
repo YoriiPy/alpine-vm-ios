@@ -1,4 +1,4 @@
-// Alpine VM low-level core: the hot paths, in C++17 + NEON.
+// LinovaVM low-level core: the hot paths, in C++17 + NEON.
 //
 // Swift owns UI and control. Everything that runs per-pixel,
 // per-rect or per-input-event lives here, where there is no ARC,
@@ -7,8 +7,8 @@
 // through the bridging header.
 #pragma once
 
-#include <cstddef>
-#include <cstdint>
+#include <stddef.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
