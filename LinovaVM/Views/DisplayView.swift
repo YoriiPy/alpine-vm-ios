@@ -270,7 +270,7 @@ struct DisplayView: View {
                         .tint(mouseMode == mode ? .blue : .gray)
                 }
             }
-            Button(paused ? "Продолжить" : "Пауза") {
+            Button(paused ? "▶ Продолжить" : "⏸ Пауза") {
                 paused.toggle()
                 if paused { vm.pause() } else { vm.resume() }
             }
@@ -316,10 +316,11 @@ struct DisplayView: View {
                     .foregroundStyle(.orange)
                     .multilineTextAlignment(.center)
             }
-            Text(JITManager.isAvailable ? "JIT включён" : "Без JIT — медленный режим")
-                .font(.footnote)
-                .foregroundStyle(JITManager.isAvailable ? .green : .orange)
+            StatusPill(text: JITManager.isAvailable
+                           ? "⚡ JIT включён" : "Без JIT — медленный режим",
+                       color: JITManager.isAvailable ? .green : .orange)
             Button("Закрыть") { showQuickMenu = false }
+                .tint(.secondary)
         }
         .padding(16)
         .liquidGlass(cornerRadius: 24)
@@ -426,12 +427,18 @@ struct DisplayView: View {
                     }
                 }
                 .font(.footnote.monospaced())
+                .lineLimit(1)
+                .fixedSize()
                 .buttonStyle(.bordered)
+                .tint(label == "Ctrl+C" ? .red : .primary)
                 .liquidGlassInteractive(cornerRadius: 10)
             }
-            Button("Клавиатура") { keyboardFocused.toggle() }
+            Button("⌨ Клавиатура") { keyboardFocused.toggle() }
                 .font(.footnote)
+                .lineLimit(1)
+                .fixedSize()
                 .buttonStyle(.bordered)
+                .tint(.blue)
                 .liquidGlassInteractive(cornerRadius: 10)
         }
         .padding(6)
@@ -548,6 +555,10 @@ struct LoadingOverlayView: View {
             ? vm.downloadProgress : vm.bootProgress
         return min(100, max(0, Int(value * 100)))
     }
+    private var percentColor: Color {
+        if vm.state == .waitingJIT { return .orange }
+        return isDownloading ? .blue : .green
+    }
     private var statusText: String {
         if vm.state == .error, !vm.lastError.isEmpty {
             return vm.lastError
@@ -589,10 +600,13 @@ struct LoadingOverlayView: View {
                 }
                 if isDownloading || isBooting {
                     Text("\(percent)%")
-                        .font(.system(size: 40, weight: .semibold,
+                        .font(.system(size: 44, weight: .bold,
                                       design: .rounded).monospacedDigit())
-                        .foregroundStyle(.primary)
+                        .foregroundStyle(percentColor)
+                        .contentTransition(.numericText())
                     ProgressView(value: Double(percent), total: 100)
+                        .tint(percentColor)
+                        .scaleEffect(y: 1.6)
                         .padding(.horizontal, 40)
                     Text(isDownloading
                          ? "Скачивание образа Alpine"
@@ -609,15 +623,25 @@ struct LoadingOverlayView: View {
                     .font(.footnote)
                     .padding(.horizontal)
                 if vm.state == .waitingJIT {
+                    Image(systemName: "bolt.fill")
+                        .font(.title)
+                        .foregroundStyle(.green)
+                        .symbolEffect(.pulse)
+                        .padding(14)
+                        .liquidGlassTinted(.green, cornerRadius: 999)
+                    Text("Образ готов. Включи LocalDevVPN и JIT в LiveContainer — запуск продолжится сам.")
+                        .font(.footnote)
+                        .foregroundStyle(.primary)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal)
                     Button {
                         Task { await vm.start() }
                     } label: {
-                        Text("JIT включён — продолжить")
+                        Label("JIT включён — продолжить",
+                              systemImage: "bolt.fill")
                             .font(.headline)
-                            .padding(.horizontal, 20)
-                            .padding(.vertical, 10)
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(AccentPillButtonStyle(color: .green))
                 }
                 if !JITManager.isAvailable {
                     DisclosureGroup(isExpanded: $showJITHelp) {
@@ -676,7 +700,7 @@ struct BootProgressBadge: View {
                 HStack(spacing: 8) {
                     ProgressView()
                         .controlSize(.small)
-                        .tint(.white)
+                        .tint(.green)
                     Text("\(percent)% · \(vm.bootStageText)")
                         .font(.footnote.monospacedDigit())
                         .foregroundStyle(.white)
@@ -686,6 +710,8 @@ struct BootProgressBadge: View {
                 .padding(.vertical, 8)
                 .background(Color.black.opacity(0.72),
                             in: Capsule())
+                .overlay(Capsule().strokeBorder(
+                    Color.green.opacity(0.45), lineWidth: 1))
                 .padding(.top, 52)
                 .padding(.horizontal, 12)
                 .onTapGesture { dismissedAt = vm.bootProgress }

@@ -88,6 +88,7 @@ VStack(spacing: 0) {
             .frame(height: 140)
         if vm.state == .downloading {
             ProgressView(value: vm.downloadProgress)
+                .tint(.blue)
                 .padding(.horizontal)
         }
         quickCommands
@@ -100,9 +101,12 @@ VStack(spacing: 0) {
         Button {
             Task { await vm.start() }
         } label: {
-            Label(vm.state == .waitingJIT ? "Продолжить" : "Запуск",
-                  systemImage: "play.fill")
+            Label(vm.state == .waitingJIT ? "JIT включён — продолжить" : "Запуск",
+                  systemImage: vm.state == .waitingJIT
+                      ? "bolt.fill" : "play.fill")
         }
+        .tint(.green)
+        .fontWeight(.semibold)
         .disabled(vm.state == .running || vm.state == .booting || vm.state == .downloading)
     }
     ToolbarItem(placement: .topBarTrailing) {
@@ -112,32 +116,38 @@ VStack(spacing: 0) {
             } label: {
                 Label("Стоп", systemImage: "stop.fill")
             }
+            .tint(.red)
             .disabled(vm.state != .running)
             Button {
                 showInbox = true
             } label: {
                 Label("Инбокс", systemImage: "tray.and.arrow.down")
             }
+            .tint(.blue)
             Button {
                 showLessons = true
             } label: {
                 Label("Уроки", systemImage: "graduationcap")
             }
+            .tint(.purple)
             Button {
                 showMedia = true
             } label: {
                 Label("Медиа", systemImage: "film.stack")
             }
+            .tint(.pink)
             Button {
                 showPalette = true
             } label: {
                 Label("Команды", systemImage: "magnifyingglass")
             }
+            .tint(.teal)
             Button {
                 showSettings = true
             } label: {
                 Label("Настройки", systemImage: "gearshape")
             }
+            .tint(.indigo)
         }
     }
     }
@@ -163,17 +173,29 @@ VStack(spacing: 0) {
                 + (JITManager.isAvailable ? " · JIT" : " · без JIT")
         }
     }
+    private var statusColor: Color {
+        switch vm.state {
+        case .running: return vm.bootProgress >= 1 ? .green : .blue
+        case .booting, .downloading: return .blue
+        case .waitingJIT: return .orange
+        case .error: return .red
+        case .stopped: return .gray
+        }
+    }
     private var statusBar: some View {
         HStack {
             Circle()
-                .fill(vm.state == .running && vm.bootProgress >= 1
-                      ? Color.green
-                      : (vm.state == .error ? Color.orange : Color.gray))
+                .fill(statusColor)
                 .frame(width: 10, height: 10)
+                .shadow(color: statusColor.opacity(0.6), radius: 4)
             Text(statusText)
                 .font(.footnote)
                 .foregroundStyle(.primary)
             Spacer()
+            if vm.state == .waitingJIT || vm.state == .running {
+                StatusPill(text: JITManager.isAvailable ? "JIT" : "без JIT",
+                           color: JITManager.isAvailable ? .green : .orange)
+            }
             Text("\(vm.config.profileDisplayName) · \(vm.config.cpuCores) CPU · \(vm.config.memoryMB) МБ")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
@@ -195,6 +217,7 @@ VStack(spacing: 0) {
                     }
                         .font(.footnote.monospaced())
                         .buttonStyle(.bordered)
+                        .tint(quickTint(cmd))
                         .disabled(vm.state != .running)
                 }
             }
@@ -204,11 +227,18 @@ VStack(spacing: 0) {
         .liquidGlass(cornerRadius: 0)
     }
 
+    private func quickTint(_ cmd: String) -> Color {
+        if cmd == "poweroff" { return .red }
+        if cmd.hasPrefix("Первая") { return .green }
+        if cmd.hasPrefix("Вставить") { return .blue }
+        return .secondary
+    }
     private var inputBar: some View {
         HStack(spacing: 8) {
             Button("Ctrl+C") { vm.sendControlC() }
                 .font(.footnote.monospaced())
                 .buttonStyle(.bordered)
+                .tint(.orange)
             TextField("Команда…", text: $input)
                 .font(.system(.body, design: .monospaced))
                 .autocorrectionDisabled()
@@ -217,6 +247,7 @@ VStack(spacing: 0) {
                 .onSubmit(send)
             Button("⏎", action: send)
                 .buttonStyle(.borderedProminent)
+                .tint(.green)
         }
         .padding(8)
         .liquidGlass(cornerRadius: 0)

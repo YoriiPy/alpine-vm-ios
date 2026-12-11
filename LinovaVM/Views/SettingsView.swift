@@ -388,6 +388,9 @@ struct SettingsView: View {
     }
     @ViewBuilder private var section13: some View {
         Section("JIT") {
+            StatusPill(text: JITManager.isAvailable
+                           ? "⚡ JIT включён" : "JIT не подключён",
+                       color: JITManager.isAvailable ? .green : .orange)
             Text(JITManager.statusText)
                 .font(.footnote)
                 .foregroundStyle(JITManager.isAvailable ? .green : .orange)
@@ -602,6 +605,7 @@ struct SettingsView: View {
     }
     private func withChrome<V: View>(_ v: V) -> some View {
         v.navigationTitle("Настройки")
+            .tint(.green)
             .onAppear {
                 if readiness == nil {
                     readiness = VMReadiness.current(config: vm.config)
