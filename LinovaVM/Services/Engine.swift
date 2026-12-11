@@ -169,6 +169,17 @@ final class Engine {
     func pause() { qmpCommand("stop") }
     func resume() { qmpCommand("cont") }
 
+    /// COMBO #14: QMP cpu-throttle — vCPUs periodically sleep
+    /// `percent` of each 10 ms cycle, cutting guest CPU (and
+    /// heat) evenly. Best-effort: a trimmed engine build may
+    /// not carry the command; QMP then answers with an error
+    /// that the reader thread drains, and the guest-side cgroup
+    /// step of the ladder still applies. 0 turns it off.
+    func cpuThrottle(percent: Int) {
+        let p = min(99, max(0, percent))
+        qmpSend("{\"execute\":\"cpu-throttle\",\"arguments\":{\"percentage\":\(p)}}\n")
+    }
+
     func send(_ text: String) {
         guard socketFD >= 0 else { return }
         // Full write loop: a partial write silently truncates a

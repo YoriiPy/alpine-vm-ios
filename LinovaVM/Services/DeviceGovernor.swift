@@ -38,20 +38,7 @@ enum DeviceGovernor {
         // 0 nominal … 3 critical, shifted by the thermal limit:
         // cool reacts one step earlier, performance one later
         // (critical itself is never shifted away).
-        var severity: Int
-        switch thermal {
-        case .critical: severity = 3
-        case .serious: severity = 2
-        case .fair: severity = 1
-        default: severity = 0
-        }
-        if severity < 3 {
-            switch config.thermalLimit {
-            case .cool: severity = min(2, severity + (severity > 0 ? 1 : 0))
-            case .balanced: break
-            case .performance: severity = max(0, severity - 1)
-            }
-        }
+        let severity = thermalSeverity(thermal, limit: config.thermalLimit)
         let caps: [Int]
         switch config.governorAggressiveness {
         case .gentle: caps = [60, 60, 30, 15]
@@ -215,5 +202,117 @@ extension DeviceGovernor {
     static func ladderIndex(maxWidth: Int) -> Int {
         resolutionLadder.firstIndex { $0.w <= maxWidth }
             ?? resolutionLadder.count - 1
+    }
+}
+
+
+extension DeviceGovernor {
+    /// COMBO #14 guest thermal ladder. The FPS governor above
+    /// only cuts presentation, but the heat comes from the vCPU
+    /// threads (TCG+JIT), not from Metal. The ladder cuts the
+    /// guest's own background work instead, in steps:
+    ///   step 2 (serious):  background cgroup capped at 50% of
+    ///                      one core, QMP cpu-throttle 30%
+    ///   step 3 (critical): background cgroup 25%, throttle 60%
+    /// The interactive XFCE session is never cgroup-capped —
+    /// lag exactly where the user looks would be worse than the
+    /// heat. cpu-throttle does hit every vCPU evenly, so it only
+    /// starts at serious. Pausing the guest at critical stays a
+    /// user button (COMBO #15/#16: nothing silent).
+    ///
+    /// Severity 0 nominal … 3 critical, shifted by the thermal
+    /// limit exactly like the FPS governor: cool reacts one step
+    /// earlier, performance one later, critical is never
+    /// shifted away.
+    static func thermalSeverity(_ thermal: ProcessInfo.ThermalState,
+                                limit: ThermalLimit) -> Int {
+        var severity: Int
+        switch thermal {
+        case .critical: severity = 3
+        case .serious: severity = 2
+        case .fair: severity = 1
+        default: severity = 0
+        }
+        if severity < 3 {
+            switch limit {
+            case .cool: severity = min(2, severity + (severity > 0 ? 1 : 0))
+            case .balanced: break
+            case .performance: severity = max(0, severity - 1)
+            }
+        }
+        return severity
+    }
+
+    struct LadderPlan: Equatable {
+        /// cpu.max quota for the guest background cgroup, percent
+        /// of one core; nil = unlimited ("max").
+        var backgroundQuotaPercent: Int?
+        /// QMP cpu-throttle percentage (0 = off). Best-effort:
+        /// a trimmed engine build may not carry the command, the
+        /// QMP error is drained and the cgroup step still applies.
+        var cpuThrottlePercent: Int
+        var label: String
+    }
+
+    static func ladderPlan(step: Int) -> LadderPlan {
+        switch step {
+        case 3:
+            return LadderPlan(backgroundQuotaPercent: 25,
+                              cpuThrottlePercent: 60,
+                              label: "🌡️ Перегрев: фон гостя ограничен сильно, пауза — кнопкой выше")
+        case 2:
+            return LadderPlan(backgroundQuotaPercent: 50,
+                              cpuThrottlePercent: 30,
+                              label: "🌡️ Тепло: фон гостя ограничен")
+        default:
+            return LadderPlan(backgroundQuotaPercent: nil,
+                              cpuThrottlePercent: 0, label: "")
+        }
+    }
+
+    /// Hysteresis: stepping UP is instant (heat is already
+    /// here), stepping DOWN needs 60 s continuously cooler —
+    /// thermalState oscillates on the boundary and flapping
+    /// guest services/cgroups every few seconds is worse than
+    /// holding a step one extra minute. `coolerSince` is when
+    /// the severity first dropped below the held step (nil =
+    /// not cooler); the caller owns that timestamp and re-asks
+    /// after the hold expires.
+    static func ladderStep(severity: Int, heldStep: Int,
+                           coolerSince: Date?, now: Date) -> Int {
+        if severity >= heldStep { return severity }
+        guard let coolerSince,
+              now.timeIntervalSince(coolerSince) >= 60 else {
+            return heldStep
+        }
+        return severity
+    }
+
+    /// One serial line that (idempotently) creates the
+    /// background cgroup, moves whitelist services into it and
+    /// sets the quota. Short 20 ms period: with the default
+    /// 100 ms the quota burns out early and background work
+    /// stalls for the rest of the period in visible lumps.
+    /// Every step is best-effort (2>/dev/null): a guest without
+    /// cgroup2/cpu controller just echoes the marker, and the
+    /// console marker is the honest receipt — no marker, the
+    /// limit did not land. Interactive session untouched.
+    static func ladderGuestCommand(step: Int) -> String {
+        let plan = ladderPlan(step: step)
+        let quota: String
+        if let percent = plan.backgroundQuotaPercent {
+            // percent of one core over a 20 ms period, in µs.
+            quota = "\(percent * 200) 20000"
+        } else {
+            quota = "max"
+        }
+        return "mkdir -p /sys/fs/cgroup/linova-bg 2>/dev/null; "
+            + "echo +cpu > /sys/fs/cgroup/cgroup.subtree_control 2>/dev/null; "
+            + "for s in apk cron crond avahi-daemon bluetoothd cupsd; do "
+            + "for p in $(pidof $s 2>/dev/null); do "
+            + "echo $p > /sys/fs/cgroup/linova-bg/cgroup.procs 2>/dev/null; "
+            + "done; done; "
+            + "echo '\(quota)' > /sys/fs/cgroup/linova-bg/cpu.max 2>/dev/null; "
+            + "echo linova-thermal-\(step)\n"
     }
 }

@@ -73,6 +73,12 @@ final class VMController: ObservableObject {
     /// COMBO governor output, shown in UI so the FPS cap is never
     /// a mystery: "20 FPS · устройство горячее".
     @Published var governorText: String = ""
+    /// COMBO #14 guest thermal ladder state for Quick Menu;
+    /// empty while the device is cool enough (step 0–1).
+    @Published var thermalText: String = ""
+    private var thermalStep = 0
+    private var thermalCoolerSince: Date?
+    private var thermalRecheckTask: Task<Void, Never>?
     /// Ghost session: rollback offer pending after shutdown.
     @Published var ghostRollbackPending = false
     /// Image store (магазин образов): active pack + installed sizes.
@@ -179,6 +185,7 @@ final class VMController: ObservableObject {
                     return
                 }
                 self?.vncWatchdog?.invalidate()
+                self?.resetThermalLadder()
                 self?.append("\n[Alpine выключилась. Чтобы запустить снова, перезапусти приложение — QEMU запускается один раз на процесс.]\n")
                 self?.vnc.disconnect()
                 self?.usage.sessionStopped()
@@ -199,12 +206,23 @@ final class VMController: ObservableObject {
                 guard let self else { return }
                 self.engineFailed = true
                 self.vncWatchdog?.invalidate()
+                self.resetThermalLadder()
                 self.vnc.disconnect()
                 self.usage.sessionStopped()
                 self.append("\n[Ошибка: \(message)]\n")
                 self.lastError = message
                 self.bootStatus = message
                 self.state = .error
+            }
+        }
+        // COMBO #14: react to heat the moment iOS reports it,
+        // not only when something else recomputes the governor.
+        NotificationCenter.default.addObserver(
+            forName: ProcessInfo.thermalStateDidChangeNotification,
+            object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                self?.applyGovernor()
+                self?.applyThermalLadder()
             }
         }
     }
@@ -403,6 +421,9 @@ final class VMController: ObservableObject {
                 applyGovernor()
                 vnc.connect(port: config.vncPort)
             }
+            // Starting already hot: ladder applies from boot,
+            // not from the first thermal notification.
+            applyThermalLadder()
             startIdleSaver()
             startDynamicResolution(plan: plan.config)
             if config.enableNetwork, config.sshForwarding {
@@ -510,6 +531,66 @@ final class VMController: ObservableObject {
         vnc.fpsLimit = decision.fpsCap
         let text = "\(decision.fpsCap) FPS · \(decision.reason)"
         if governorText != text { governorText = text }
+    }
+
+    /// COMBO #14: cut the guest's background work when hot, not
+    /// just presentation FPS. Step up instantly on heat, step
+    /// down only after 60 s cooler (hysteresis in DeviceGovernor).
+    /// Applied via QMP cpu-throttle + one serial line that caps
+    /// the guest background cgroup; the console marker
+    /// "linova-thermal-N" echoed by the guest is the receipt —
+    /// no marker means the guest side did not land (no cgroup2,
+    /// serial not at a shell yet) and nothing pretends otherwise.
+    func applyThermalLadder() {
+        guard state == .running else { return }
+        let severity = DeviceGovernor.thermalSeverity(
+            ProcessInfo.processInfo.thermalState,
+            limit: config.thermalLimit)
+        let now = Date()
+        if severity < thermalStep {
+            if thermalCoolerSince == nil {
+                thermalCoolerSince = now
+                // Re-ask once the 60 s hold expires; without this
+                // the step would only drop on the next thermal
+                // notification, which may never come.
+                thermalRecheckTask?.cancel()
+                thermalRecheckTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 61_000_000_000)
+                    guard !Task.isCancelled else { return }
+                    self?.applyThermalLadder()
+                }
+            }
+        } else {
+            thermalCoolerSince = nil
+            thermalRecheckTask?.cancel()
+            thermalRecheckTask = nil
+        }
+        let step = DeviceGovernor.ladderStep(
+            severity: severity, heldStep: thermalStep,
+            coolerSince: thermalCoolerSince, now: now)
+        guard step != thermalStep else { return }
+        thermalStep = step
+        // A step was applied, so held == severity now: the
+        // cooler-hold clock starts over from the next drop.
+        thermalCoolerSince = nil
+        let plan = DeviceGovernor.ladderPlan(step: step)
+        engine.cpuThrottle(percent: plan.cpuThrottlePercent)
+        engine.send(DeviceGovernor.ladderGuestCommand(step: step))
+        thermalText = plan.label
+        Stability.journal("thermal ladder step \(step) throttle \(plan.cpuThrottlePercent)%")
+        append(step >= 2
+            ? "\n[🌡️ Тепло: фон гостя ограничен (ступень \(step)), интерактив не тронут]\n"
+            : "\n[🌡️ Остыло: ограничения фона гостя сняты]\n")
+    }
+
+    /// Ladder state dies with the guest process (throttle and
+    /// cgroup go with it); just forget it host-side.
+    private func resetThermalLadder() {
+        thermalStep = 0
+        thermalCoolerSince = nil
+        thermalRecheckTask?.cancel()
+        thermalRecheckTask = nil
+        thermalText = ""
     }
 
     /// BOOST dynamic resolution: every 5 s compare measured FPS

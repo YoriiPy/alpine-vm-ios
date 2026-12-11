@@ -310,6 +310,12 @@ struct DisplayView: View {
                 focusMode.toggle()
                 showQuickMenu = false
             }
+            if !vm.thermalText.isEmpty {
+                Text(vm.thermalText)
+                    .font(.footnote)
+                    .foregroundStyle(.orange)
+                    .multilineTextAlignment(.center)
+            }
             Text(JITManager.isAvailable ? "JIT включён" : "Без JIT — медленный режим")
                 .font(.footnote)
                 .foregroundStyle(JITManager.isAvailable ? .green : .orange)
