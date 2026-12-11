@@ -140,6 +140,7 @@ jobs:
 
       - name: Build unsigned app
         run: |
+          set -o pipefail
           xcodebuild -project LinovaVM.xcodeproj \
             -scheme LinovaVM \
             -configuration Release \
@@ -147,7 +148,16 @@ jobs:
             -destination 'generic/platform=iOS' \
             -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO \
-            build
+            build 2>&1 | tee build.log || {
+              # Surface compiler errors as public annotations:
+              # full step logs need sign-in, annotations do not.
+              grep -E 'error:' build.log | head -10 | while IFS= read -r line; do
+                esc=$(printf '%s' "$line" | sed 's/%/%25/g; s/\r/%0D/g')
+                echo "::error::$esc"
+              done
+              grep -qE 'error:' build.log || echo "::error::xcodebuild failed without error: lines; tail: $(tail -5 build.log | tr '\n' ' ' | cut -c1-500)"
+              exit 65
+            }
 
       - name: Package IPA
         run: |
