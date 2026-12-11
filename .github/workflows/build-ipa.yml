@@ -1,0 +1,148 @@
+name: Build IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      engine:
+        description: "Engine: source (plan A, minimal QEMU) or extract (plan B, from UTM SE)"
+        type: choice
+        options: [source, extract]
+        default: source
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    # macos-26 runner: needed for the iOS 26 SDK (Liquid Glass
+    # glassEffect in the app, with iOS 17 fallback at runtime).
+    # On macos-14 the app would not compile at all.
+    runs-on: macos-26
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select newest Xcode
+        run: |
+          ls /Applications | grep -i xcode || true
+          LATEST=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -1)
+          echo "Selecting $LATEST"
+          sudo xcode-select -s "$LATEST/Contents/Developer"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Cache engine frameworks
+        id: cache-engine
+        uses: actions/cache@v4
+        with:
+          path: Frameworks
+          key: engine-${{ inputs.engine || 'source' }}-${{ hashFiles('scripts/build-engine.sh', 'scripts/fetch-engine.sh') }}
+
+      - name: Install build tools
+        if: steps.cache-engine.outputs.cache-hit != 'true'
+        run: |
+          brew install xcodegen bison pkg-config gettext glib-utils nasm make meson cmake || true
+          brew install llvm || true
+          python3 -m pip install --break-system-packages six pyparsing setuptools pyyaml distlib mako || \
+            python3 -m pip install six pyparsing setuptools pyyaml distlib mako
+
+      - name: Build engine from source (plan A)
+        id: build-engine
+        if: steps.cache-engine.outputs.cache-hit != 'true' && (inputs.engine || 'source') == 'source'
+        continue-on-error: true
+        run: bash scripts/build-engine.sh
+
+      - name: Extract engine from UTM SE (plan B / fallback)
+        if: steps.cache-engine.outputs.cache-hit != 'true' && ((inputs.engine || 'source') == 'extract' || steps.build-engine.outcome == 'failure')
+        run: |
+          echo "::warning::Using extracted UTM SE engine (plan B)"
+          bash scripts/fetch-engine.sh
+
+      - name: Verify engine dependencies
+        run: |
+          echo "Frameworks present:"
+          ls Frameworks
+          otool -L Frameworks/qemu-aarch64-softmmu.framework/qemu-aarch64-softmmu
+          # Fail if any @rpath dependency is missing from Frameworks/.
+          python3 - <<'PYEOF'
+          import pathlib, re, subprocess, sys
+          fw_dir = pathlib.Path("Frameworks")
+          present = {p.name[:-len(".framework")] for p in fw_dir.glob("*.framework")}
+          missing = set()
+          for fw in sorted(present):
+              binary = fw_dir / f"{fw}.framework" / fw
+              out = subprocess.run(["otool", "-L", str(binary)],
+                                   capture_output=True, text=True).stdout
+              for dep in re.findall(r"@rpath/([^/]+)\.framework/", out):
+                  if dep not in present:
+                      missing.add(dep)
+          if missing:
+              sys.exit(f"Missing @rpath frameworks: {sorted(missing)}")
+          print("All @rpath dependencies present:", len(present), "frameworks")
+          PYEOF
+
+      - name: Sync project.yml framework list with Frameworks/
+        run: |
+          python3 - <<'PYEOF'
+          import pathlib, re
+          present = sorted(p.name[:-len(".framework")]
+                           for p in pathlib.Path("Frameworks").glob("*.framework"))
+          deps = "\n".join(
+              f"      - framework: Frameworks/{fw}.framework\n"
+              f"        embed: true\n        codeSign: true"
+              for fw in present)
+          yml = pathlib.Path("project.yml").read_text()
+          yml = re.sub(r"(    dependencies:\n)(?:.*\n)*?(    info:)",
+                       lambda m: m.group(1) + deps + "\n" + m.group(2), yml, count=1)
+          pathlib.Path("project.yml").write_text(yml)
+          print("project.yml dependencies:", present)
+          PYEOF
+
+      - name: Install XcodeGen
+        run: brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build unsigned app
+        run: |
+          xcodebuild -project AlpineVM.xcodeproj \
+            -scheme AlpineVM \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+
+      - name: Package IPA
+        run: |
+          APP=build/Build/Products/Release-iphoneos/AlpineVM.app
+          test -d "$APP" || { echo "::error::AlpineVM.app not produced"; find build -maxdepth 4; exit 1; }
+          test -d "$APP/Frameworks/qemu-aarch64-softmmu.framework" || { echo "::error::QEMU engine missing from app bundle"; ls "$APP"; exit 1; }
+          plutil -p "$APP/Info.plist" | head -30
+          mkdir -p Payload
+          cp -R "$APP" Payload/
+          zip -qry AlpineVM.ipa Payload
+          echo "IPA size:"
+          du -h AlpineVM.ipa
+          echo "Frameworks inside IPA:"
+          unzip -l AlpineVM.ipa | grep -o 'Frameworks/[^/]*\.framework' | sort -u
+          {
+            echo "## AlpineVM IPA"
+            echo "- Size: $(du -h AlpineVM.ipa | cut -f1)"
+            echo "- Engine: ${{ inputs.engine || 'source' }} (fallback to extract on failure)"
+            echo "- Install: SideStore/AltStore, then enable JIT (see README)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AlpineVM-ipa
+          path: AlpineVM.ipa
+          retention-days: 30
+          if-no-files-found: error

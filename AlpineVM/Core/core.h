@@ -1,0 +1,119 @@
+// Alpine VM low-level core: the hot paths, in C++17 + NEON.
+//
+// Swift owns UI and control. Everything that runs per-pixel,
+// per-rect or per-input-event lives here, where there is no ARC,
+// no array bounds-checking ceremony, no closure capture and no
+// allocator in the loop. One C ABI surface, called from Swift
+// through the bridging header.
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// ---- Framebuffer blit / CopyRect -------------------------------------
+// BGRA32, row stride = fb_w * 4. Coordinates are clipped inside;
+// callers pass raw RFB rect values. NEON wide copies on arm64,
+// memcpy fallback elsewhere (host tests).
+
+// Copy a Raw rect (src is w*h*4 tightly packed) into the framebuffer.
+void core_blit(uint8_t *fb, int fb_w, int fb_h,
+               const uint8_t *src, int x, int y, int w, int h);
+
+// CopyRect: move a region inside the framebuffer, overlap-safe.
+void core_copy_rect(uint8_t *fb, int fb_w, int fb_h,
+                    int sx, int sy, int dx, int dy, int w, int h);
+
+// ---- Dirty-rect union -------------------------------------------------
+// One union rect, updated per rect, consumed per texture upload.
+// Stored as x0,y0,x1,y1 (exclusive) in a caller-owned struct so
+// there is no allocation and no Swift tuple traffic per rect.
+typedef struct {
+    int32_t x0, y0, x1, y1;
+    int32_t valid;
+} CoreDirty;
+
+void core_dirty_reset(CoreDirty *d);
+// Union (x,y,w,h) clipped to fb_w x fb_h into *d.
+void core_dirty_add(CoreDirty *d, int fb_w, int fb_h,
+                    int x, int y, int w, int h);
+
+// ---- RFB input message builders ---------------------------------------
+// Build one message into a caller buffer, return byte count.
+// Batching keyboard text into ONE write instead of 2*N writes is
+// the win; the builders themselves are branch-light byte stores.
+
+int core_pointer_msg(uint8_t *out, int x, int y, uint8_t buttons);
+int core_key_msg(uint8_t *out, uint32_t keysym, int down);
+// Down+up pair per keysym, all keysyms in one buffer.
+// out must hold count * 16 bytes. Returns bytes written.
+int core_type_msgs(uint8_t *out, const uint32_t *keysyms, int count);
+
+// ---- FPS meter ---------------------------------------------------------
+// Ring of the last 128 publish timestamps (nanoseconds, monotonic).
+// No Date objects, no array filtering per frame: push is O(1),
+// fps() walks back at most 128 entries.
+typedef struct {
+    uint64_t ts[128];
+    int32_t head;
+    int32_t count;
+} CoreFPS;
+
+CoreFPS core_fps_make(void);
+void core_fps_push(CoreFPS *f, uint64_t now_ns);
+double core_fps_value(const CoreFPS *f, uint64_t now_ns);
+
+// ---- Serial/console ring buffer ---------------------------------------
+// Fixed-capacity byte ring for guest serial output: append is a
+// memcpy (two at wrap), never an allocation, never a String
+// concatenation. Drain copies out the pending bytes for the UI.
+typedef struct CoreRing CoreRing;
+CoreRing *core_ring_create(size_t capacity);
+void core_ring_destroy(CoreRing *r);
+void core_ring_write(CoreRing *r, const uint8_t *data, size_t len);
+// Copy up to cap pending bytes into out, return bytes copied.
+size_t core_ring_drain(CoreRing *r, uint8_t *out, size_t cap);
+size_t core_ring_pending(const CoreRing *r);
+
+// Monotonic nanoseconds, for pacing/FPS without Date allocation.
+uint64_t core_now_ns(void);
+
+// CRC32C via ARM crc32 instructions (asm): snapshot/capsule hashes.
+uint32_t core_crc32c(const uint8_t *data, size_t len, uint32_t crc);
+// Dirty-tile population via NEON cnt: partial vs full upload choice.
+int core_popcount64(uint64_t mask);
+// Mark 64x64 dirty tiles in a caller bitmask; returns newly set.
+int core_dirty_tiles(uint64_t *mask, int tiles_x, int fb_w, int fb_h,
+                     int x, int y, int w, int h);
+
+// ---- Dirty-tile upload plan -------------------------------------------
+// The union rect wastes bytes when changes are diagonal (cursor in
+// one corner, clock in the other: union = whole frame). Tiles waste
+// texture.replace calls when the whole screen changes. So: merge
+// dirty tiles into rectangles (horizontal runs, then vertical merge
+// of identical runs in adjacent rows) and pick union vs tiles vs
+// full by byte cost, charging each extra replace call a fixed
+// pixel-equivalent overhead. All in the core: no Swift allocation
+// or tuple traffic per frame, host-testable.
+typedef struct {
+    int32_t x, y, w, h;
+} CoreRect;
+
+// Merge the tile mask into at most out_cap rectangles (clipped to
+// fb_w x fb_h). Returns rectangle count, or -1 if out_cap is too
+// small (caller falls back to the union rect).
+int core_dirty_runs(const uint64_t *mask, int tiles_x, int tiles_y,
+                    int fb_w, int fb_h, CoreRect *out, int out_cap);
+// Total set tiles in a mask of `words` uint64 words.
+int core_dirty_tile_count(const uint64_t *mask, int words);
+// Upload plan: 0 = nothing, 1 = union rect, 2 = tile rects,
+// 3 = full frame. Areas in pixels; runs = rectangle count.
+int core_choose_upload(int64_t union_px, int64_t tile_px, int runs,
+                       int64_t full_px);
+
+#ifdef __cplusplus
+}
+#endif

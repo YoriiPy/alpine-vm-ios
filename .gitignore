@@ -1,0 +1,6 @@
+Frameworks/
+.tmp/
+build/
+Payload/
+*.ipa
+AlpineVM.xcodeproj/

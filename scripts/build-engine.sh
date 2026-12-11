@@ -1,0 +1,224 @@
+#!/usr/bin/env bash
+# Plan A: build QEMU from source, minimal, for ONE guest: Alpine aarch64
+# with a graphical display (XFCE) rendered by the app's own VNC client.
+#
+# We do not reinvent the iOS port. UTM maintains it: utmapp/qemu is a
+# QEMU fork with the iOS patches (MAP_JIT / pthread_jit_write_protect_np
+# for TCG JIT under W^X, libucontext coroutines, shared-lib build), and
+# utmapp/UTM scripts/build_dependencies.sh cross-compiles it and all
+# dependencies for iOS arm64. Vanilla QEMU cannot JIT on iOS.
+#
+# What we change vs UTM, by patching their script in a pinned clone:
+#   * target-list=aarch64-softmmu only (UTM SE ships 7 guest arches)
+#   * platform "ios", NOT "ios-tci": ios-tci is the interpreter-only
+#     build for the App Store; "ios" keeps TCG JIT, which activates
+#     when the app is launched with a debugger attached
+#     (AltStore/SideStore/StikDebug). Without JIT it still runs, slower.
+#   * graphics kept, but only what VNC needs: --enable-vnc (+jpeg),
+#     virtio-gpu/ramfb are guest devices compiled into softmmu, pixman
+#     for software rendering. Spice, VirGL, OpenGL, Vulkan/MoltenVK,
+#     Mesa, DXMT are cut: VNC + software virtio-gpu/ramfb works without
+#     epoxy/virglrenderer, just without GPU acceleration.
+#   * cut: spice client/server, gstreamer, usbredir/libusb, swtpm,
+#     openssl/gcrypt, opus, soup/phodav, webkit/angle, llvm, hypervisor
+#     (no HVF: TCG only), docs, guest-agent, tools, capstone, plugins,
+#     xen/kvm, smartcard, audio backends.
+#   * kept: slirp (user networking + SSH port-forward), zstd, jpeg/png
+#     (VNC encoding), glib stack, libucontext (coroutines).
+#   * virtio-9p/virtfs is NOT enabled: QEMU virtfs needs a Linux host,
+#     it does not build for iOS. Shared folder must go over slirp
+#     (e.g. SSH/SCP) instead. This is a real limitation, not a choice.
+#
+# Every patch is asserted: if upstream changed and a pattern is gone,
+# this script fails loudly instead of silently building the wrong thing.
+set -euo pipefail
+
+UTM_TAG="v5.0.9"
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+WORK="$ROOT/.tmp/engine-build"
+FRAMEWORKS_DIR="$ROOT/Frameworks"
+
+if [ "$(uname)" != "Darwin" ]; then
+  echo "ERROR: build-engine.sh must run on macOS (Xcode + iOS SDK)." >&2
+  echo "On other systems use scripts/fetch-engine.sh (plan B)." >&2
+  exit 1
+fi
+
+mkdir -p "$WORK"
+cd "$WORK"
+
+if [ ! -d UTM/.git ]; then
+  echo "Cloning utmapp/UTM $UTM_TAG (shallow)..."
+  git clone --depth 1 --branch "$UTM_TAG" https://github.com/utmapp/UTM.git UTM
+fi
+cd UTM
+git checkout -- scripts/build_dependencies.sh
+
+python3 - <<'PYEOF'
+import pathlib, sys
+
+p = pathlib.Path("scripts/build_dependencies.sh")
+s = p.read_text()
+
+def sub(old, new, count=1):
+    global s
+    found = s.count(old)
+    if found < count:
+        sys.exit(f"PATCH FAILED: pattern not found ({found}x): {old[:80]!r}")
+    s = s.replace(old, new, count)
+
+# --- check_env: drop host tools only needed for GPU/spice builds ---
+for line in [
+    '    brew --prefix spirv-llvm-translator >/dev/null 2>&1 || { echo >&2 "${RED}You must install \'spirv-llvm-translator\' from Homebrew.${NC}"; exit 1; }\n',
+    '    brew --prefix libxcb >/dev/null 2>&1 || { echo >&2 "${RED}You must install \'libxcb\' from Homebrew.${NC}"; exit 1; }\n',
+    '    brew --prefix libxrandr >/dev/null 2>&1 || { echo >&2 "${RED}You must install \'libxrandr\' from Homebrew.${NC}"; exit 1; }\n',
+    '    command -v gpg-error-config >/dev/null 2>&1 || { echo >&2 "${RED}You must install \'libgpg-error\' on your host machine.\\n\\t\'gpg-error-config\' needs to be in your \\$PATH as well.${NC}"; exit 1; }\n',
+]:
+    sub(line, "")
+
+# --- download_all: only what the minimal build compiles ---
+for line in [
+    "    download $GPG_ERROR_SRC\n",
+    "    download $GCRYPT_SRC\n",
+    "    download $OPENSSL_SRC\n",
+    "    download $TPMS_SRC\n",
+    "    download $SWTPM_SRC\n",
+    "    download $OPUS_SRC\n",
+    "    download $SPICE_PROTOCOL_SRC\n",
+    "    download $SPICE_SERVER_SRC\n",
+    "    download $JSON_GLIB_SRC\n",
+    "    download $GST_SRC\n",
+    "    download $GST_BASE_SRC\n",
+    "    download $GST_GOOD_SRC\n",
+    "    download $XML2_SRC\n",
+    "    download $SOUP_SRC\n",
+    "    download $PHODAV_SRC\n",
+    "    download $SPICE_CLIENT_SRC\n",
+    "    if [ -z \"$SKIP_USB_BUILD\" ]; then\n        download $USB_SRC\n        download $USBREDIR_SRC\n    fi\n",
+    '    clone $WEBKIT_REPO $WEBKIT_COMMIT "$WEBKIT_SUBDIRS"\n',
+    "    clone $EPOXY_REPO $EPOXY_COMMIT\n",
+    "    clone $VULKAN_LOADER_REPO $VULKAN_LOADER_COMMIT\n",
+    "    clone $VIRGLRENDERER_REPO $VIRGLRENDERER_COMMIT\n",
+    "    clone $HYPERVISOR_REPO $HYPERVISOR_COMMIT\n",
+    "    clone $MESA_REPO $MESA_COMMIT\n",
+    "    clone $MOLTENVK_REPO $MOLTENVK_COMMIT\n",
+    "    clone_moltenvk_dependences $MOLTENVK_REPO\n",
+    "    download $LLVM15_SRC\n",
+    "    clone $DXMT_REPO $DXMT_COMMIT\n",
+    "    clone $D3DMETAL_REPO $D3DMETAL_COMMIT\n",
+]:
+    sub(line, "")
+
+# --- build_qemu_dependencies: minimal dependency set ---
+old_deps = s[s.index("build_qemu_dependencies () {"):s.index("build_spice_client () {")]
+new_deps = """build_qemu_dependencies () {
+    build $FFI_SRC
+    build $ICONV_SRC
+    gl_cv_onwards_func_strchrnul=future build $GETTEXT_SRC --disable-java
+    build $PNG_SRC
+    build $JPEG_TURBO_SRC
+    meson_build $GLIB_SRC -Dtests=false -Ddtrace=disabled
+    build $PIXMAN_SRC
+    ZSTD_BASENAME="$(basename $ZSTD_SRC)"
+    meson_build "$BUILD_DIR/${ZSTD_BASENAME%.tar.*}/build/meson"
+    meson_darwin_build $SLIRP_SRC
+    meson_build $LIBUCONTEXT_REPO -Ddefault_library=static -Dfreestanding=true
+}
+
+"""
+s = s.replace(old_deps, new_deps)
+
+# --- final build sequence: no spice client, no Vulkan/D3D drivers ---
+sub("build_spice_client\n", "")
+sub("build_vulkan_drivers\n", "")
+sub("build_d3d_drivers\n", "")
+
+# --- QEMU configure: one target, VNC graphics, TCG JIT, everything else off ---
+sub(
+    'QEMU_PLATFORM_BUILD_FLAGS="--enable-shared-lib --disable-cocoa --disable-sdl --disable-coreaudio --disable-slirp-smbd --enable-ucontext --with-coroutine=libucontext $HVF_FLAGS $TCI_BUILD_FLAGS"',
+    'QEMU_PLATFORM_BUILD_FLAGS="--enable-shared-lib --target-list=aarch64-softmmu '
+    '--enable-vnc --enable-vnc-jpeg --enable-slirp --disable-slirp-smbd '
+    '--enable-ucontext --with-coroutine=libucontext '
+    '--disable-spice --disable-virglrenderer --disable-opengl --disable-gtk '
+    '--disable-sdl --disable-cocoa --disable-curses --disable-vte '
+    '--disable-docs --disable-guest-agent --disable-tools --disable-capstone '
+    '--disable-plugins --disable-xen --disable-kvm --disable-hvf '
+    '--disable-tpm --disable-usb-redir --disable-smartcard '
+    '--disable-alsa --disable-pa --disable-oss --disable-jack --disable-coreaudio '
+    '--disable-gnutls --disable-nettle --disable-gcrypt --disable-attr '
+    '--disable-curl --disable-libnfs --disable-libssh --disable-rdma '
+    '--disable-vhost-user --disable-vhost-kernel --disable-linux-aio '
+    '--disable-linux-io-uring --disable-seccomp --disable-debug-tcg '
+    '--enable-strip"',
+)
+
+p.write_text(s)
+print("build_dependencies.sh patched OK")
+PYEOF
+
+echo "Building minimal QEMU + dependencies for iOS arm64 (this is the slow part)..."
+./scripts/build_dependencies.sh -p ios -a arm64
+
+SYSROOT="$(pwd)/sysroot-iOS-arm64"
+if [ ! -d "$SYSROOT/Frameworks/qemu-aarch64-softmmu.framework" ]; then
+  echo "ERROR: qemu-aarch64-softmmu.framework not produced. Contents:" >&2
+  ls "$SYSROOT/Frameworks" >&2 || true
+  exit 1
+fi
+
+echo "Verifying @rpath dependencies of the built engine..."
+otool -L "$SYSROOT/Frameworks/qemu-aarch64-softmmu.framework/qemu-aarch64-softmmu"
+
+mkdir -p "$FRAMEWORKS_DIR"
+find "$FRAMEWORKS_DIR" -maxdepth 1 -name '*.framework' -exec rm -rf {} +
+# Copy the transitive @rpath closure, nothing else.
+python3 - "$SYSROOT" "$FRAMEWORKS_DIR" <<'PYEOF'
+import pathlib, re, shutil, subprocess, sys
+
+sysroot, dest = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+src_dir = sysroot / "Frameworks"
+
+def rpath_deps(binary):
+    out = subprocess.run(["otool", "-L", str(binary)],
+                         capture_output=True, text=True, check=True).stdout
+    deps = []
+    for line in out.splitlines()[1:]:
+        m = re.search(r"@rpath/([^/]+)\.framework/", line)
+        if m:
+            deps.append(m.group(1))
+    return deps
+
+seen, stack = set(), ["qemu-aarch64-softmmu"]
+while stack:
+    fw = stack.pop()
+    if fw in seen:
+        continue
+    seen.add(fw)
+    binary = src_dir / f"{fw}.framework" / fw
+    if not binary.exists():
+        sys.exit(f"ERROR: dependency {fw}.framework missing from sysroot")
+    stack.extend(d for d in rpath_deps(binary) if d not in seen)
+
+for fw in sorted(seen):
+    shutil.copytree(src_dir / f"{fw}.framework", dest / f"{fw}.framework")
+    sig = dest / f"{fw}.framework" / "_CodeSignature"
+    if sig.exists():
+        shutil.rmtree(sig)
+print("Copied frameworks:", ", ".join(sorted(seen)))
+PYEOF
+
+# Strip local symbols and drop headers/module maps from the shipped
+# frameworks: the app links via the bridging header, headers inside
+# the IPA are dead weight. strip -x keeps exported symbols (qemu_init
+# etc.) intact.
+for fw in "$FRAMEWORKS_DIR"/*.framework; do
+  name="$(basename "$fw" .framework)"
+  [ -f "$fw/$name" ] && strip -x "$fw/$name" || true
+  rm -rf "$fw/Headers" "$fw/Modules" "$fw/PrivateHeaders"
+done
+
+echo "source-$UTM_TAG" > "$FRAMEWORKS_DIR/.utm-version"
+echo "Engine frameworks:"
+du -sh "$FRAMEWORKS_DIR"/* | sort -h
+echo "Total:"
+du -sh "$FRAMEWORKS_DIR"

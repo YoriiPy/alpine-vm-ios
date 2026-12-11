@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- Required so a debugger (AltStore/SideStore/StikDebug) can attach
+	     and enable JIT. Without it the app still runs, but QEMU TCG
+	     falls back to slow interpretation. See README "JIT". -->
+	<key>get-task-allow</key>
+	<true/>
+	<!-- Larger memory limit for the guest, when the signing identity
+	     allows it. Harmless if stripped by the signer. -->
+	<key>com.apple.developer.kernel.increased-memory-limit</key>
+	<true/>
+	<!-- Larger virtual address space for guest RAM + TCG code cache
+	     (tb-size up to 512 MB in Max/Games profiles). Harmless if
+	     stripped by the signer. -->
+	<key>com.apple.developer.kernel.extended-virtual-addressing</key>
+	<true/>
+</dict>
+</plist>

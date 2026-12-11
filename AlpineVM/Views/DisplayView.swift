@@ -1,0 +1,391 @@
+import SwiftUI
+import UIKit
+import CoreImage
+
+/// The graphical Linux screen. Touch acts as an absolute pointer
+/// (usb-tablet in the guest), tap is a left click, long press is a
+/// right click; hardware/software keyboard input is forwarded as
+/// VNC key events through the hidden text field.
+enum MouseMode: String, CaseIterable {
+    case touch = "Касание"
+    case trackpad = "Трекпад"
+}
+
+struct DisplayView: View {
+    /// Plain reference, NOT @EnvironmentObject/@ObservedObject:
+    /// observing the whole VMController redrew the display on every
+    /// console/state change. Only VNC frame changes redraw it now.
+    let vm: VMController
+    @ObservedObject var vnc: VNCClient
+    /// STEAL (Safari focus): screen only, no panels.
+    @Binding var focusMode: Bool
+    @AppStorage("mouseMode") private var mouseModeRaw = MouseMode.touch.rawValue
+    @State private var showQuickMenu = false
+    @State private var gamepadMode = false
+    @State private var pressedGameKeys: Set<UInt32> = []
+    @State private var paused = false
+    @State private var cursor = CGPoint(x: 640, y: 400)
+    @State private var dragIndicator: CGPoint?
+    @State private var lastPointerSent = Date.distantPast
+    @State private var lastPointerPos = CGPoint(x: -100, y: -100)
+    private var mouseMode: MouseMode { MouseMode(rawValue: mouseModeRaw) ?? .touch }
+    @State private var keyboardText = ""
+    @State private var suppressKeyboardChange = false
+    @FocusState private var keyboardFocused: Bool
+
+    var body: some View {
+        GeometryReader { geo in
+            ZStack {
+                Color.black
+                if vnc.connected {
+                    // Metal presentation: GPU scaling, no CGImage
+                    // copy and no SwiftUI redraw per frame.
+                    MetalDisplayView(vnc: vnc,
+                                     integerScaling: vm.config.integerScaling)
+                        .frame(width: geo.size.width, height: geo.size.height)
+                        .gesture(dragGesture(in: geo.size))
+                        .onTapGesture { keyboardFocused = true }
+                } else {
+                    VStack(spacing: 12) {
+                        ProgressView()
+                        Text(vnc.connected
+                             ? "Экран подключается…"
+                             : "Графический Linux загружается…\nПервый запуск: установи XFCE командой из быстрых команд под экраном.")
+                            .multilineTextAlignment(.center)
+                            .foregroundStyle(.secondary)
+                            .font(.footnote)
+                            .padding(.horizontal)
+                    }
+                }
+                VStack {
+                    HStack {
+                        Spacer()
+                        quickMenuButton
+                    }
+                    Spacer()
+                    if gamepadMode && vnc.connected {
+                        gamepadOverlay
+                    }
+                    keyRow
+                }
+                if let pos = dragIndicator {
+                    Circle()
+                        .fill(Color.blue.opacity(0.5))
+                        .frame(width: 28, height: 28)
+                        .position(pos)
+                        .allowsHitTesting(false)
+                }
+                if showQuickMenu {
+                    quickMenu
+                }
+                if focusMode {
+                    VStack {
+                        HStack {
+                            Button {
+                                focusMode = false
+                            } label: {
+                                Image(systemName: "arrow.down.right.and.arrow.up.left")
+                                    .padding(10)
+                            }
+                            .liquidGlassInteractive(cornerRadius: 20)
+                            .padding(8)
+                            Spacer()
+                        }
+                        Spacer()
+                    }
+                }
+                // Invisible field that captures keyboard input.
+                TextField("", text: $keyboardText)
+                    .focused($keyboardFocused)
+                    .opacity(0.01)
+                    .frame(width: 1, height: 1)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                    .onChange(of: keyboardText) { old, new in
+                        if suppressKeyboardChange {
+                            suppressKeyboardChange = false
+                            return
+                        }
+                        if new.count > old.count {
+                            vnc.typeText(String(new.dropFirst(old.count)))
+                        } else if new.count < old.count {
+                            vnc.key(0xff08, down: true)   // BackSpace
+                            vnc.key(0xff08, down: false)
+                        }
+                        if new.count > 64 {
+                            suppressKeyboardChange = true
+                            keyboardText = ""
+                        }
+                    }
+                    .onSubmit {
+                        vnc.key(0xff0d, down: true)       // Return
+                        vnc.key(0xff0d, down: false)
+                    }
+            }
+        }
+    }
+
+    // Quick Menu over the screen, RetroArch/Vectras-style:
+    // a floating Liquid Glass bubble, everything one tap away.
+    private var quickMenuButton: some View {
+        Button {
+            showQuickMenu.toggle()
+        } label: {
+            Image(systemName: "circle.grid.2x2.fill")
+                .padding(10)
+        }
+        .liquidGlassInteractive(cornerRadius: 20)
+        .padding(8)
+    }
+
+    private var quickMenu: some View {
+        VStack(spacing: 10) {
+            Text("Быстрое меню").font(.headline)
+            HStack(spacing: 8) {
+                ForEach(MouseMode.allCases, id: \.self) { mode in
+                    Button(mode.rawValue) { mouseModeRaw = mode.rawValue }
+                        .buttonStyle(.bordered)
+                        .tint(mouseMode == mode ? .blue : .gray)
+                }
+            }
+            Button(paused ? "Продолжить" : "Пауза") {
+                paused.toggle()
+                if paused { vm.pause() } else { vm.resume() }
+            }
+            Button("🛟 Спасение: сохранить состояние") {
+                Task { await vm.rescue() }
+                showQuickMenu = false
+            }
+            Button("Снапшот диска") {
+                Task { await vm.makeSnapshot() }
+                showQuickMenu = false
+            }
+            Menu("Фоторежим: скриншот") {
+                Button("Обычный") { saveScreenshot(filter: nil) }
+                Button("Чёрно-белый") { saveScreenshot(filter: "CIPhotoEffectMono") }
+                Button("Тёплый") { saveScreenshot(filter: "CIPhotoEffectInstant") }
+                Button("Контраст") { saveScreenshot(filter: "CIPhotoEffectProcess") }
+                Button("Нуар") { saveScreenshot(filter: "CIPhotoEffectNoir") }
+            }
+            Button("Вставить из буфера") {
+                vnc.sendClipboard()
+                showQuickMenu = false
+            }
+            Button("Клавиатура") {
+                keyboardFocused.toggle()
+                showQuickMenu = false
+            }
+            Button(gamepadMode ? "Выключить сенсорный геймпад" : "🎮 Сенсорный геймпад WASD") {
+                gamepadMode.toggle()
+                if !gamepadMode { releaseGameKeys() }
+                showQuickMenu = false
+            }
+            Button(focusMode ? "Выйти из фокус-режима" : "Фокус-режим: экран целиком") {
+                focusMode.toggle()
+                showQuickMenu = false
+            }
+            Text(JITManager.isAvailable ? "JIT включён" : "Без JIT — медленный режим")
+                .font(.footnote)
+                .foregroundStyle(JITManager.isAvailable ? .green : .orange)
+            Button("Закрыть") { showQuickMenu = false }
+        }
+        .padding(16)
+        .liquidGlass(cornerRadius: 24)
+    }
+
+    /// STEAL (camera): photo-mode screenshot with filters,
+    /// iPhone Camera-style. CoreImage on the VNC frame, saved
+    /// straight to Photos.
+    private func saveScreenshot(filter name: String?) {
+        defer { showQuickMenu = false }
+        guard let image = vnc.makeImage() else { return }
+        guard let name,
+              let filter = CIFilter(name: name) else {
+            UIImageWriteToSavedPhotosAlbum(UIImage(cgImage: image), nil, nil, nil)
+            return
+        }
+        filter.setValue(CIImage(cgImage: image), forKey: kCIInputImageKey)
+        let context = CIContext()
+        if let output = filter.outputImage,
+           let filtered = context.createCGImage(output, from: output.extent) {
+            UIImageWriteToSavedPhotosAlbum(UIImage(cgImage: filtered), nil, nil, nil)
+        } else {
+            UIImageWriteToSavedPhotosAlbum(UIImage(cgImage: image), nil, nil, nil)
+        }
+    }
+
+    /// Touch gamepad skin (Delta/RetroArch-style): press-and-hold
+    /// WASD + arrows/Space/E over the guest screen. Keys are real
+    /// VNC key down/up events, so native Linux games see a normal
+    /// keyboard. Multitouch works because each button owns its
+    /// gesture; releasing the finger always sends key-up.
+    private var gamepadOverlay: some View {
+        HStack(alignment: .bottom) {
+            VStack(spacing: 6) {
+                gamepadButton("W", 0x77)
+                HStack(spacing: 6) {
+                    gamepadButton("A", 0x61)
+                    gamepadButton("S", 0x73)
+                    gamepadButton("D", 0x64)
+                }
+            }
+            Spacer()
+            VStack(spacing: 6) {
+                gamepadButton("↑", 0xff52)
+                HStack(spacing: 6) {
+                    gamepadButton("←", 0xff51)
+                    gamepadButton("↓", 0xff54)
+                    gamepadButton("→", 0xff53)
+                }
+                HStack(spacing: 6) {
+                    gamepadButton("E", 0x65)
+                    gamepadButton("␣", 0x20)
+                }
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.bottom, 4)
+    }
+
+    private func gamepadButton(_ label: String, _ keysym: UInt32) -> some View {
+        Text(label)
+            .font(.headline.monospaced())
+            .frame(width: 52, height: 52)
+            .background(pressedGameKeys.contains(keysym)
+                        ? Color.blue.opacity(0.55)
+                        : Color.black.opacity(0.35))
+            .foregroundStyle(.white)
+            .clipShape(Circle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { _ in
+                        if pressedGameKeys.insert(keysym).inserted {
+                            vnc.key(keysym, down: true)
+                            vm.noteInput()
+                        }
+                    }
+                    .onEnded { _ in
+                        if pressedGameKeys.remove(keysym) != nil {
+                            vnc.key(keysym, down: false)
+                        }
+                    }
+            )
+    }
+
+    private func releaseGameKeys() {
+        for keysym in pressedGameKeys { vnc.key(keysym, down: false) }
+        pressedGameKeys.removeAll()
+    }
+
+    private var keyRow: some View {
+        HStack(spacing: 6) {
+            ForEach(KeyButton.all) { key in
+                let label = key.label
+                let keysym = key.keysym
+                Button(label) {
+                    if label == "Ctrl+C" {
+                        vnc.key(0xffe3, down: true)
+                        vnc.key(0x63, down: true)
+                        vnc.key(0x63, down: false)
+                        vnc.key(0xffe3, down: false)
+                    } else {
+                        vnc.key(keysym, down: true)
+                        vnc.key(keysym, down: false)
+                    }
+                }
+                .font(.footnote.monospaced())
+                .buttonStyle(.bordered)
+                .liquidGlassInteractive(cornerRadius: 10)
+            }
+            Button("Клавиатура") { keyboardFocused.toggle() }
+                .font(.footnote)
+                .buttonStyle(.bordered)
+                .liquidGlassInteractive(cornerRadius: 10)
+        }
+        .padding(6)
+    }
+
+    private func dragGesture(in size: CGSize) -> some Gesture {
+        DragGesture(minimumDistance: 0)
+            .onChanged { value in
+                // Coalesce pointer events: DragGesture fires at
+                // display rate; sending every sample floods QEMU's
+                // input queue. 60/sec and >=2pt movement is plenty
+                // for a desktop pointer.
+                let now = Date()
+                let moved = hypot(value.location.x - lastPointerPos.x,
+                                  value.location.y - lastPointerPos.y)
+                guard now.timeIntervalSince(lastPointerSent) >= 1.0 / 60.0,
+                      moved >= 2 else { return }
+                lastPointerSent = now
+                lastPointerPos = value.location
+                dragIndicator = value.location
+                vm.noteInput()
+                switch mouseMode {
+                case .touch:
+                    let p = guestPoint(value.location, in: size)
+                    cursor = CGPoint(x: p.x, y: p.y)
+                    vnc.pointer(x: p.x, y: p.y, buttons: 1)
+                case .trackpad:
+                    // Relative movement, Screens/bVNC-style: the
+                    // finger drags the cursor, tap clicks in place.
+                    let dx = value.translation.width
+                    let dy = value.translation.height
+                    let p = (x: Int(min(max(cursor.x + dx, 0), CGFloat(max(vnc.guestWidth - 1, 0)))),
+                             y: Int(min(max(cursor.y + dy, 0), CGFloat(max(vnc.guestHeight - 1, 0)))))
+                    vnc.pointer(x: p.x, y: p.y, buttons: 0)
+                }
+            }
+            .onEnded { value in
+                dragIndicator = nil
+                let isLongPress = value.time.timeIntervalSinceNow < -0.5
+                let p: (x: Int, y: Int)
+                switch mouseMode {
+                case .touch:
+                    p = guestPoint(value.location, in: size)
+                case .trackpad:
+                    cursor = CGPoint(
+                        x: min(max(cursor.x + value.translation.width, 0), CGFloat(max(vnc.guestWidth - 1, 0))),
+                        y: min(max(cursor.y + value.translation.height, 0), CGFloat(max(vnc.guestHeight - 1, 0))))
+                    p = (Int(cursor.x), Int(cursor.y))
+                    // Tap in trackpad mode is a click at the cursor.
+                    if abs(value.translation.width) < 6 && abs(value.translation.height) < 6 {
+                        vnc.pointer(x: p.x, y: p.y, buttons: isLongPress ? 4 : 1)
+                    }
+                }
+                if isLongPress {
+                    vnc.pointer(x: p.x, y: p.y, buttons: 4)  // right
+                }
+                vnc.pointer(x: p.x, y: p.y, buttons: 0)
+            }
+    }
+
+    /// Maps a touch point in the aspect-fit view to guest pixels.
+    private func guestPoint(_ point: CGPoint, in size: CGSize) -> (x: Int, y: Int) {
+        let gw = CGFloat(max(vnc.guestWidth, 1)), gh = CGFloat(max(vnc.guestHeight, 1))
+        let scale = min(size.width / gw, size.height / gh)
+        let drawnW = gw * scale, drawnH = gh * scale
+        let originX = (size.width - drawnW) / 2
+        let originY = (size.height - drawnH) / 2
+        let x = Int((point.x - originX) / scale)
+        let y = Int((point.y - originY) / scale)
+        return (min(max(x, 0), vnc.guestWidth - 1),
+                min(max(y, 0), vnc.guestHeight - 1))
+    }
+}
+
+
+private struct KeyButton: Identifiable {
+    let label: String
+    let keysym: UInt32
+    var id: String { label }
+    static let all: [KeyButton] = [
+        .init(label: "Esc", keysym: 0xff1b),
+        .init(label: "Tab", keysym: 0xff09),
+        .init(label: "Ctrl+C", keysym: 0x03),
+        .init(label: "←", keysym: 0xff51),
+        .init(label: "↑", keysym: 0xff52),
+        .init(label: "↓", keysym: 0xff54),
+        .init(label: "→", keysym: 0xff53),
+    ]
+}
