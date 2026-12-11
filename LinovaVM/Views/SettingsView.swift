@@ -507,25 +507,37 @@ struct SettingsView: View {
             Button("Отмена", role: .cancel) { pendingRestore = nil }
         }
     }
+    @ViewBuilder private var groupA: some View {
+        section0
+        section1
+        section2
+        section3
+    }
+    @ViewBuilder private var groupB: some View {
+        section4
+        section5
+        section6
+        section7
+    }
+    @ViewBuilder private var groupC: some View {
+        section8
+        section9
+        section10
+        section11
+    }
+    @ViewBuilder private var groupD: some View {
+        section12
+        section13
+        section14
+        section15
+    }
     var body: some View {
         NavigationStack {
             Form {
-                section0
-                section1
-                section2
-                section3
-                section4
-                section5
-                section6
-                section7
-                section8
-                section9
-                section10
-                section11
-                section12
-                section13
-                section14
-                section15
+                groupA
+                groupB
+                groupC
+                groupD
             }
             .navigationTitle("Настройки")
             .onAppear {
