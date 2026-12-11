@@ -395,7 +395,7 @@ struct SettingsView: View {
             Text(JITManager.statusText)
                 .font(.footnote)
                 .foregroundStyle(JITManager.isAvailable ? .green : .orange)
-            Text("Как включить: поставь приложение через SideStore или AltStore и нажми Enable JIT, либо запусти через StikDebug. Без JIT графический Linux работает, но заметно медленнее.")
+            Text("iOS 26/27, A15+ (TXM): нужен StikDebug + legacy.js (не universal.js). LiveContainer: Settings → JIT → StikDebug; долгое нажатие LinovaVM → Settings → Launch with JIT → JIT Launch Script → legacy.js из папки StikDebug/scripts; LocalDevVPN включён; Run из LiveContainer. Без JIT Linux работает, но заметно медленнее.")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
         }

@@ -1,6 +1,11 @@
 import Foundation
 import Darwin
 
+@_silgen_name("csops")
+private func csops(_ pid: pid_t, _ ops: UInt32,
+                   _ useraddr: UnsafeMutableRawPointer,
+                   _ usersize: Int) -> Int32
+
 /// Detects whether JIT is actually available to this process.
 ///
 /// iOS forbids generating executable code unless JIT is enabled from
@@ -15,7 +20,21 @@ enum JITManager {
     /// process (it is decided by the debugger/entitlements at
     /// launch), so probing once is enough. Before this, every
     /// SwiftUI body evaluation did an mmap+munmap syscall pair.
-    static let isAvailable: Bool = probe()
+    /// TXM devices (iPhone 16 / A18, iOS 26/27): MAP_JIT probe
+    /// alone is a false negative. UTM's QEMU allocator uses the
+    /// legacy StikDebug protocol (brk #0x69, legacy.js), not a
+    /// plain MAP_JIT allocation, so a debugger-attached process
+    /// counts as JIT-capable here; QEMU proves execution itself.
+    static let isDebuggerAttached: Bool = {
+        var flags: UInt32 = 0
+        let CS_OPS_STATUS: UInt32 = 0
+        let CS_DEBUGGED: UInt32 = 0x10000000
+        let rc = csops(getpid(), CS_OPS_STATUS, &flags,
+                       MemoryLayout<UInt32>.size)
+        return rc == 0 && (flags & CS_DEBUGGED) != 0
+    }()
+
+    static let isAvailable: Bool = probe() || isDebuggerAttached
 
     /// Host page size: the TCG code cache is page-aligned by QEMU;
     /// probing with a sub-page size could succeed where a real
@@ -49,11 +68,13 @@ enum JITManager {
 
     static var statusText: String {
         if isAvailable {
-            return "JIT-память доступна — полная скорость эмуляции"
+            return isDebuggerAttached
+                ? "Отладчик подключён — JIT должен работать (iOS 26/27 TXM: нужен legacy.js, не universal.js)"
+                : "JIT-память доступна — полная скорость эмуляции"
         }
         if isLiveContainer {
-            return "JIT выключен — медленный режим. В LiveContainer JIT для самого LiveContainer недостаточен: открой настройки LinovaVM внутри LiveContainer и включи JIT именно для LinovaVM, затем полностью перезапусти LinovaVM. Если пункта нет — обнови LiveContainer/SideStore; надёжнее поставить LinovaVM напрямую через SideStore и нажать Enable JIT для LinovaVM, либо запустить через StikDebug."
+            return "JIT выключен — медленный режим. iOS 26/27 + TXM (A15+): одного Launch with JIT мало, нужен скрипт. LiveContainer: Settings → JIT → enabler StikDebug; долгое нажатие LinovaVM → Settings → Launch with JIT вкл → JIT Launch Script → Select → legacy.js из On My iPhone → StikDebug → scripts (НЕ universal.js: движок QEMU UTM говорит на legacy-протоколе). В StikDebug включи Silent Audio и Always Run Scripts, LocalDevVPN подключён, затем Run LinovaVM из LiveContainer. JIT для самого LiveContainer заранее не включай."
         }
-        return "JIT выключен — медленный режим. Включи JIT через SideStore/AltStore (Enable JIT именно для LinovaVM) или StikDebug"
+        return "JIT выключен — медленный режим. iOS 26/27 TXM: запусти через StikDebug с назначенным legacy.js (не universal.js), LocalDevVPN включён. SideStore Enable JIT на TXM не работает."
     }
 }

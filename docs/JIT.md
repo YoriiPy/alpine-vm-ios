@@ -71,6 +71,69 @@ StikDebug. Точные границы зависят от версии iOS и �
 приложении «без JIT» — сначала обнови StikDebug/SideStore и
 повтори активацию, а не крути настройки VM.
 
+
+### iOS 26/27 + TXM (A15+, включая iPhone 16 / A18) — legacy.js
+
+Проверено по документации StikJIT, LiveContainer и патчу UTM
+2026-12-11:
+
+- На TXM-устройствах одного флага отладчика мало: каждая
+  исполняемая область памяти должна быть подготовлена через
+  отладочное соединение до исполнения кода из неё.
+- QEMU форка UTM уже умеет это сам, но по **legacy-протоколу**
+  (`brk #0x69` в `tcg/region.c`, патч UTM «new JIT workaround
+  for iOS 26»), а не по universal-протоколу
+  (`JIT26PrepareRegion`/`JIT26Detach`, `brk #0xf00d`).
+  Поэтому LinovaVM нужен **`legacy.js`, а не `universal.js`**:
+  universal-скрипт не добавит протокол в движок, который его
+  не говорит. Гайды LiveContainer/StikDebug прямо относят UTM
+  к приложениям на `legacy.js`.
+- Отдельный файл скрипта пользователю не нужен и в Releases мы
+  его не кладём: `legacy.js` уже лежит в StikDebug
+  (`On My iPhone → StikDebug → scripts`). Если папки/файла нет —
+  обновить/переустановить StikDebug из официального источника.
+- iOS 27 сохраняет правила iOS 26: UTM числится среди
+  поддерживаемых StikDebug приложений на 26.6/27 (документация
+  SideStore), LiveContainer нужен актуальный (iOS 27 поддержка
+  с 3.8.0). Гарантии на конкретную сборку iOS 27 нет — проверять
+  на устройстве.
+- Проба `MAP_JIT` на TXM даёт ложный «без JIT» даже при
+  рабочем legacy-JIT, поэтому приложение дополнительно смотрит
+  `CS_DEBUGGED` через `csops`.
+
+LiveContainer, точный порядок:
+
+1. Обнови LiveContainer и StikDebug до актуальных версий.
+2. StikDebug: импортируй pairing file; Settings → включи
+   **Silent Audio** и **Always Run Scripts**.
+3. Включи **LocalDevVPN** и не выключай на время запуска.
+4. LiveContainer → Settings → JIT → JIT Enabler: **StikDebug**
+   (если StikDebug внутри LiveContainer — вариант
+   «StikDebug (Another LiveContainer)», нужен второй свободный
+   LiveContainer и StikDebug как shared app).
+5. **Не включай JIT для самого LiveContainer заранее** —
+   документация LiveContainer прямо предупреждает, что порядок
+   обратный.
+6. Долгое нажатие на LinovaVM → Settings → **Launch with JIT**
+   вкл → **JIT Launch Script** → Select → выбери
+   `On My iPhone → StikDebug → scripts → legacy.js`.
+7. Запусти LinovaVM кнопкой **Run** из LiveContainer. Статус в
+   приложении должен показать подключённый отладчик.
+8. После полного закрытия приложения JIT пропадает: запуск
+   повторяется тем же путём.
+
+Прямая установка (без LiveContainer): в StikDebug долгое
+нажатие на LinovaVM → Assign Script → `legacy.js`, затем запуск
+LinovaVM через StikDebug при включённом LocalDevVPN.
+SideStore/AltStore Enable JIT на TXM-устройствах iOS 26/27 не
+работает — это путь только для старых iOS и non-TXM.
+
+Честное ограничение движка: legacy-протокол есть в QEMU,
+собранном из исходников UTM (план А, `engine=source`). Движок,
+извлечённый из UTM SE (план Б, `engine=extract`, TCI), JIT не
+умеет вообще — никакой скрипт его не включит. Смотри строку
+Engine в сводке сборки/релиза: для JIT нужен `source`.
+
 ## Параметры TCG и CPU
 
 | Параметр | Значение | Почему | Проверка |
@@ -202,6 +265,12 @@ QoS: поток QEMU — `userInitiated` (производительные яд�
   https://qemu-davidhildenbrand-cbb128901bbc5097f89252d02ac0903b6f3faf807.gitlab.io/devel/tcg-icount.html
 - SideStore, включение JIT и StikDebug:
   https://github.com/sidestore/sidestore-docs/blob/HEAD/docs/advanced/jit.mdx
+- StikJIT INTEGRATION (universal vs legacy протокол):
+  https://github.com/StikDebug/StikJIT/blob/HEAD/INTEGRATION.md
+- LiveContainer JIT Support:
+  https://livecontainer.github.io/docs/guides/jit-support
+- Патч UTM iOS 26 JIT workaround (brk #0x69):
+  https://github.com/utmapp/utm/commit/678534e6a57e73656bf9a44f2e0189bdaa71a7c6
 - `pthread_jit_write_protect_np`:
   https://keith.github.io/xcode-man-pages/pthread_jit_write_protect_np.3.html
 - Linux NO_HZ / таймеры:

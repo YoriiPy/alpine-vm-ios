@@ -152,11 +152,22 @@ tests/        хост-тесты ядра
    Бесплатный Apple ID: приложение живёт 7 дней, потом магазин
    переподписывает его сам, если телефон и компьютер с AltServer
    в одной сети (SideStore умеет обновлять и без компьютера через VPN).
-3. Включи JIT: в SideStore/AltStore для приложения есть **Enable JIT**
-   (подключает отладчик при запуске), либо запусти приложение и
-   активируй JIT через **StikDebug**. JIT действует, пока отладчик
-   подключён; после перезапуска приложения процедуру надо повторять,
-   если магазин сам не переподключается.
+3. Включи JIT. **iOS 26/27 на A15+ (TXM, включая iPhone 16):**
+   нужен StikDebug и скрипт **`legacy.js`** (не `universal.js` —
+   движок QEMU UTM говорит на legacy-протоколе; файл уже лежит
+   в StikDebug, отдельно качать не надо).
+   - LiveContainer: Settings → JIT → enabler **StikDebug**;
+     долгое нажатие LinovaVM → Settings → **Launch with JIT** →
+     **JIT Launch Script** → Select → `legacy.js` из
+     `On My iPhone → StikDebug → scripts`. В StikDebug включи
+     Silent Audio и Always Run Scripts, LocalDevVPN подключён,
+     JIT для самого LiveContainer заранее не включай, затем
+     **Run** LinovaVM из LiveContainer.
+   - Прямая установка: в StikDebug назначь LinovaVM скрипт
+     `legacy.js` и запускай через StikDebug.
+   - SideStore/AltStore Enable JIT работает только на старых
+     iOS и non-TXM устройствах.
+   Подробности: [docs/JIT.md](docs/JIT.md).
 4. Открой LinovaVM. Статус вверху честно покажет «JIT» или «без JIT».
 
 ## Первый запуск Linux
