@@ -21,12 +21,17 @@ enum SetupScript {
         "grep -q community /etc/apk/repositories || echo https://dl-cdn.alpinelinux.org/alpine/v3.21/community >> /etc/apk/repositories",
         "apk update",
         // Full module set from modloop (/dev/vdb squashfs).
-        "mkdir -p /media/modloop && mount -t squashfs -o ro /dev/vdb /media/modloop 2>/dev/null; ls /media/modloop/modules",
+        // Simulation-verified: without /lib/modules -> modloop link,
+        // modprobe fails in the diskless root (no module tree).
+        "mkdir -p /media/modloop && mount -t squashfs -o ro /dev/vdb /media/modloop 2>/dev/null; ln -sfn /media/modloop/modules /lib/modules; ls /media/modloop/modules",
         // Data partition on /dev/vda (FAT) if not present yet.
         "apk add dosfstools e2fsprogs util-linux",
         "lsblk /dev/vda",
         "if ! blkid /dev/vda1 >/dev/null 2>&1; then echo -e 'o\\nn\\np\\n1\\n\\n\\nw' | fdisk /dev/vda; mkfs.vfat -n ALPINE /dev/vda1; fi",
-        "mkdir -p /media/vda1 && mount /dev/vda1 /media/vda1",
+        // sync+mdev+retry: simulation showed mount right after
+        // mkfs.vfat can fail with Invalid argument until the
+        // partition device settles.
+        "sync; mdev -s; sleep 1; mkdir -p /media/vda1; mount /dev/vda1 /media/vda1 || { sleep 2; mdev -s; mount /dev/vda1 /media/vda1; }",
         // apk cache + overlay persistence on the data partition.
         "setup-apkcache /media/vda1/cache",
         // Graphical desktop + login manager + dbus.
@@ -40,17 +45,21 @@ enum SetupScript {
         "apk add doas && echo 'permit persist :wheel' > /etc/doas.conf",
         // SSH for file transfer from the phone/PC.
         "apk add openssh && rc-update add sshd default",
+        // ACPI power button: Engine.stop() sends QMP
+        // system_powerdown; simulation showed the base guest
+        // ignores it without acpid (VM never shuts down).
+        "apk add acpid && rc-update add acpid default",
         // --- Guest tuning: less background work = less code for
         // the JIT to translate and fewer wakeups burning battery.
         // zram: compressed RAM swap. Diskless root is tmpfs, so
         // without swap an XFCE memory spike is an OOM kill; zram
         // trades a little CPU for a lot of headroom.
         "apk add zram-init && rc-update add zram-init default",
-        "printf 'num_devices=1\ntype0=swap\nsize0=256\n' > /etc/conf.d/zram-init",
+        "printf 'num_devices=1\\ntype0=swap\\nsize0=256\\n' > /etc/conf.d/zram-init",
         // sysctl: prefer keeping tmpfs/cache over swapping to zram,
         // batch dirty writeback to the FAT partition, quieter logs.
-        "printf 'vm.swappiness=10\nvm.dirty_ratio=20\nvm.dirty_background_ratio=5\nvm.dirty_expire_centisecs=3000\nvm.dirty_writeback_centisecs=1500\nvm.vfs_cache_pressure=50\nvm.compaction_proactiveness=0\nkernel.printk=3 4 1 3\nkernel.watchdog=0\nkernel.nmi_watchdog=0\nkernel.timer_migration=1\n' > /etc/sysctl.d/99-alpine-vm.conf",
-        "sysctl -p /etc/sysctl.d/99-alpine-vm.conf",
+        "rm -f /etc/sysctl.d/99-alpine-vm.conf; printf 'vm.swappiness=10\\nvm.dirty_ratio=20\\nvm.dirty_background_ratio=5\\nvm.dirty_expire_centisecs=3000\\nvm.dirty_writeback_centisecs=1500\\nvm.vfs_cache_pressure=50\\nvm.compaction_proactiveness=0\\nkernel.printk=3 4 1 3\\nkernel.watchdog=0\\nkernel.nmi_watchdog=0\\nkernel.timer_migration=1\\n' > /etc/sysctl.d/99-linovavm.conf",
+        "sysctl -p /etc/sysctl.d/99-linovavm.conf",
         // XFCE without compositing/animations: every composited
         // frame is guest CPU + VNC pixels. Plain window dragging
         // is dramatically cheaper under TCG.
@@ -68,12 +77,12 @@ enum SetupScript {
         "apk del xfce4-screensaver xfce4-power-manager 2>/dev/null; true",
         // LightDM autologin: one less password screen to render
         // and type on a phone keyboard.
-        "mkdir -p /etc/lightdm/lightdm.conf.d && printf '[Seat:*]\nautologin-user=gasan\nautologin-user-timeout=0\n' > /etc/lightdm/lightdm.conf.d/99-autologin.conf",
+        "mkdir -p /etc/lightdm/lightdm.conf.d && printf '[Seat:*]\\nautologin-user=gasan\\nautologin-user-timeout=0\\n' > /etc/lightdm/lightdm.conf.d/99-autologin.conf",
         // Save everything into the apkovl overlay on /dev/vda1.
         "lbu include /root",
-        "lbu commit -d /media/vda1",
+        "LBU_BACKUPDIR=/media/vda1 lbu commit -d",
         "echo '=== Setup done. Starting LightDM now; after reboot it starts by itself. Login: gasan / alpine ==='",
-        "rc-service zram-init start; rc-service dbus start; rc-service elogind start; rc-service sshd start; rc-service lightdm start",
+        "rc-service zram-init start; rc-service dbus start; rc-service elogind start; rc-service sshd start; rc-service acpid start; rc-service lightdm start",
     ]
 }
 
