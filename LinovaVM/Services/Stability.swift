@@ -28,6 +28,11 @@ enum Stability {
         journalQueue.async { journalSync(event) }
     }
 
+    /// Synchronous journal for the moment before qemu_init:
+    /// if the process dies there, the async queue dies with it
+    /// and the crash would leave no reason behind.
+    static func journalNow(_ event: String) { journalSync(event) }
+
     private static func journalSync(_ event: String) {
         journalLock.lock()
         defer { journalLock.unlock() }

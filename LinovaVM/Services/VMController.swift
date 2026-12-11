@@ -130,13 +130,25 @@ final class VMController: ObservableObject {
         // Crash recovery: marker set on start, cleared on clean
         // exit. Still set at launch = app died while VM ran.
         if UserDefaults.standard.bool(forKey: "vmWasRunning") {
-            Stability.journal("recovered after crash/kill while VM running")
+            let stage = UserDefaults.standard.string(forKey: "vmLaunchStage") ?? "неизвестная стадия"
+            Stability.journal("recovered after crash/kill, stage=\(stage)")
+            // Show the reason on screen, not only in console:
+            // crash at qemu_init almost always = JIT/TXM gate
+            // (no debugger or wrong script) on source engine.
+            let reason = stage.hasPrefix("qemu_init")
+                ? "Приложение вылетело при запуске движка (\(stage)). Самая частая причина на iOS 26/27: JIT не подключён или выбран не legacy.js. \(JITManager.statusText)"
+                : "Приложение завершилось при работающей Alpine (стадия: \(stage)). Диск мог не дописаться — при проблемах включи безопасный режим в настройках."
+            lastError = reason
+            bootStatus = reason
+            state = .error
+            UserDefaults.standard.removeObject(forKey: "vmLaunchStage")
             Task { @MainActor in
-                self.append("[Восстановление: приложение завершилось при работающей Alpine. Диск мог не дописаться — при проблемах включи безопасный режим в настройках.]\n")
+                self.append("[Восстановление: \(reason)]\n")
             }
         }
         engine.onExit = { [weak self] in
             UserDefaults.standard.set(false, forKey: "vmWasRunning")
+            UserDefaults.standard.removeObject(forKey: "vmLaunchStage")
             Stability.journal("guest exited cleanly")
             Task { @MainActor in
                 // qemu_init failure reports onError *and* then
@@ -270,20 +282,12 @@ final class VMController: ObservableObject {
         downloadProgress = 0
         lastError = ""
         bootStartedAt = Date()
-        // Source QEMU on iOS 26/27 fatals in tcg_region_init when
-        // no debugger is attached at VM start (legacy.js brk
-        // protocol) — it does not fall back to slow interpretation.
-        // Gate here, before snapshot/download/qemu_init, so the
-        // user gets instructions instead of a dead process.
-        if (JITManager.engineKind == "source" || JITManager.engineKind == "gpu"),
-           #available(iOS 26.0, *),
-           !JITManager.isDebuggerAttachedNow {
-            lastError = JITManager.statusText
-            bootStatus = lastError
-            append("Запуск остановлен: нужен StikDebug + legacy.js, отладчик сейчас не подключён.\n")
-            state = .error
-            return
-        }
+        // No JIT gate before download: LocalDevVPN (needed for
+        // StikDebug) breaks image downloads for some users, so
+        // the image must be downloadable with a normal VPN/no
+        // VPN first. The gate sits right before qemu_init
+        // below, rechecked at that moment (a debugger that
+        // detached during a long download must not crash us).
         bootStatus = "Проверка образа Alpine…"
         if await !store.isImageReady {
             state = .downloading
@@ -307,6 +311,20 @@ final class VMController: ObservableObject {
                 state = .error
                 return
             }
+        }
+        // JIT gate right before engine start: source QEMU on
+        // iOS 26/27 fatals in tcg_region_init without a debugger
+        // attached NOW (legacy.js brk protocol). Instruction,
+        // not a crash; image stays downloaded for the retry.
+        if (JITManager.engineKind == "source" || JITManager.engineKind == "gpu"),
+           #available(iOS 26.0, *),
+           !JITManager.isDebuggerAttachedNow {
+            lastError = "Образ готов, но JIT сейчас не подключён — запуск остановлен, чтобы приложение не вылетело. \(JITManager.statusText)"
+            bootStatus = lastError
+            append("Запуск остановлен: нужен StikDebug + legacy.js, отладчик сейчас не подключён. Образ уже скачан, повторно качать не надо.\n")
+            Stability.journalNow("launch blocked by JIT gate, engine=\(JITManager.engineKind)")
+            state = .error
+            return
         }
         if config.autoSnapshotMode == .onStart
             || config.autoSnapshotMode == .onStartAndStop,

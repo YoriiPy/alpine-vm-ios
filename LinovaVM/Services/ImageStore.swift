@@ -277,22 +277,31 @@ actor ImageStore {
         let urls = ["\(Self.cdn)/\(path)", "\(Self.mirror)/\(path)"]
             .compactMap(URL.init(string:))
         var lastError: Error = ImageStoreError.notInstalled
-        for url in urls {
-            do {
-                try await download(url, to: dest, progress: progress)
-                // Size is validated here, not only by the caller:
-                // a truncated/HTML body from the CDN must fall
-                // back to the mirror, not abort the whole pack.
-                guard fileSize(dest) >= minBytes else {
-                    try? fm.removeItem(at: dest)
-                    throw ImageStoreError.tooSmall(file)
+        // Two rounds over CDN+mirror with backoff: LocalDevVPN
+        // (needed for StikDebug JIT) breaks plain downloads for
+        // some users, and a transient VPN/DNS failure must not
+        // abort the whole 35 MB pack on the first hiccup.
+        for round in 0..<2 {
+            for url in urls {
+                do {
+                    try await download(url, to: dest, progress: progress)
+                    // Size is validated here, not only by the caller:
+                    // a truncated/HTML body from the CDN must fall
+                    // back to the mirror, not abort the whole pack.
+                    guard fileSize(dest) >= minBytes else {
+                        try? fm.removeItem(at: dest)
+                        throw ImageStoreError.tooSmall(file)
+                    }
+                    return
+                } catch {
+                    lastError = error
                 }
-                return
-            } catch {
-                lastError = error
+            }
+            if round == 0 {
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
             }
         }
-        throw lastError
+        throw ImageStoreError.network(file, lastError.localizedDescription)
     }
 
     /// Download with real progress and one resume attempt. The
@@ -315,6 +324,7 @@ enum ImageStoreError: LocalizedError {
     case hashMismatch(String)
     case notInstalled
     case httpStatus(Int)
+    case network(String, String)
 
     var errorDescription: String? {
         switch self {
@@ -326,6 +336,8 @@ enum ImageStoreError: LocalizedError {
             return "Образ не установлен"
         case .httpStatus(let code):
             return "Сервер образов ответил HTTP \(code), попробуй ещё раз"
+        case .network(let name, let detail):
+            return "Не скачался \(name): \(detail). Если включён LocalDevVPN — он нужен для JIT, но может ломать загрузку: выключи его (или включи обычный VPN), скачай образ кнопкой Запуск, затем включи LocalDevVPN и запусти LinovaVM через LiveContainer с legacy.js."
         }
     }
 }
@@ -342,7 +354,11 @@ private final class FileDownloader: NSObject, URLSessionDownloadDelegate {
     func download(_ url: URL) async throws -> URL {
         try await withCheckedThrowingContinuation { cont in
             continuation = cont
-            let session = URLSession(configuration: .default,
+            let cfg = URLSessionConfiguration.default
+            cfg.timeoutIntervalForRequest = 30
+            cfg.timeoutIntervalForResource = 600
+            cfg.waitsForConnectivity = false
+            let session = URLSession(configuration: cfg,
                                      delegate: self, delegateQueue: nil)
             session.downloadTask(with: url).resume()
         }

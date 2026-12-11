@@ -112,7 +112,19 @@ final class Engine {
             ]
             var cEnv: [UnsafeMutablePointer<CChar>?] = env.map { strdup($0) }
             cEnv.append(nil)
+            // Persist launch stage BEFORE qemu_init: a crash
+            // inside it (TXM/JIT brk without legacy.js) kills
+            // the process, so the reason must already be on
+            // disk for the next launch to show it on screen.
+            let stage = "qemu_init engine=\(JITManager.engineKind) debuggerNow=\(JITManager.isDebuggerAttachedNow) sound=\(config.soundEnabled) gpu=\(config.graphicsMode.rawValue) cores=\(config.effectiveCores) ramMB=\(config.memoryMB)"
+            UserDefaults.standard.set(stage, forKey: "vmLaunchStage")
+            UserDefaults.standard.set(true, forKey: "vmWasRunning")
+            Stability.journalNow("launch stage: \(stage)")
             let rc = qemu_init(Int32(args.count), &cArgs, &cEnv)
+            Stability.journalNow("qemu_init rc=\(rc)")
+            if rc == 0 {
+                UserDefaults.standard.set("running", forKey: "vmLaunchStage")
+            }
             if rc == 0 {
                 self?.connectSerial(path: paths.serialSocket.path)
                 self?.connectQMP(path: paths.qmpSocket.path)
