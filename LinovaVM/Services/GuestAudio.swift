@@ -2,46 +2,53 @@ import Foundation
 import Darwin
 import AVFoundation
 
-/// Guest sound output, high quality and honest about the path.
+/// Guest sound output: maximum quality, minimum latency.
 ///
-/// Why this shape (researched 2026-12-11):
-/// - QEMU's CoreAudio audiodev is macOS-only (AudioDevice APIs do
-///   not exist on iOS), so `--enable-coreaudio` cannot build here.
-/// - UTM's route is SPICE audio (audiodev=spice + spice-server +
-///   spice-client): heavy, and we cut SPICE for size/VNC.
-/// - QEMU's `wav` audiodev is always compiled in (no external
-///   dependency), rate-controls itself to real time, and writes
-///   plain PCM. Pointing it at a FIFO turns it into a lossless
-///   PCM stream: virtio-sound (guest) -> QEMU mixing engine ->
-///   wav/FIFO -> AVAudioEngine (host). No codec, no resampling
-///   in the guest: fixed 48 kHz stereo s16le end to end, which
-///   is the iPhone's native output rate.
+/// Path (docs/AUDIO.md): virtio-sound (guest) -> QEMU mixing
+/// engine -> wav audiodev -> FIFO -> lock-free SPSC ring in the
+/// C++ core -> AVAudioSourceNode render callback -> speaker.
+/// Fixed 48 kHz stereo s16le end to end (iPhone native rate, no
+/// codec, no resampling); conversion to float32 is NEON in core.
 ///
-/// Latency budget: stdio buffering in QEMU (~40 ms) + jitter
-/// buffer here (6 x 20 ms before first play) + IO buffer 10 ms
-/// ≈ 170 ms. Good for music/video/games; not a musical
-/// instrument. If the queue grows past 480 ms (host stall),
-/// chunks are dropped instead of letting delay accumulate.
+/// Why not AVAudioPlayerNode (previous version): scheduled-buffer
+/// queues hide their latency and needed a 120 ms prebuffer to
+/// avoid crackle. The render callback pulls exactly one IO
+/// buffer at a time from the ring, so latency is the ring's
+/// adaptive target: 25 ms floor, +5 ms per underrun (cap 80 ms),
+/// decaying back after stable seconds. No locks or allocations
+/// in the render path.
+///
+/// Latency estimate: guest period (PipeWire quantum 256 ≈ 5 ms,
+/// ALSA app-dependent) + QEMU buffer-len 10 ms + timer 1 ms +
+/// stdio/FIFO burstiness up to ~20 ms + ring target 25 ms +
+/// IO buffer ~3-5 ms ≈ 45-70 ms typical, vs ~170 ms before.
+/// Honest floor: QEMU's wav backend stdio buffering cannot be
+/// tuned from outside; that is the remaining big term.
 final class GuestAudio {
     var onStatus: ((String) -> Void)?
 
     static let sampleRate = 48000
     static let channels = 2
-    /// 20 ms of stereo s16le.
-    private static let chunkFrames = 960
-    private static let chunkBytes = chunkFrames * channels * 2
-    private static let prebufferChunks = 6
-    private static let maxQueuedChunks = 24
+    /// Ring storage 16384 frames (341 ms) absorbs bursts; the
+    /// adaptive target (1200 frames = 25 ms floor) is the actual
+    /// latency, resync in core caps fill at target + 10 ms.
+    private static let ringCapacityFrames = 16384
+    private static let targetFloorFrames = 1200
 
     private let engine = AVAudioEngine()
-    private let player = AVAudioPlayerNode()
+    private var sourceNode: AVAudioSourceNode?
+    private var ring: OpaquePointer?
     private var reader: Thread?
+    private let readerDone = DispatchSemaphore(value: 0)
+    private let flagLock = NSLock()
     private var stopFlag = false
-    private let lock = NSLock()
-    private var queuedChunks = 0
-    private var started = false
-    private var droppedChunks = 0
     private var fifoPath = ""
+
+    private var shouldStop: Bool {
+        flagLock.lock()
+        defer { flagLock.unlock() }
+        return stopFlag
+    }
 
     /// Create the FIFO and start reading. Must run BEFORE
     /// qemu_init: QEMU fopen()s the wav path, and opening a FIFO
@@ -49,40 +56,80 @@ final class GuestAudio {
     @discardableResult
     func start(fifoPath: String) -> Bool {
         self.fifoPath = fifoPath
-        stopFlag = false
+        flagLock.lock(); stopFlag = false; flagLock.unlock()
         unlink(fifoPath)
         guard mkfifo(fifoPath, 0o600) == 0 else {
             onStatus?("Звук: не удалось создать FIFO (\(String(cString: strerror(errno)))) — гость запустится без звука")
             return false
         }
+        guard let ring = core_audio_create(
+            Self.ringCapacityFrames, Self.targetFloorFrames) else {
+            onStatus?("Звук: не удалось создать аудиокольцо — гость запустится без звука")
+            return false
+        }
+        self.ring = ring
         configureSession()
         let format = AVAudioFormat(
             commonFormat: .pcmFormatFloat32,
             sampleRate: Double(Self.sampleRate),
             channels: AVAudioChannelCount(Self.channels),
             interleaved: false)!
-        engine.attach(player)
-        engine.connect(player, to: engine.mainMixerNode, format: format)
+        // Render callback: realtime thread. Captures only the
+        // ring pointer; core_audio_render is lock-free and
+        // allocation-free, silence while priming/underrun.
+        let node = AVAudioSourceNode(format: format) {
+            _, _, frameCount, outputData in
+            let buffers = UnsafeMutableAudioBufferListPointer(outputData)
+            guard buffers.count >= 2,
+                  let left = buffers[0].mData?
+                      .assumingMemoryBound(to: Float.self),
+                  let right = buffers[1].mData?
+                      .assumingMemoryBound(to: Float.self)
+            else { return noErr }
+            _ = core_audio_render(ring, left, right, Int(frameCount))
+            return noErr
+        }
+        sourceNode = node
+        engine.attach(node)
+        engine.connect(node, to: engine.mainMixerNode, format: format)
         engine.prepare()
         do {
             try engine.start()
         } catch {
             onStatus?("Звук: AVAudioEngine не запустился (\(error.localizedDescription))")
+            core_audio_destroy(ring)
+            self.ring = nil
             return false
         }
-        let t = Thread { [weak self] in self?.readLoop() }
+        let t = Thread { [weak self] in self?.readLoop(ring: ring) }
         t.name = "guest-audio"
-        t.qualityOfService = .userInitiated
+        // Highest QoS: this thread feeds a realtime consumer;
+        // a late wakeup is an audible underrun.
+        t.qualityOfService = .userInteractive
+        t.threadPriority = 1.0
         reader = t
         t.start()
-        onStatus?("Звук гостя: 48 кГц стерео, жду поток из Linux (нужен пакет alsa-utils/pipewire в госте)")
+        let session = AVAudioSession.sharedInstance()
+        let ioMs = session.ioBufferDuration * 1000
+        let outMs = session.outputLatency * 1000
+        onStatus?(String(
+            format: "Звук гостя: 48 кГц стерео, IO-буфер %.1f мс, выход %.1f мс, жду поток из Linux",
+            ioMs, outMs))
         return true
     }
 
     func stop() {
-        stopFlag = true
-        player.stop()
-        engine.stop()
+        flagLock.lock(); stopFlag = true; flagLock.unlock()
+        engine.stop()  // render callback stops first
+        if reader != nil {
+            _ = readerDone.wait(timeout: .now() + 1)
+            reader = nil
+        }
+        if let ring {
+            core_audio_destroy(ring)
+            self.ring = nil
+        }
+        sourceNode = nil
         if !fifoPath.isEmpty { unlink(fifoPath) }
     }
 
@@ -93,11 +140,13 @@ final class GuestAudio {
         try? session.setCategory(.playback, mode: .default,
                                  options: [.mixWithOthers])
         try? session.setPreferredSampleRate(Double(Self.sampleRate))
-        try? session.setPreferredIOBufferDuration(0.01)
+        // Ask for 3 ms; the system decides (read back in start()).
+        try? session.setPreferredIOBufferDuration(0.003)
         try? session.setActive(true)
     }
 
-    private func readLoop() {
+    private func readLoop(ring: OpaquePointer) {
+        defer { readerDone.signal() }
         // O_NONBLOCK: opening a FIFO read-only would otherwise
         // block until QEMU opens the write end.
         let fd = open(fifoPath, O_RDONLY | O_NONBLOCK)
@@ -106,85 +155,65 @@ final class GuestAudio {
             return
         }
         defer { close(fd) }
-        var pending: [UInt8] = []
-        pending.reserveCapacity(Self.chunkBytes * 2)
+        // Staging: one read + up to 3 leftover bytes so frames
+        // (4 bytes) never split across writes into the ring.
+        let stagingCapacity = 16384 + 4
+        let staging = UnsafeMutablePointer<UInt8>
+            .allocate(capacity: stagingCapacity)
+        defer { staging.deallocate() }
+        var leftover = 0
         var headerSkipped = 0
         var announced = false
-        var buf = [UInt8](repeating: 0, count: 16384)
-        while !stopFlag {
-            let n = read(fd, &buf, buf.count)
-            if n < 0 {
+        var lastDecay = Date()
+        var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+        while !shouldStop {
+            pfd.revents = 0
+            let ready = poll(&pfd, 1, 20)  // 20 ms: stop latency cap
+            if ready < 0 {
                 if errno == EINTR { continue }
-                // EAGAIN: no writer yet, or writer idle.
-                Thread.sleep(forTimeInterval: 0.005)
-                continue
+                break
             }
-            if n == 0 {
-                // No writer (QEMU not opened yet, or guest audio
-                // closed). Keep waiting; stop() ends the loop.
-                Thread.sleep(forTimeInterval: 0.02)
-                continue
+            // Adaptive target decays toward the 25 ms floor once
+            // a second while no underrun is happening (core
+            // checks); writer thread only, never render.
+            if Date().timeIntervalSince(lastDecay) >= 1 {
+                lastDecay = Date()
+                core_audio_decay(ring, 240, Self.targetFloorFrames)
             }
-            var slice = Array(buf[0..<n])
-            // QEMU writes a 44-byte WAV header first; the stream
-            // after it is raw s16le PCM. On fini it fseek()s back
+            if ready == 0 { continue }
+            let n = read(fd, staging + leftover, 16384)
+            if n < 0 {
+                if errno == EINTR || errno == EAGAIN { continue }
+                break
+            }
+            if n == 0 { continue }  // no writer yet; keep waiting
+            var offset = 0
+            var total = leftover + n
+            // QEMU writes a 44-byte WAV header first; after it the
+            // stream is raw s16le PCM. On fini it fseek()s back
             // to patch sizes — that fails harmlessly on a FIFO.
             if headerSkipped < 44 {
-                let skip = min(44 - headerSkipped, slice.count)
+                let skip = min(44 - headerSkipped, total)
                 headerSkipped += skip
-                slice.removeFirst(skip)
-                if slice.isEmpty { continue }
+                offset += skip
+                total -= skip
+                if total == 0 { leftover = 0; continue }
             }
             if !announced {
                 announced = true
-                onStatus?("Звук гостя играет: 48 кГц стерео PCM без сжатия")
+                onStatus?("Звук гостя играет: 48 кГц стерео PCM без сжатия, цель буфера 25 мс")
             }
-            pending.append(contentsOf: slice)
-            while pending.count >= Self.chunkBytes {
-                let chunk = Array(pending[0..<Self.chunkBytes])
-                pending.removeFirst(Self.chunkBytes)
-                schedule(chunk)
+            let frames = total / 4
+            if frames > 0 {
+                (staging + offset).withMemoryRebound(
+                    to: Int16.self, capacity: frames * 2) { samples in
+                    _ = core_audio_write(ring, samples, frames)
+                }
             }
-        }
-    }
-
-    private func schedule(_ chunk: [UInt8]) {
-        lock.lock()
-        if queuedChunks >= Self.maxQueuedChunks {
-            droppedChunks += 1
-            lock.unlock()
-            return
-        }
-        queuedChunks += 1
-        let shouldStart = !started && queuedChunks >= Self.prebufferChunks
-        if shouldStart { started = true }
-        lock.unlock()
-
-        let format = AVAudioFormat(
-            commonFormat: .pcmFormatFloat32,
-            sampleRate: Double(Self.sampleRate),
-            channels: AVAudioChannelCount(Self.channels),
-            interleaved: false)!
-        guard let buffer = AVAudioPCMBuffer(
-            pcmFormat: format,
-            frameCapacity: AVAudioFrameCount(Self.chunkFrames)),
-              let channels = buffer.floatChannelData else { return }
-        buffer.frameLength = AVAudioFrameCount(Self.chunkFrames)
-        // Deinterleave s16le -> float32, exact scale, no gain.
-        chunk.withUnsafeBufferPointer { raw in
-            let samples = raw.baseAddress!.withMemoryRebound(
-                to: Int16.self, capacity: Self.chunkFrames * 2) { $0 }
-            for frame in 0..<Self.chunkFrames {
-                channels[0][frame] = Float(samples[frame * 2]) / 32768.0
-                channels[1][frame] = Float(samples[frame * 2 + 1]) / 32768.0
+            leftover = total - frames * 4
+            if leftover > 0 {
+                memmove(staging, staging + offset + frames * 4, leftover)
             }
         }
-        player.scheduleBuffer(buffer) { [weak self] in
-            guard let self else { return }
-            self.lock.lock()
-            self.queuedChunks = max(0, self.queuedChunks - 1)
-            self.lock.unlock()
-        }
-        if shouldStart { player.play() }
     }
 }

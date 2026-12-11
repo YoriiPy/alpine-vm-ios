@@ -119,6 +119,44 @@ int core_dirty_tile_count(const uint64_t *mask, int words);
 int core_choose_upload(int64_t union_px, int64_t tile_px, int runs,
                        int64_t full_px);
 
+// ---- Guest audio: lock-free SPSC ring + adaptive jitter buffer ------
+// One writer (FIFO reader thread, interleaved s16 stereo frames),
+// one reader (AVAudioSourceNode render callback, deinterleaved
+// float32). No locks, no allocation, no Objective-C in the render
+// path: head/tail are atomics with acquire/release pairing, the
+// s16->float conversion is NEON (vld2/vcvt) on arm64.
+//
+// Jitter policy lives here so the render callback stays trivial:
+// playback primes only once `target` frames are buffered (the
+// latency floor), an underrun re-primes and raises the target by
+// 5 ms (cap 80 ms at 48 kHz), and a fill far above target (host
+// stall, stdio burst) resyncs by skipping the excess instead of
+// letting delay accumulate. core_audio_decay() lowers the target
+// back toward the floor after a stable stretch (called ~1/s by
+// the writer thread, never from render).
+typedef struct CoreAudioRing CoreAudioRing;
+// capacity_frames is rounded up to a power of two; 0 returns NULL.
+CoreAudioRing *core_audio_create(size_t capacity_frames,
+                                 size_t target_frames);
+void core_audio_destroy(CoreAudioRing *r);
+// Writer side: push interleaved s16 stereo frames. Returns frames
+// accepted; excess over capacity is dropped (counted), never
+// blocks. NULL-safe.
+size_t core_audio_write(CoreAudioRing *r, const int16_t *frames,
+                        size_t frame_count);
+// Render side: fill left/right with frame_count float samples
+// (silence while priming/underrun). Returns frames of real audio.
+size_t core_audio_render(CoreAudioRing *r, float *left, float *right,
+                         size_t frame_count);
+size_t core_audio_fill(const CoreAudioRing *r);
+size_t core_audio_target(const CoreAudioRing *r);
+uint64_t core_audio_underruns(const CoreAudioRing *r);
+uint64_t core_audio_dropped(const CoreAudioRing *r);
+// Lower target by step_frames toward floor_frames if no underrun
+// happened since the last call. Writer thread only.
+void core_audio_decay(CoreAudioRing *r, size_t step_frames,
+                      size_t floor_frames);
+
 #ifdef __cplusplus
 }
 #endif

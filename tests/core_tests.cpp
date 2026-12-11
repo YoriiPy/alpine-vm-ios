@@ -247,6 +247,50 @@ void test_copy_rect_overlap() {
     assert(fb[24] == 4 && fb[28] == 5);        // row 3 = old row 2
 }
 
+void test_audio_ring() {
+    assert(core_audio_create(0, 100) == nullptr);
+    assert(core_audio_render(nullptr, nullptr, nullptr, 0) == 0);
+    // Target 480 frames (10 ms at 48 kHz): silence until primed.
+    CoreAudioRing *r = core_audio_create(16384, 480);
+    assert(r != nullptr);
+    std::vector<int16_t> in(480 * 2);
+    for (int i = 0; i < 480; ++i) {
+        in[i * 2] = 16384;       // left = +0.5
+        in[i * 2 + 1] = -16384;  // right = -0.5
+    }
+    float left[512], right[512];
+    assert(core_audio_write(r, in.data(), 240) == 240);
+    assert(core_audio_render(r, left, right, 128) == 0);  // priming
+    assert(left[0] == 0.0f && right[0] == 0.0f);
+    assert(core_audio_write(r, in.data(), 240) == 240);
+    assert(core_audio_fill(r) == 480);
+    assert(core_audio_render(r, left, right, 128) == 128);
+    assert(left[0] == 0.5f && right[0] == -0.5f);
+    assert(left[127] == 0.5f && right[127] == -0.5f);
+    // Drain the rest, then underrun: target grows by 240.
+    assert(core_audio_render(r, left, right, 352) == 352);
+    assert(core_audio_render(r, left, right, 128) == 0);
+    assert(core_audio_underruns(r) == 1);
+    assert(core_audio_target(r) == 720);
+    // Decay holds while underruns are fresh, then lowers.
+    core_audio_decay(r, 240, 480);
+    assert(core_audio_target(r) == 720);
+    core_audio_decay(r, 240, 480);
+    assert(core_audio_target(r) == 480);
+    // Resync: fill far above target skips stale audio.
+    std::vector<int16_t> big(4800 * 2, 8192);
+    assert(core_audio_write(r, big.data(), 4800) == 4800);
+    assert(core_audio_render(r, left, right, 128) == 128);
+    assert(core_audio_fill(r) == 480 + 480 - 128);
+    assert(core_audio_dropped(r) > 0);
+    // Wrap + capacity drop: never blocks, counts excess.
+    std::vector<int16_t> huge(20000 * 2, 0);
+    size_t accepted = core_audio_write(r, huge.data(), 20000);
+    assert(accepted <= 16384);
+    core_audio_destroy(r);
+    core_audio_destroy(nullptr);
+}
+
 }  // namespace
 
 int main() {
@@ -264,6 +308,7 @@ int main() {
     test_dirty_negative_coords();
     test_ring_and_msgs();
     test_copy_rect_overlap();
+    test_audio_ring();
     std::printf("core_tests: all passed\n");
     return 0;
 }

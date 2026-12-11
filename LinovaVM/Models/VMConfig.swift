@@ -557,7 +557,11 @@ enum Preset: String, CaseIterable {
         case .office:
             return "apk add libreoffice"
         case .media:
-            return "apk add ffmpeg imagemagick alsa-utils pipewire pipewire-alsa pipewire-pulse wireplumber && mkdir -p /home/gasan/.config/autostart && printf '%s\\n' '[Desktop Entry]' 'Type=Application' 'Name=PipeWire' 'Exec=sh -c \"pipewire & wireplumber & pipewire-pulse &\"' > /home/gasan/.config/autostart/pipewire.desktop && chown -R gasan:gasan /home/gasan/.config/autostart"
+            // PipeWire drop-in: fixed 48 kHz (host native rate,
+            // no resampling) and quantum 256 frames (~5 ms)
+            // instead of the default 1024 (~21 ms) — the guest
+            // period is part of the latency budget (docs/AUDIO.md).
+            return "apk add ffmpeg imagemagick alsa-utils pipewire pipewire-alsa pipewire-pulse wireplumber && mkdir -p /home/gasan/.config/autostart /home/gasan/.config/pipewire/pipewire.conf.d && printf '%s\\n' 'context.properties = { default.clock.rate = 48000 default.clock.quantum = 256 default.clock.min-quantum = 128 default.clock.max-quantum = 512 }' > /home/gasan/.config/pipewire/pipewire.conf.d/10-linovavm.conf && printf '%s\\n' '[Desktop Entry]' 'Type=Application' 'Name=PipeWire' 'Exec=sh -c \"pipewire & wireplumber & pipewire-pulse &\"' > /home/gasan/.config/autostart/pipewire.desktop && chown -R gasan:gasan /home/gasan/.config/autostart /home/gasan/.config/pipewire"
         case .games:
             return "apk add mesa-dri-gallium mesa-vulkan-swrast retroarch supertuxkart"
         case .games3D:

@@ -280,12 +280,15 @@ final class Engine {
             // (light, modern ALSA driver snd_virtio in modloop)
             // into QEMU's always-compiled wav audiodev pointed
             // at a FIFO; GuestAudio plays the lossless PCM via
-            // AVAudioEngine. Fixed 48 kHz stereo s16 = iPhone
-            // native rate, no guest resampling; 5 ms audio timer
-            // and 40 ms backend buffer keep latency low without
-            // underrun churn under TCG.
+            // AVAudioSourceNode + lock-free ring. Fixed 48 kHz
+            // stereo s16 = iPhone native rate, no guest
+            // resampling. timer-period/buffer-len are
+            // microseconds: 1 ms timer + 10 ms backend buffer is
+            // the low-latency floor; the adaptive ring target
+            // (25-80 ms) absorbs the underrun jitter this
+            // creates under TCG instead of a fixed big buffer.
             a += ["-audiodev",
-                  "wav,id=snd0,path=\(paths.audioFIFO.path),timer-period=5000,out.fixed-settings=on,out.frequency=48000,out.channels=2,out.format=s16,out.buffer-len=40000",
+                  "wav,id=snd0,path=\(paths.audioFIFO.path),timer-period=1000,out.fixed-settings=on,out.frequency=48000,out.channels=2,out.format=s16,out.buffer-len=10000",
                   "-device", "virtio-sound-pci,audiodev=snd0"]
         }
         if config.enableGraphics {

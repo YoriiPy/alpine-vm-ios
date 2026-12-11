@@ -278,7 +278,7 @@ struct SettingsView: View {
         Section("Звук, мышь и буфер обмена") {
             Toggle("Звук гостя (48 кГц стерео)", isOn: $vm.config.soundEnabled)
             if vm.config.soundEnabled {
-                Text("virtio-sound → lossless PCM 48 кГц → динамик iPhone, задержка ~170 мс. В госте нужны alsa-utils или PipeWire (пресет «Медиа и картинки» ставит всё). Применяется при следующем запуске Linux.")
+                Text("virtio-sound → lossless PCM 48 кГц → динамик iPhone, задержка ~45–70 мс (адаптивный буфер 25–80 мс). В госте нужны alsa-utils или PipeWire (пресет «Медиа и картинки» ставит всё). Применяется при следующем запуске Linux.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }

@@ -12,6 +12,7 @@
 #include "core.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <ctime>
 
@@ -434,6 +435,188 @@ int core_choose_upload(int64_t union_px, int64_t tile_px, int runs,
         plan = 2;
     }
     return plan;
+}
+
+}  // extern "C"
+
+// ---- Guest audio ring (see core.h) ------------------------------------
+// SPSC: writer thread owns tail, render thread owns head. Indices
+// are monotonic frame counters (mask applied on access), so fill
+// is tail-head with no full/empty ambiguity. The struct itself is
+// C++ (atomics); only the C ABI above crosses into Swift.
+struct CoreAudioRing {
+    int16_t *buf;              // interleaved stereo, cap * 2
+    size_t cap;                // power of two, frames
+    size_t mask;
+    std::atomic<size_t> head;  // render-owned read counter
+    std::atomic<size_t> tail;  // writer-owned write counter
+    std::atomic<size_t> target;
+    std::atomic<uint64_t> underruns;
+    std::atomic<uint64_t> dropped;
+    bool primed;               // render thread only
+    uint64_t underruns_seen;   // writer thread only (decay)
+};
+
+namespace {
+
+// Convert n interleaved s16 stereo frames to deinterleaved
+// float32, exact 1/32768 scale. NEON: vld2 deinterleaves in the
+// load, vcvt converts 8-wide; tail scalar.
+inline void audio_convert(const int16_t *src, float *left,
+                          float *right, size_t n) {
+    size_t i = 0;
+#if CORE_NEON
+    const float32x4_t scale = vdupq_n_f32(1.0f / 32768.0f);
+    for (; i + 8 <= n; i += 8) {
+        int16x8x2_t v = vld2q_s16(src + i * 2);
+        float32x4_t l0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(v.val[0])));
+        float32x4_t l1 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(v.val[0])));
+        float32x4_t r0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(v.val[1])));
+        float32x4_t r1 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(v.val[1])));
+        vst1q_f32(left + i, vmulq_f32(l0, scale));
+        vst1q_f32(left + i + 4, vmulq_f32(l1, scale));
+        vst1q_f32(right + i, vmulq_f32(r0, scale));
+        vst1q_f32(right + i + 4, vmulq_f32(r1, scale));
+    }
+#endif
+    for (; i < n; ++i) {
+        left[i] = (float)src[i * 2] * (1.0f / 32768.0f);
+        right[i] = (float)src[i * 2 + 1] * (1.0f / 32768.0f);
+    }
+}
+
+}  // namespace
+
+extern "C" {
+
+CoreAudioRing *core_audio_create(size_t capacity_frames,
+                                 size_t target_frames) {
+    if (capacity_frames == 0) return nullptr;
+    size_t cap = 1024;
+    while (cap < capacity_frames) cap <<= 1;
+    auto *r = new CoreAudioRing;
+    r->buf = new int16_t[cap * 2]();
+    r->cap = cap;
+    r->mask = cap - 1;
+    r->head.store(0);
+    r->tail.store(0);
+    r->target.store(std::min(target_frames, cap / 2));
+    r->underruns.store(0);
+    r->dropped.store(0);
+    r->primed = false;
+    r->underruns_seen = 0;
+    return r;
+}
+
+void core_audio_destroy(CoreAudioRing *r) {
+    if (!r) return;
+    delete[] r->buf;
+    delete r;
+}
+
+size_t core_audio_write(CoreAudioRing *r, const int16_t *frames,
+                        size_t frame_count) {
+    if (!r || !frames || frame_count == 0) return 0;
+    const size_t tail = r->tail.load(std::memory_order_relaxed);
+    const size_t head = r->head.load(std::memory_order_acquire);
+    const size_t space = r->cap - (tail - head);
+    size_t n = std::min(frame_count, space);
+    if (n < frame_count)
+        r->dropped.fetch_add(frame_count - n,
+                             std::memory_order_relaxed);
+    if (n == 0) return 0;
+    const size_t pos = tail & r->mask;
+    const size_t first = std::min(n, r->cap - pos);
+    std::memcpy(r->buf + pos * 2, frames, first * 2 * sizeof(int16_t));
+    if (n > first)
+        std::memcpy(r->buf, frames + first * 2,
+                    (n - first) * 2 * sizeof(int16_t));
+    r->tail.store(tail + n, std::memory_order_release);
+    return n;
+}
+
+size_t core_audio_render(CoreAudioRing *r, float *left, float *right,
+                         size_t frame_count) {
+    if (!r || !left || !right || frame_count == 0) return 0;
+    size_t head = r->head.load(std::memory_order_relaxed);
+    const size_t tail = r->tail.load(std::memory_order_acquire);
+    size_t fill = tail - head;
+    const size_t target = r->target.load(std::memory_order_relaxed);
+
+    if (!r->primed) {
+        if (fill < target) {  // still priming: silence
+            std::memset(left, 0, frame_count * sizeof(float));
+            std::memset(right, 0, frame_count * sizeof(float));
+            return 0;
+        }
+        r->primed = true;
+    }
+    // Resync after a stall/burst: fill far above target means
+    // delay already accumulated; skip down to target + 10 ms
+    // (480 frames at 48 kHz) instead of playing stale audio.
+    if (fill > target + 1440) {
+        const size_t skip = fill - (target + 480);
+        head += skip;
+        fill -= skip;
+        r->dropped.fetch_add(skip, std::memory_order_relaxed);
+    }
+    const size_t n = std::min(frame_count, fill);
+    size_t done = 0;
+    while (done < n) {
+        const size_t pos = (head + done) & r->mask;
+        const size_t run = std::min(n - done, r->cap - pos);
+        audio_convert(r->buf + pos * 2, left + done, right + done, run);
+        done += run;
+    }
+    if (n < frame_count) {
+        std::memset(left + n, 0, (frame_count - n) * sizeof(float));
+        std::memset(right + n, 0, (frame_count - n) * sizeof(float));
+        // Underrun: re-prime with a 5 ms larger target (cap
+        // 3840 frames = 80 ms at 48 kHz) so crackle does not
+        // repeat at the same jitter level.
+        r->primed = false;
+        r->underruns.fetch_add(1, std::memory_order_relaxed);
+        const size_t raised = std::min(target + 240, (size_t)3840);
+        r->target.store(raised, std::memory_order_relaxed);
+    }
+    r->head.store(head + n, std::memory_order_release);
+    return n;
+}
+
+size_t core_audio_fill(const CoreAudioRing *r) {
+    if (!r) return 0;
+    return r->tail.load(std::memory_order_acquire) -
+           r->head.load(std::memory_order_acquire);
+}
+
+size_t core_audio_target(const CoreAudioRing *r) {
+    return r ? r->target.load(std::memory_order_relaxed) : 0;
+}
+
+uint64_t core_audio_underruns(const CoreAudioRing *r) {
+    return r ? r->underruns.load(std::memory_order_relaxed) : 0;
+}
+
+uint64_t core_audio_dropped(const CoreAudioRing *r) {
+    return r ? r->dropped.load(std::memory_order_relaxed) : 0;
+}
+
+void core_audio_decay(CoreAudioRing *r, size_t step_frames,
+                      size_t floor_frames) {
+    if (!r) return;
+    const uint64_t u = r->underruns.load(std::memory_order_relaxed);
+    if (u != r->underruns_seen) {  // jitter still biting: hold
+        r->underruns_seen = u;
+        return;
+    }
+    const size_t target = r->target.load(std::memory_order_relaxed);
+    if (target > floor_frames) {
+        const size_t lowered =
+            target > floor_frames + step_frames
+                ? target - step_frames
+                : floor_frames;
+        r->target.store(lowered, std::memory_order_relaxed);
+    }
 }
 
 }  // extern "C"
