@@ -52,7 +52,11 @@ struct DisplayView: View {
             ZStack {
                 Color.black
                 screenLayer(geo)
+                if vnc.connected {
+                    BootProgressBadge(vm: vm)
+                }
                 chromeLayer
+                    .environment(\.colorScheme, .dark)
                 edgeStrip
                 focusExit
                 keyboardField
@@ -65,6 +69,7 @@ struct DisplayView: View {
                 }
                 if showQuickMenu {
                     quickMenu
+                        .environment(\.colorScheme, .dark)
                 }
                 Color.clear
                     .allowsHitTesting(false)
@@ -150,7 +155,9 @@ struct DisplayView: View {
         if gamepadMode && vnc.connected {
             gamepadOverlay
         }
-        if !fullscreen || chromeVisible {
+        // Key row only over a live guest screen: during loading
+        // it overlapped the status text and did nothing.
+        if vnc.connected && (!fullscreen || chromeVisible) {
             keyRow
         }
     }
@@ -514,76 +521,159 @@ private struct KeyButton: Identifiable {
 
 
 /// Loading screen that actually observes the VM: download %,
-/// boot phase, elapsed time, last error and console tail.
+/// boot milestone %, short status/error, collapsible JIT help
+/// and console tail. Adaptive system background + primary text
+/// so it is readable in light and dark theme (it used to sit on
+/// forced black with .secondary text — unreadable in light).
 /// Separate struct so DisplayView itself still does not observe
-/// the whole VMController (frame redraws stay cheap); this view
-/// only exists until the first VNC frame.
+/// the whole VMController (frame redraws stay cheap).
 struct LoadingOverlayView: View {
     @ObservedObject var vm: VMController
     @ObservedObject var console: ConsoleStore
+    @State private var showJITHelp = false
 
-    private var percentText: String {
-        let pct: Int = Int(vm.downloadProgress * 100)
-        return "Скачивание образа Alpine: \(pct)%"
+    private var isDownloading: Bool { vm.state == .downloading }
+    private var isBooting: Bool {
+        vm.state == .booting || vm.state == .running
+    }
+    private var percent: Int {
+        let value: Double = isDownloading
+            ? vm.downloadProgress : vm.bootProgress
+        return min(100, max(0, Int(value * 100)))
     }
     private var statusText: String {
         if vm.state == .error, !vm.lastError.isEmpty {
             return vm.lastError
+        }
+        if vm.state == .stopped {
+            return "Alpine остановлена. Нажми «Запуск»."
         }
         if !vm.bootStatus.isEmpty { return vm.bootStatus }
         return "Графический Linux загружается…"
     }
     private var consoleTail: String {
         // Suffix first: splitting the whole console history on
-        // every redraw was pure main-thread waste for 4 lines.
+        // every redraw was pure main-thread waste. Lines that
+        // repeat the status/error are dropped (no duplicates).
         let lines: [String] = String(console.text.suffix(2000))
             .split(separator: "\n", omittingEmptySubsequences: true)
-            .suffix(4).map(String.init)
+            .map(String.init)
+            .filter { line in
+                !line.contains("[Восстановление")
+                    && !statusText.contains(line)
+            }
+            .suffix(3)
         return lines.joined(separator: "\n")
     }
 
     var body: some View {
-        VStack(spacing: 12) {
-            if vm.state == .error {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .foregroundStyle(.orange)
-                    .font(.title2)
-            } else {
-                ProgressView()
-            }
-            Text(statusText)
-                .multilineTextAlignment(.center)
-                .foregroundStyle(vm.state == .error ? .orange : .secondary)
-                .font(.footnote)
-                .padding(.horizontal)
-            if vm.state == .downloading {
-                ProgressView(value: vm.downloadProgress)
-                    .padding(.horizontal, 40)
-                Text(percentText)
-                    .font(.footnote.monospacedDigit())
-                    .foregroundStyle(.secondary)
-            }
-            if !JITManager.isAvailable, vm.state != .error {
-                Text(JITManager.statusText)
+        ScrollView {
+            VStack(spacing: 12) {
+                if vm.state == .error {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                        .font(.title2)
+                } else if isDownloading || isBooting {
+                    ProgressView()
+                } else {
+                    Image(systemName: "play.circle")
+                        .foregroundStyle(.secondary)
+                        .font(.title2)
+                }
+                if isDownloading || isBooting {
+                    Text("\(percent)%")
+                        .font(.system(size: 40, weight: .semibold,
+                                      design: .rounded).monospacedDigit())
+                        .foregroundStyle(.primary)
+                    ProgressView(value: Double(percent), total: 100)
+                        .padding(.horizontal, 40)
+                    Text(isDownloading
+                         ? "Скачивание образа Alpine"
+                         : vm.bootStageText)
+                        .font(.footnote)
+                        .foregroundStyle(.primary)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal)
+                }
+                Text(statusText)
                     .multilineTextAlignment(.center)
-                    .foregroundStyle(.orange)
-                    .font(.caption)
+                    .foregroundStyle(vm.state == .error
+                                     ? Color.orange : Color.primary)
+                    .font(.footnote)
                     .padding(.horizontal)
-            }
-            if !consoleTail.isEmpty {
-                Text(consoleTail)
-                    .font(.caption2.monospaced())
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.leading)
-                    .lineLimit(4)
+                if !JITManager.isAvailable {
+                    DisclosureGroup(isExpanded: $showJITHelp) {
+                        Text(JITManager.statusText)
+                            .font(.caption)
+                            .foregroundStyle(.primary)
+                            .frame(maxWidth: .infinity,
+                                   alignment: .leading)
+                            .padding(.top, 4)
+                    } label: {
+                        Text("JIT не подключён — как включить")
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(.orange)
+                    }
                     .padding(.horizontal)
+                }
+                if !consoleTail.isEmpty {
+                    Text(consoleTail)
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.leading)
+                        .lineLimit(3)
+                        .frame(maxWidth: .infinity,
+                               alignment: .leading)
+                        .padding(.horizontal)
+                }
             }
-            Text("Первый запуск: после загрузки установи XFCE командой из быстрых команд под экраном.")
-                .multilineTextAlignment(.center)
-                .foregroundStyle(.secondary)
-                .font(.caption)
-                .padding(.horizontal)
+            .padding(.vertical, 20)
+            .frame(maxWidth: .infinity)
         }
-        .padding()
+        .background(Color(.systemBackground))
+    }
+}
+
+/// Compact boot-progress capsule over the guest screen: VNC
+/// connects long before Alpine/XFCE is ready, so without this
+/// the user stared at a black framebuffer with no percent.
+/// Dark capsule + white text in both themes; tap dismisses it
+/// until the next milestone.
+struct BootProgressBadge: View {
+    @ObservedObject var vm: VMController
+    @State private var dismissedAt: Double = -1
+
+    private var percent: Int {
+        min(100, max(0, Int(vm.bootProgress * 100)))
+    }
+    private var visible: Bool {
+        (vm.state == .booting || vm.state == .running)
+            && vm.bootProgress < 1
+            && dismissedAt != vm.bootProgress
+    }
+
+    var body: some View {
+        if visible {
+            VStack {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(.white)
+                    Text("\(percent)% · \(vm.bootStageText)")
+                        .font(.footnote.monospacedDigit())
+                        .foregroundStyle(.white)
+                        .lineLimit(2)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(Color.black.opacity(0.72),
+                            in: Capsule())
+                .padding(.top, 52)
+                .padding(.horizontal, 12)
+                .onTapGesture { dismissedAt = vm.bootProgress }
+                Spacer()
+            }
+            .environment(\.colorScheme, .dark)
+        }
     }
 }

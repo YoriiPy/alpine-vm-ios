@@ -21,6 +21,10 @@ final class VNCClient: ObservableObject {
     private(set) var frameVersion = 0
     /// Called (any thread) when a new frame is ready to present.
     var onFrameReady: (() -> Void)?
+    /// Called once per connection on the first presented frame
+    /// (boot-progress milestone; onFrameReady belongs to Metal).
+    var onFirstFrame: (() -> Void)?
+    private var firstFramePending = true
     /// Guest framebuffer size, for gesture mapping/screenshot.
     private(set) var guestWidth = 0
     private(set) var guestHeight = 0
@@ -106,6 +110,9 @@ final class VNCClient: ObservableObject {
     func connect(port: Int) {
         guard (1...65535).contains(port) else { return }
         disconnect()
+        publishLock.lock()
+        firstFramePending = true
+        publishLock.unlock()
         fdLock.lock()
         generation += 1
         let gen = generation
@@ -557,7 +564,10 @@ final class VNCClient: ObservableObject {
         core_fps_push(&fpsMeter, nowNs)
         measuredFPS = core_fps_value(&fpsMeter, nowNs)
         frameVersion &+= 1
+        let first = firstFramePending
+        firstFramePending = false
         publishLock.unlock()
+        if first { onFirstFrame?() }
         onFrameReady?()
     }
 

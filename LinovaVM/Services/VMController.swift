@@ -19,6 +19,17 @@ final class VMController: ObservableObject {
     /// download, a qemu_init failure and a hung VNC all looked
     /// identical for minutes.
     @Published var bootStatus: String = ""
+    /// Honest launch progress: completed boot milestones /
+    /// total milestones for this launch (image, engine, kernel,
+    /// DHCP if network on, OpenRC, first VNC frame if graphics
+    /// on, login ready). Not a time estimate — the percent only
+    /// moves when a real marker is observed, and the stage text
+    /// says which milestone just completed.
+    @Published var bootProgress: Double = 0
+    @Published var bootStageText: String = ""
+    private var bootMilestones: Set<String> = []
+    private var bootMilestoneTotal = 7
+    private var bootConsoleTail = ""
     @Published var lastError: String = ""
     @Published var bootStartedAt: Date?
     @Published var config = VMConfig() {
@@ -125,7 +136,16 @@ final class VMController: ObservableObject {
             Task { @MainActor in self?.append("[\(text)]\n") }
         }
         engine.onOutput = { [weak self] text in
-            Task { @MainActor in self?.append(text) }
+            Task { @MainActor in
+                self?.noteGuestBootOutput(text)
+                self?.append(text)
+            }
+        }
+        vnc.onFirstFrame = { [weak self] in
+            Task { @MainActor in
+                self?.markBootMilestone("screen",
+                    "Первый кадр экрана (VNC) получен")
+            }
         }
         // Crash recovery: marker set on start, cleared on clean
         // exit. Still set at launch = app died while VM ran.
@@ -136,15 +156,14 @@ final class VMController: ObservableObject {
             // crash at qemu_init almost always = JIT/TXM gate
             // (no debugger or wrong script) on source engine.
             let reason = stage.hasPrefix("qemu_init")
-                ? "Приложение вылетело при запуске движка (\(stage)). Самая частая причина на iOS 26/27: JIT не подключён или выбран не legacy.js. \(JITManager.statusText)"
-                : "Приложение завершилось при работающей Alpine (стадия: \(stage)). Диск мог не дописаться — при проблемах включи безопасный режим в настройках."
+                ? "Вылет при запуске движка. Чаще всего: JIT не подключён или выбран не legacy.js."
+                : "Приложение завершилось при работающей Alpine. При проблемах включи безопасный режим в настройках."
             lastError = reason
             bootStatus = reason
             state = .error
             UserDefaults.standard.removeObject(forKey: "vmLaunchStage")
-            Task { @MainActor in
-                self.append("[Восстановление: \(reason)]\n")
-            }
+            // No console copy: the same text in the green
+            // terminal below duplicated the overlay (screenshot).
         }
         engine.onExit = { [weak self] in
             UserDefaults.standard.set(false, forKey: "vmWasRunning")
@@ -279,6 +298,7 @@ final class VMController: ObservableObject {
         defer { startInProgress = false }
         engineFailed = false
         config.sanitize()
+        resetBootProgress()
         downloadProgress = 0
         lastError = ""
         bootStartedAt = Date()
@@ -312,6 +332,7 @@ final class VMController: ObservableObject {
                 return
             }
         }
+        markBootMilestone("image", "Образ Alpine готов")
         // JIT gate right before engine start: source QEMU on
         // iOS 26/27 fatals in tcg_region_init without a debugger
         // attached NOW (legacy.js brk protocol). Instruction,
@@ -319,7 +340,7 @@ final class VMController: ObservableObject {
         if (JITManager.engineKind == "source" || JITManager.engineKind == "gpu"),
            #available(iOS 26.0, *),
            !JITManager.isDebuggerAttachedNow {
-            lastError = "Образ готов, но JIT сейчас не подключён — запуск остановлен, чтобы приложение не вылетело. \(JITManager.statusText)"
+            lastError = "JIT не подключён — запуск остановлен, чтобы приложение не вылетело. Образ уже скачан."
             bootStatus = lastError
             append("Запуск остановлен: нужен StikDebug + legacy.js, отладчик сейчас не подключён. Образ уже скачан, повторно качать не надо.\n")
             Stability.journalNow("launch blocked by JIT gate, engine=\(JITManager.engineKind)")
@@ -371,6 +392,7 @@ final class VMController: ObservableObject {
         }
         do {
             try engine.start(config: plan.config, paths: paths)
+            markBootMilestone("engine", "Движок QEMU запущен")
             UserDefaults.standard.set(true, forKey: "vmWasRunning")
             Stability.journal("guest started profile=\(config.profile.rawValue) gpu=\(plan.config.graphicsMode.rawValue) safe=\(config.safeMode)")
             state = .running
@@ -1154,6 +1176,59 @@ final class VMController: ObservableObject {
 
     private func append(_ text: String) {
         consoleStore.append(text)
+    }
+
+    private func resetBootProgress() {
+        bootMilestones = []
+        bootConsoleTail = ""
+        // image, engine, kernel, OpenRC, login = 5; DHCP and
+        // first VNC frame only when those subsystems are on.
+        bootMilestoneTotal = 5
+            + (config.enableNetwork ? 1 : 0)
+            + (config.enableGraphics ? 1 : 0)
+        bootProgress = 0
+        bootStageText = "Этап 0 из \(bootMilestoneTotal): проверка образа Alpine"
+    }
+
+    private func markBootMilestone(_ id: String, _ title: String) {
+        guard startInProgress || state == .downloading
+                || state == .booting || state == .running,
+              bootMilestoneTotal > 0,
+              bootMilestones.insert(id).inserted else { return }
+        let done: Int = min(bootMilestones.count, bootMilestoneTotal)
+        bootProgress = Double(done) / Double(bootMilestoneTotal)
+        bootStageText = "Этап \(done) из \(bootMilestoneTotal): \(title)"
+    }
+
+    /// Real guest serial markers (verified in simulation log):
+    /// udhcpc lease -> OpenRC starting -> Welcome/login. A tail
+    /// buffer catches markers split across serial chunks. Host
+    /// warnings also travel via onOutput, so kernel is only
+    /// marked by guest markers, never by any output.
+    private func noteGuestBootOutput(_ text: String) {
+        guard state == .booting || state == .running else { return }
+        bootConsoleTail = String((bootConsoleTail + text).suffix(1024))
+        let tail = bootConsoleTail
+        if tail.contains("udhcpc:") || tail.contains("OpenRC")
+            || tail.contains("Welcome to Alpine")
+            || tail.contains("Linux version") {
+            markBootMilestone("kernel",
+                "Ядро Linux и initramfs работают")
+        }
+        if tail.contains("lease of ") {
+            markBootMilestone("network", "Сеть получена по DHCP")
+        }
+        if tail.contains("is starting up Linux") {
+            markBootMilestone("init", "Init/OpenRC запущен")
+        }
+        if tail.contains("Welcome to Alpine Linux")
+            || tail.contains("login:") {
+            markBootMilestone("kernel",
+                "Ядро Linux и initramfs работают")
+            markBootMilestone("init", "Init/OpenRC запущен")
+            markBootMilestone("login",
+                "Alpine готова ко входу, XFCE запускается")
+        }
     }
 
     /// APFS clone: snapshot/restore is copy-on-write, near-instant

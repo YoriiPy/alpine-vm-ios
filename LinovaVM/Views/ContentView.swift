@@ -19,7 +19,7 @@ struct ContentView: View {
     var body: some View {
         NavigationStack {
             mainColumn
-            .background(Color.black)
+            .background(Color(.systemBackground))
             .navigationTitle(focusMode || fullscreen ? "" : "LinovaVM")
             .toolbar(focusMode || fullscreen ? .hidden : .automatic, for: .navigationBar)
             // True fullscreen: no status bar, home indicator only
@@ -140,14 +140,37 @@ VStack(spacing: 0) {
         }
     }
     }
+    /// Honest status: no "Остановлена · без JIT" next to a
+    /// spinner, and "Работает" only once boot milestones are
+    /// done — before that it is launch with a real percent.
+    private var statusText: String {
+        let pct: Int = min(100, max(0, Int(
+            (vm.state == .downloading
+             ? vm.downloadProgress : vm.bootProgress) * 100)))
+        switch vm.state {
+        case .stopped: return "Остановлена"
+        case .error: return "Ошибка"
+        case .downloading: return "Скачивание образа · \(pct)%"
+        case .booting: return "Запуск Linux · \(pct)%"
+        case .running:
+            if vm.bootProgress < 1 {
+                return "Запуск Linux · \(pct)%"
+                    + (JITManager.isAvailable ? " · JIT" : " · без JIT")
+            }
+            return "Работает"
+                + (JITManager.isAvailable ? " · JIT" : " · без JIT")
+        }
+    }
     private var statusBar: some View {
         HStack {
             Circle()
-                .fill(vm.state == .running ? Color.green : Color.gray)
+                .fill(vm.state == .running && vm.bootProgress >= 1
+                      ? Color.green
+                      : (vm.state == .error ? Color.orange : Color.gray))
                 .frame(width: 10, height: 10)
-            Text(vm.state.rawValue + (JITManager.isAvailable ? " · JIT" : " · без JIT"))
+            Text(statusText)
                 .font(.footnote)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(.primary)
             Spacer()
             Text("\(vm.config.profileDisplayName) · \(vm.config.cpuCores) CPU · \(vm.config.memoryMB) МБ")
                 .font(.footnote)
@@ -224,7 +247,7 @@ struct TerminalView: View {
                      ? "Alpine Linux, готовый к работе.\nНажми «Запуск» — ядро и initramfs скачаются сами.\n"
                      : store.text)
                     .font(.system(.footnote, design: .monospaced))
-                    .foregroundStyle(.green)
+                    .foregroundStyle(.primary)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .id("bottom")
                     .padding(8)
@@ -238,6 +261,7 @@ struct TerminalView: View {
                     proxy.scrollTo("bottom", anchor: .bottom)
                 }
             }
+            .background(Color(.secondarySystemBackground))
         }
     }
 }
