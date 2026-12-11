@@ -55,7 +55,7 @@ cd UTM
 git checkout -- scripts/build_dependencies.sh
 
 python3 - <<'PYEOF'
-import os, pathlib, sys
+import os, pathlib, re, sys
 # GPU plan (docs/GPU.md): ALPINE_GPU_ENGINE=1 keeps the virglrenderer /
 # epoxy / ANGLE(webkit) / Vulkan loader / MoltenVK stack that the
 # minimal build cuts, and enables QEMU OpenGL+virglrenderer.
@@ -89,6 +89,7 @@ GPU_KEEP = {
     "    clone $VIRGLRENDERER_REPO $VIRGLRENDERER_COMMIT\n",
     "    clone $MOLTENVK_REPO $MOLTENVK_COMMIT\n",
     "    clone_moltenvk_dependences $MOLTENVK_REPO\n",
+    "    clone $MESA_REPO $MESA_COMMIT\n",
 }
 for line in [
     "    download $GPG_ERROR_SRC\n",
@@ -141,13 +142,19 @@ new_deps = """build_qemu_dependencies () {
 }
 
 """
-s = s.replace(old_deps, new_deps)
+if not GPU:
+    s = s.replace(old_deps, new_deps)
 
 # --- final build sequence: no spice client, no Vulkan/D3D drivers ---
 sub("build_spice_client\n", "")
 if not GPU:
     sub("build_vulkan_drivers\n", "")
 sub("build_d3d_drivers\n", "")
+
+# --- gst tail: gstreamer is not built, remove_shared_gst_plugins
+# would find(1) a missing dir and kill the set -e script at the end
+s, n = re.subn(r"(?m)^remove_shared_gst_plugins.*$", ":", s)
+print(f"remove_shared_gst_plugins calls neutralized: {n}")
 
 # --- QEMU configure: one target, VNC graphics, TCG JIT, everything else off ---
 sub(

@@ -39,7 +39,7 @@ jobs:
 
       - name: Cache engine frameworks
         id: cache-engine
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: Frameworks
           key: engine-${{ inputs.engine || 'source' }}-${{ hashFiles('scripts/build-engine.sh', 'scripts/build-engine-gpu.sh', 'scripts/fetch-engine.sh') }}
@@ -70,6 +70,15 @@ jobs:
         run: |
           echo "::warning::Using extracted UTM SE engine (plan B)"
           bash scripts/fetch-engine.sh
+
+      # Save cache only for the engine actually requested: a source
+      # build that fell back to extract must not poison engine-source.
+      - name: Save engine cache
+        if: steps.cache-engine.outputs.cache-hit != 'true' && ((inputs.engine || 'source') == 'extract' || steps.build-engine.outcome == 'success' || inputs.engine == 'gpu')
+        uses: actions/cache/save@v4
+        with:
+          path: Frameworks
+          key: engine-${{ inputs.engine || 'source' }}-${{ hashFiles('scripts/build-engine.sh', 'scripts/build-engine-gpu.sh', 'scripts/fetch-engine.sh') }}
 
       - name: Verify engine dependencies
         run: |

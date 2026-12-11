@@ -46,8 +46,10 @@ enum SetupScript {
         // SSH for file transfer from the phone/PC.
         "apk add openssh && rc-update add sshd default",
         // ACPI power button: Engine.stop() sends QMP
-        // system_powerdown; simulation showed the base guest
-        // ignores it without acpid (VM never shuts down).
+        // system_powerdown. Simulation showed the Alpine virt
+        // kernel has ACPI disabled and acpid crashes, so this is
+        // best-effort only; VMController falls back to QMP quit
+        // after 15 s (SIMULATION.md).
         "apk add acpid && rc-update add acpid default",
         // --- Guest tuning: less background work = less code for
         // the JIT to translate and fewer wakeups burning battery.

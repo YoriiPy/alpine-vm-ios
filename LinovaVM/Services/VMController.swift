@@ -292,9 +292,18 @@ final class VMController: ObservableObject {
     /// Graceful shutdown: QMP system_powerdown, guest powers itself
     /// off, onExit flips the state. Do not mark stopped here — the
     /// guest is still running until it actually exits.
+    /// Simulation (SIMULATION.md) proved the Alpine virt kernel has
+    /// ACPI disabled, so the guest may never answer powerdown:
+    /// fall back to QMP quit after 15 s instead of hanging forever.
     func stop() {
         append("\n[Выключение Alpine…]\n")
         engine.stop()
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 15_000_000_000)
+            guard let self, self.state == .running else { return }
+            self.append("\n[Гость не ответил на ACPI, принудительная остановка]\n")
+            self.engine.forceStop()
+        }
     }
 
     func forceStop() {
