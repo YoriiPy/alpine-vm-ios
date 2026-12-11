@@ -598,10 +598,9 @@ struct SettingsView: View {
                 Text("Текущие детальные настройки сохранятся отдельным профилем и переживут применение пресетов.")
             }
     }
-    private func handleImport(_ result: Result<[URL], Error>) {
+    private func handleImport(_ result: Result<URL, Error>) {
         switch result {
-        case .success(let urls):
-            guard let url = urls.first else { return }
+        case .success(let url):
             let scoped = url.startAccessingSecurityScopedResource()
             defer {
                 if scoped { url.stopAccessingSecurityScopedResource() }
