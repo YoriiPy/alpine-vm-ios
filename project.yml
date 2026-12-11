@@ -1,14 +1,14 @@
-name: AlpineVM
+name: LinovaVM
 options:
   bundleIdPrefix: com.gasan
   deploymentTarget:
     iOS: "17.0"
 targets:
-  AlpineVM:
+  LinovaVM:
     type: application
     platform: iOS
     sources:
-      - path: AlpineVM
+      - path: LinovaVM
         excludes:
           - "**/*.entitlements"
     # Engine frameworks are produced by scripts/build-engine.sh (plan A,
@@ -85,9 +85,9 @@ targets:
         embed: true
         codeSign: true
     info:
-      path: AlpineVM/Info.plist
+      path: LinovaVM/Resources/Info.plist
       properties:
-        CFBundleDisplayName: Alpine VM
+        CFBundleDisplayName: LinovaVM
         UILaunchStoryboardName: ""
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
@@ -96,6 +96,8 @@ targets:
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
         UIFileSharingEnabled: true
+        UIBackgroundModes:
+          - audio
         NSPhotoLibraryAddUsageDescription: "Сохранение скриншотов экрана Linux в Фото"
         LSSupportsOpeningDocumentsInPlace: true
         CFBundleShortVersionString: "0.1.0"
@@ -111,9 +113,9 @@ targets:
         SWIFT_VERSION: "5.9"
         TARGETED_DEVICE_FAMILY: "1,2"
         CODE_SIGNING_ALLOWED: NO
-        CODE_SIGN_ENTITLEMENTS: AlpineVM/AlpineVM.entitlements
-        SWIFT_OBJC_BRIDGING_HEADER: AlpineVM/Bridge/AlpineVM-Bridging-Header.h
-        HEADER_SEARCH_PATHS: "$(SRCROOT)/Frameworks/qemu-aarch64-softmmu.framework/Headers $(SRCROOT)/AlpineVM/Core"
+        CODE_SIGN_ENTITLEMENTS: LinovaVM/Resources/LinovaVM.entitlements
+        SWIFT_OBJC_BRIDGING_HEADER: LinovaVM/Bridge/LinovaVM-Bridging-Header.h
+        HEADER_SEARCH_PATHS: "$(SRCROOT)/Frameworks/qemu-aarch64-softmmu.framework/Headers $(SRCROOT)/LinovaVM/Core"
         FRAMEWORK_SEARCH_PATHS: "$(SRCROOT)/Frameworks"
         LD_RUNPATH_SEARCH_PATHS: "@executable_path/Frameworks"
         CLANG_ENABLE_MODULES: NO

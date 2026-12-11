@@ -1,0 +1,194 @@
+import SwiftUI
+import MetalKit
+
+/// GPU presentation of the guest framebuffer.
+///
+/// Why not SwiftUI Image(CGImage): every frame used to allocate a
+/// Data copy of the whole framebuffer, wrap it in a CGImage and
+/// redraw the SwiftUI hierarchy. Here the VNC pixel buffer is
+/// uploaded straight into a reused Metal texture
+/// (replace(region:) is one memcpy into GPU-visible memory) and a
+/// fullscreen triangle samples it with nearest-neighbour scaling.
+/// No per-frame allocation, no SwiftUI redraw — MTKView draws on
+/// demand only when the VNC client bumps its frame version.
+struct MetalDisplayView: UIViewRepresentable {
+    let vnc: VNCClient
+    var integerScaling: Bool
+    /// Fullscreen: aspect-fill (crop) instead of aspect-fit, so
+    /// no black bars ever show; normally the guest resolution is
+    /// matched to the device aspect and nothing is cropped.
+    var fillScreen: Bool = false
+
+    func makeCoordinator() -> Coordinator { Coordinator(vnc: vnc) }
+
+    func makeUIView(context: Context) -> MTKView {
+        let view = MTKView()
+        view.device = context.coordinator.device
+        view.delegate = context.coordinator
+        view.colorPixelFormat = .bgra8Unorm
+        view.framebufferOnly = true
+        view.isPaused = true            // draw on demand only
+        view.enableSetNeedsDisplay = true
+        view.contentScaleFactor = UIScreen.main.scale
+        context.coordinator.view = view
+        vnc.onFrameReady = { [weak view] in
+            DispatchQueue.main.async { view?.setNeedsDisplay() }
+        }
+        return view
+    }
+
+    func updateUIView(_ view: MTKView, context: Context) {
+        context.coordinator.integerScaling = integerScaling
+        context.coordinator.fillScreen = fillScreen
+        view.setNeedsDisplay()
+    }
+
+    final class Coordinator: NSObject, MTKViewDelegate {
+        let device: MTLDevice?
+        weak var view: MTKView?
+        var integerScaling = false
+        var fillScreen = false
+
+        private let vnc: VNCClient
+        private var queue: MTLCommandQueue?
+        private var pipeline: MTLRenderPipelineState?
+        private var texture: MTLTexture?
+        private var textureSize = (w: 0, h: 0)
+        private var drawnVersion = -1
+
+        init(vnc: VNCClient) {
+            self.vnc = vnc
+            self.device = MTLCreateSystemDefaultDevice()
+            super.init()
+            guard let device else { return }
+            queue = device.makeCommandQueue()
+            pipeline = Self.makePipeline(device: device)
+        }
+
+        private static func makePipeline(device: MTLDevice) -> MTLRenderPipelineState? {
+            // Fullscreen triangle, no vertex buffer: positions and
+            // UVs are derived from the vertex id in the shader.
+            let source = """
+            #include <metal_stdlib>
+            using namespace metal;
+            struct VOut { float4 pos [[position]]; float2 uv; };
+            vertex VOut vmain(uint vid [[vertex_id]],
+                              constant float2 &scale [[buffer(0)]]) {
+                float2 p = float2((vid << 1) & 2, vid & 2);
+                VOut out;
+                out.pos = float4((p * 2.0 - 1.0) * scale, 0.0, 1.0);
+                out.uv = float2(p.x, 1.0 - p.y);
+                return out;
+            }
+            fragment float4 fmain(VOut in [[stage_in]],
+                                  texture2d<float> tex [[texture(0)]]) {
+                constexpr sampler s(mag_filter::nearest,
+                                    min_filter::nearest);
+                return tex.sample(s, in.uv);
+            }
+            """
+            guard let library = try? device.makeLibrary(source: source, options: nil),
+                  let vertex = library.makeFunction(name: "vmain"),
+                  let fragment = library.makeFunction(name: "fmain")
+            else { return nil }
+            let desc = MTLRenderPipelineDescriptor()
+            desc.vertexFunction = vertex
+            desc.fragmentFunction = fragment
+            desc.colorAttachments[0].pixelFormat = .bgra8Unorm
+            return try? device.makeRenderPipelineState(descriptor: desc)
+        }
+
+        func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
+            drawnVersion = -1   // redraw at the new size
+        }
+
+        func draw(in view: MTKView) {
+            guard let device, let queue, let pipeline,
+                  let drawable = view.currentDrawable,
+                  let pass = view.currentRenderPassDescriptor
+            else { return }
+
+            // Upload only when the guest produced a new frame,
+            // and only the changed rectangles of it (BOOST tile
+            // plan): a typed character or cursor move uploads
+            // kilobytes into the texture instead of the whole
+            // frame, and diagonal changes no longer upload the
+            // whole union rect either.
+            if drawnVersion != vnc.frameVersion {
+                if texture == nil || textureSize.w != vnc.guestWidth
+                    || textureSize.h != vnc.guestHeight {
+                    // Fresh texture: dirty rectangles alone would
+                    // leave the rest uninitialised.
+                    vnc.requestFullUpload()
+                }
+                let uploaded = vnc.withUploadRegions {
+                    pixels, w, h, regions, stride in
+                    upload(device: device, pixels: pixels, w: w, h: h,
+                           regions: regions, stride: stride)
+                }
+                if uploaded { drawnVersion = vnc.frameVersion }
+            }
+            guard let texture else { return }
+
+            // Aspect-fit (or integer) scaling computed in the
+            // shader via a scale uniform: the quad shrinks, the
+            // texture is never resampled on CPU.
+            let drawableSize = view.drawableSize
+            var scale = SIMD2<Float>(1, 1)
+            if drawableSize.width > 0, drawableSize.height > 0,
+               textureSize.w > 0, textureSize.h > 0 {
+                let gw = Float(textureSize.w), gh = Float(textureSize.h)
+                let dw = Float(drawableSize.width), dh = Float(drawableSize.height)
+                var s = fillScreen ? max(dw / gw, dh / gh)
+                                   : min(dw / gw, dh / gh)
+                if integerScaling, !fillScreen, s >= 1 {
+                    s = floor(s)
+                }
+                scale = SIMD2<Float>(gw * s / dw, gh * s / dh)
+            }
+
+            pass.colorAttachments[0].loadAction = .clear
+            pass.colorAttachments[0].clearColor =
+                MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
+            guard let buffer = queue.makeCommandBuffer(),
+                  let encoder = buffer.makeRenderCommandEncoder(descriptor: pass)
+            else { return }
+            encoder.setRenderPipelineState(pipeline)
+            encoder.setVertexBytes(&scale,
+                                   length: MemoryLayout<SIMD2<Float>>.size,
+                                   index: 0)
+            encoder.setFragmentTexture(texture, index: 0)
+            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+            encoder.endEncoding()
+            buffer.present(drawable)
+            buffer.commit()
+        }
+
+        private func upload(device: MTLDevice, pixels: UnsafePointer<UInt8>,
+                            w: Int, h: Int,
+                            regions: UnsafeBufferPointer<CoreRect>,
+                            stride: Int) -> Bool {
+            guard w > 0, h > 0 else { return false }
+            if texture == nil || textureSize.w != w || textureSize.h != h {
+                let desc = MTLTextureDescriptor.texture2DDescriptor(
+                    pixelFormat: .bgra8Unorm, width: w, height: h,
+                    mipmapped: false)
+                desc.usage = .shaderRead
+                desc.storageMode = .shared
+                texture = device.makeTexture(descriptor: desc)
+                textureSize = (w, h)
+            }
+            guard let texture else { return false }
+            for region in regions {
+                texture.replace(
+                    region: MTLRegionMake2D(Int(region.x), Int(region.y),
+                                            Int(region.w), Int(region.h)),
+                    mipmapLevel: 0,
+                    withBytes: pixels + (Int(region.y) * w
+                                         + Int(region.x)) * 4,
+                    bytesPerRow: stride)
+            }
+            return true
+        }
+    }
+}

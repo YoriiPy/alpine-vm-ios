@@ -3,4 +3,5 @@ Frameworks/
 build/
 Payload/
 *.ipa
-AlpineVM.xcodeproj/
+LinovaVM.xcodeproj/
+sim/

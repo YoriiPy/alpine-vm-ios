@@ -1,5 +1,5 @@
 // Host tests for the C++ core (no Mac needed):
-//   g++ -O2 -std=c++17 -I AlpineVM/Core AlpineVM/Core/core.cpp
+//   g++ -O2 -std=c++17 -I LinovaVM/Core LinovaVM/Core/core.cpp
 //       tests/core_tests.cpp -o /tmp/core_tests && /tmp/core_tests
 // Covers the dirty-tile upload plan: run merging (horizontal +
 // vertical), clipping at frame edges, plan choice by byte cost,
@@ -140,6 +140,44 @@ void test_crc_and_fps_still_work() {
     assert(fps > 55 && fps <= 60);
 }
 
+void test_blit_clipping() {
+    // Rect hanging off the left/top edge: source pixels for the
+    // off-screen part are skipped, nothing writes before fb.
+    uint8_t fb[4 * 4 * 4] = {};
+    uint8_t src[4 * 4 * 4];
+    for (int i = 0; i < 16; ++i) src[i * 4] = (uint8_t)i;
+    core_blit(fb, 4, 4, src, -2, -1, 4, 4);
+    // fb(0,0) must be src pixel (2,1) = index 6.
+    assert(fb[0] == 6);
+    assert(fb[4] == 7);          // fb(1,0) = src(3,1)
+    assert(fb[4 * 4] == 10);     // fb(0,1) = src(2,2)
+    // Fully off-screen and degenerate sizes are no-ops.
+    uint8_t before[sizeof fb];
+    std::memcpy(before, fb, sizeof fb);
+    core_blit(fb, 4, 4, src, 100, 100, 4, 4);
+    core_blit(fb, 4, 4, src, 0, 0, 0, 4);
+    core_blit(fb, 4, 4, src, 0, 0, 4, -1);
+    assert(std::memcmp(before, fb, sizeof fb) == 0);
+}
+
+void test_copy_rect_clipping() {
+    uint8_t fb[4 * 4 * 4] = {};
+    for (int i = 0; i < 16; ++i) fb[i * 4] = (uint8_t)i;
+    // Move 4x4 from (0,0) to (-2,-2): only bottom-right 2x2 of
+    // the source lands, at fb (0..1, 0..1).
+    core_copy_rect(fb, 4, 4, 0, 0, -2, -2, 4, 4);
+    assert(fb[0] == 10);         // src(2,2)
+    assert(fb[4] == 11);         // src(3,2)
+    assert(fb[4 * 4] == 14);     // src(2,3)
+    assert(fb[4 * 4 + 4] == 15); // src(3,3)
+    // Negative source shifts destination jointly.
+    uint8_t fb2[4 * 4 * 4] = {};
+    for (int i = 0; i < 16; ++i) fb2[i * 4] = (uint8_t)i;
+    core_copy_rect(fb2, 4, 4, -1, 0, 0, 0, 4, 1);
+    assert(fb2[4] == 0);         // fb(1,0) = src(0,0)
+    assert(fb2[8] == 1);
+}
+
 }  // namespace
 
 int main() {
@@ -152,6 +190,8 @@ int main() {
     test_plan_choices();
     test_cap_overflow();
     test_crc_and_fps_still_work();
+    test_blit_clipping();
+    test_copy_rect_clipping();
     std::printf("core_tests: all passed\n");
     return 0;
 }

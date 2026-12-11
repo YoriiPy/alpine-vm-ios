@@ -1,0 +1,656 @@
+import Foundation
+import CoreGraphics
+import UIKit
+import Combine
+
+/// Minimal RFB (VNC) client for QEMU's built-in VNC server on
+/// localhost. Raw + CopyRect encodings: over loopback bandwidth is
+/// free, but CPU copies are not, so window moves/scrolls arrive as
+/// CopyRect (a local memcpy) instead of full pixel rects.
+/// Presentation is Metal (MetalDisplayView): the pixel buffer is
+/// uploaded into a reused texture, no CGImage/Data copy per frame
+/// and no SwiftUI redraw. Frame pacing: 60 fps with JIT, 30
+/// without (auto), explicit cap from settings. Coalescing waits
+/// only the remainder of the frame interval, so it adds no
+/// visible input latency beyond one frame.
+final class VNCClient: ObservableObject {
+    @Published var connected = false
+    /// Bumped on every presented frame; the Metal view uploads
+    /// only when this changes. Not @Published on purpose: a
+    /// SwiftUI redraw per frame is exactly what we removed.
+    private(set) var frameVersion = 0
+    /// Called (any thread) when a new frame is ready to present.
+    var onFrameReady: (() -> Void)?
+    /// Guest framebuffer size, for gesture mapping/screenshot.
+    private(set) var guestWidth = 0
+    private(set) var guestHeight = 0
+    /// 0 = auto. Set from settings before connect.
+    var fpsLimit = 0
+    /// Idle saver (see VMController): presentation throttled while
+    /// nobody interacts with the guest.
+    var idleThrottled = false
+    /// Wide settings: clipboard sync iOS ↔ guest (both ways).
+    /// Off = cut-text is consumed but never applied/sent.
+    var clipboardEnabled = true
+
+    /// Stability caps for guest-controlled sizes. RFB rect and
+    /// DesktopSize fields are 16-bit: a broken/hostile guest can
+    /// claim 65535x65535 and a naive client allocates ~17 GB of
+    /// scratch and dies. Anything beyond a generous 4K-class
+    /// framebuffer is a protocol error: drop the connection and
+    /// let the VMController watchdog reconnect cleanly.
+    private static let maxDimension = 8192
+    private static let maxPixels = 16_777_216  // 4096x4096
+    private static func validSize(_ w: Int, _ h: Int) -> Bool {
+        w > 0 && h > 0 && w <= maxDimension && h <= maxDimension
+            && w * h <= maxPixels
+    }
+
+    private var fd: Int32 = -1
+    private var thread: Thread?
+    private var width = 0
+    private var height = 0
+    private var pixels: [UInt8] = []   // BGRA
+    private var scratch: [UInt8] = []  // reused rect receive buffer
+    private var lastPublish = Date.distantPast
+    private var frameDirty = false
+    /// Union of rects changed since the last texture upload
+    /// (BOOST: dirty-rect upload). A cursor move or a typed
+    /// character dirties a few KB, not the whole 3.7 MB frame;
+    /// the Metal side uploads only this region.
+    private var dirty = CoreDirty(x0: 0, y0: 0, x1: 0, y1: 0, valid: 0)
+    private var needsFullUpload = true
+    /// Dirty-tile mask (BOOST tile upload): 64x64 tiles, one bit
+    /// each. The union rect alone uploads the whole frame when
+    /// changes are diagonal (cursor + clock); tiles upload only
+    /// the changed corners. Core merges tiles into rectangles and
+    /// picks union/tiles/full by byte cost per frame.
+    private var tileMask: [UInt64] = []
+    private var tilesX = 0
+    private var tilesY = 0
+    /// Reused rectangle buffer for the upload plan (no per-frame
+    /// allocation; 512 rects cover any real framebuffer).
+    private var uploadRects = [CoreRect](
+        repeating: CoreRect(x: 0, y: 0, w: 0, h: 0), count: 512)
+    /// Pointer coalescing (BOOST): touch drags fire far faster
+    /// than the guest can consume; moves with unchanged buttons
+    /// inside 4 ms collapse into one RFB message. Button changes
+    /// always go out immediately — clicks are never delayed.
+    private var lastPointerSend = Date.distantPast
+    private var lastPointerButtons: UInt8 = 0
+    private var pendingPointer: (x: Int, y: Int, buttons: UInt8)?
+    private var pointerFlush: DispatchWorkItem?
+    private let pointerLock = NSLock()
+    /// Measured presentation rate (BOOST: honest FPS for the
+    /// governor/HUD instead of a guessed number).
+    private var fpsMeter = core_fps_make()
+    private(set) var measuredFPS: Double = 0
+    private let lock = NSLock()
+    private let sendLock = NSLock()
+    private var minPublishInterval: TimeInterval {
+        let fps = fpsLimit > 0 ? fpsLimit : (JITManager.isAvailable ? 60 : 30)
+        return 1.0 / Double(max(fps, 1))
+    }
+
+    func connect(port: Int) {
+        disconnect()
+        let t = Thread { [weak self] in self?.run(port: port) }
+        t.name = "vnc-client"
+        // BOOST: the frame path competes with the QEMU threads
+        // for cores; userInteractive keeps it on performance
+        // cores instead of efficiency cores.
+        t.qualityOfService = .userInteractive
+        thread = t
+        t.start()
+    }
+
+    func disconnect() {
+        if fd >= 0 { close(fd); fd = -1 }
+        DispatchQueue.main.async { self.connected = false }
+    }
+
+    // MARK: - Input
+
+    func pointer(x: Int, y: Int, buttons: UInt8) {
+        guard fd >= 0 else { return }
+        pointerLock.lock()
+        let now = Date()
+        let coalesce = buttons == lastPointerButtons
+            && now.timeIntervalSince(lastPointerSend) < 0.004
+        if coalesce {
+            pendingPointer = (x, y, buttons)
+            if pointerFlush == nil {
+                let work = DispatchWorkItem { [weak self] in
+                    guard let self else { return }
+                    self.pointerLock.lock()
+                    let pending = self.pendingPointer
+                    self.pendingPointer = nil
+                    self.pointerFlush = nil
+                    self.pointerLock.unlock()
+                    if let pending {
+                        self.sendPointer(x: pending.x, y: pending.y,
+                                         buttons: pending.buttons)
+                    }
+                }
+                pointerFlush = work
+                DispatchQueue.global(qos: .userInteractive)
+                    .asyncAfter(deadline: .now() + 0.004, execute: work)
+            }
+            pointerLock.unlock()
+            return
+        }
+        pendingPointer = nil
+        pointerFlush?.cancel()
+        pointerFlush = nil
+        lastPointerSend = now
+        lastPointerButtons = buttons
+        pointerLock.unlock()
+        sendPointer(x: x, y: y, buttons: buttons)
+    }
+
+    private func sendPointer(x: Int, y: Int, buttons: UInt8) {
+        var msg = [UInt8](repeating: 0, count: 6)
+        _ = msg.withUnsafeMutableBufferPointer {
+            core_pointer_msg($0.baseAddress, Int32(x), Int32(y), buttons)
+        }
+        send(&msg)
+    }
+
+    func key(_ keysym: UInt32, down: Bool) {
+        guard fd >= 0 else { return }
+        var msg = [UInt8](repeating: 0, count: 8)
+        _ = msg.withUnsafeMutableBufferPointer {
+            core_key_msg($0.baseAddress, keysym, down ? 1 : 0)
+        }
+        send(&msg)
+    }
+
+    /// iOS clipboard -> guest clipboard (RFB ClientCutText).
+    func sendClipboard() {
+        guard clipboardEnabled, fd >= 0,
+              let text = UIPasteboard.general.string else { return }
+        let bytes = Array(text.utf8)
+        var msg: [UInt8] = [6, 0, 0, 0,
+                            UInt8((bytes.count >> 24) & 0xff),
+                            UInt8((bytes.count >> 16) & 0xff),
+                            UInt8((bytes.count >> 8) & 0xff),
+                            UInt8(bytes.count & 0xff)] + bytes
+        send(&msg)
+    }
+
+    func typeText(_ text: String) {
+        // One write for the whole string (C++ core builds the
+        // down+up pairs), not 2*N socket writes.
+        let keysyms: [UInt32] = text.unicodeScalars.map {
+            $0.value < 0x100 ? $0.value : 0x0100_0000 + $0.value
+        }
+        guard !keysyms.isEmpty else { return }
+        var msg = [UInt8](repeating: 0, count: keysyms.count * 16)
+        let n = msg.withUnsafeMutableBufferPointer { out in
+            keysyms.withUnsafeBufferPointer { ks in
+                core_type_msgs(out.baseAddress, ks.baseAddress,
+                               Int32(keysyms.count))
+            }
+        }
+        msg.removeLast(msg.count - Int(n))
+        send(&msg)
+    }
+
+    // MARK: - Protocol
+
+    private func run(port: Int) {
+        // QEMU starts listening during init; retry for a while.
+        for _ in 0..<100 {
+            let s = socket(AF_INET, SOCK_STREAM, 0)
+            guard s >= 0 else { return }
+            var addr = sockaddr_in()
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = UInt16(port).bigEndian
+            addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+            let rc = withUnsafePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Foundation.connect(s, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            if rc == 0 {
+                var one: Int32 = 1
+                setsockopt(s, Int32(IPPROTO_TCP), TCP_NODELAY,
+                           &one, socklen_t(MemoryLayout<Int32>.size))
+                // BOOST: a 1 MB receive buffer absorbs a full
+                // Raw frame burst (1280x720x4 = 3.7 MB in rects)
+                // without stalling QEMU's VNC writer mid-frame.
+                var rcvBuf: Int32 = 1 << 20
+                setsockopt(s, SOL_SOCKET, SO_RCVBUF,
+                           &rcvBuf, socklen_t(MemoryLayout<Int32>.size))
+                fd = s
+                break
+            }
+            close(s)
+            Thread.sleep(forTimeInterval: 0.2)
+        }
+        guard fd >= 0 else { return }
+        guard handshake() else { disconnect(); return }
+        DispatchQueue.main.async { self.connected = true }
+        requestUpdate(incremental: false)
+        messageLoop()
+        disconnect()
+    }
+
+    private func handshake() -> Bool {
+        // Server version "RFB 003.008\n"
+        guard let version = recvExact(12),
+              String(bytes: version, encoding: .ascii)?.hasPrefix("RFB ") == true
+        else { return false }
+        var clientVersion = Array("RFB 003.008\n".utf8)
+        send(&clientVersion)
+        // Security types
+        guard let count = recvExact(1), count[0] > 0,
+              let types = recvExact(Int(count[0])),
+              types.contains(1) else { return false }   // 1 = None
+        var choice: [UInt8] = [1]
+        send(&choice)
+        // Security result (RFB 3.8)
+        guard let result = recvExact(4), result == [0, 0, 0, 0] else { return false }
+        // ClientInit: shared
+        var shared: [UInt8] = [1]
+        send(&shared)
+        // ServerInit: width, height, pixel format (16), name length, name
+        guard let initMsg = recvExact(24) else { return false }
+        width = Int(initMsg[0]) << 8 | Int(initMsg[1])
+        height = Int(initMsg[2]) << 8 | Int(initMsg[3])
+        let nameLen = Int(initMsg[20]) << 24 | Int(initMsg[21]) << 16
+                    | Int(initMsg[22]) << 8 | Int(initMsg[23])
+        if nameLen > 0 {
+            guard nameLen <= 65_536, discardExact(nameLen) else { return false }
+        }
+        guard Self.validSize(width, height) else {
+            Stability.journal("vnc bad initial size \(width)x\(height)")
+            return false
+        }
+        lock.lock()
+        pixels = [UInt8](repeating: 0, count: width * height * 4)
+        core_dirty_reset(&dirty)
+        resetTilesLocked()
+        needsFullUpload = true
+        guestWidth = width
+        guestHeight = height
+        lock.unlock()
+
+        // SetPixelFormat: 32bpp, depth 24, little-endian, true colour,
+        // RGB shifts 16/8/0 -> bytes in memory B,G,R,X.
+        var spf: [UInt8] = [0, 0, 0, 0,
+                            32, 24, 0, 1,
+                            0, 255, 0, 255, 0, 255,
+                            16, 8, 0, 0, 0, 0]
+        send(&spf)
+        // SetEncodings: CopyRect first (cheapest for moves/scrolls),
+        // Raw, + DesktopSize pseudo-encoding (-223) so a guest
+        // resolution change resizes our framebuffer instead of
+        // corrupting it.
+        var enc: [UInt8] = [2, 0, 0, 3,
+                            0, 0, 0, 1,          // CopyRect
+                            0, 0, 0, 0,          // Raw
+                            0xff, 0xff, 0xff, 0x21]  // -223 DesktopSize
+        send(&enc)
+        return true
+    }
+
+    private func requestUpdate(incremental: Bool) {
+        var msg: [UInt8] = [3, incremental ? 1 : 0,
+                            0, 0, 0, 0,
+                            UInt8((width >> 8) & 0xff), UInt8(width & 0xff),
+                            UInt8((height >> 8) & 0xff), UInt8(height & 0xff)]
+        send(&msg)
+    }
+
+    private func messageLoop() {
+        while fd >= 0 {
+            guard let header = recvExact(1) else { return }
+            switch header[0] {
+            case 0: // FramebufferUpdate
+                guard let rest = recvExact(3) else { return }
+                let rects = Int(rest[1]) << 8 | Int(rest[2])
+                for _ in 0..<rects {
+                    guard let r = recvExact(12) else { return }
+                    let x = Int(r[0]) << 8 | Int(r[1])
+                    let y = Int(r[2]) << 8 | Int(r[3])
+                    let w = Int(r[4]) << 8 | Int(r[5])
+                    let h = Int(r[6]) << 8 | Int(r[7])
+                    let encoding = Int32(bitPattern:
+                        UInt32(r[8]) << 24 | UInt32(r[9]) << 16
+                        | UInt32(r[10]) << 8 | UInt32(r[11]))
+                    if encoding == -223 {
+                        // DesktopSize: rect w/h is the new size, no data.
+                        guard Self.validSize(w, h) else {
+                            Stability.journal("vnc bad DesktopSize \(w)x\(h)")
+                            return
+                        }
+                        lock.lock()
+                        width = w
+                        height = h
+                        guestWidth = w
+                        guestHeight = h
+                        pixels = [UInt8](repeating: 0, count: w * h * 4)
+                        core_dirty_reset(&dirty)
+                        resetTilesLocked()
+                        needsFullUpload = true
+                        lock.unlock()
+                        requestUpdate(incremental: false)
+                        continue
+                    }
+                    if encoding == 1 {
+                        // CopyRect: 4-byte source position, then a
+                        // local framebuffer copy. No pixel transfer.
+                        guard let src = recvExact(4) else { return }
+                        let sx = Int(src[0]) << 8 | Int(src[1])
+                        let sy = Int(src[2]) << 8 | Int(src[3])
+                        copyRect(sx: sx, sy: sy, dx: x, dy: y, w: w, h: h)
+                        continue
+                    }
+                    guard encoding == 0 else { return }  // Raw
+                    // Guest-controlled rect size: cap before any
+                    // allocation (see maxDimension). A rect fully
+                    // off-screen is consumed and dropped in chunks
+                    // so the protocol stays in sync without a
+                    // framebuffer-sized scratch allocation.
+                    guard Self.validSize(w, h) else {
+                        Stability.journal("vnc bad raw rect \(w)x\(h)")
+                        return
+                    }
+                    if x >= width || y >= height {
+                        guard discardExact(w * h * 4) else { return }
+                        continue
+                    }
+                    // Reuse one scratch buffer: allocating a fresh
+                    // [UInt8] per rect churned the allocator at
+                    // frame rate.
+                    let needed = w * h * 4
+                    if scratch.count < needed {
+                        scratch = [UInt8](repeating: 0, count: needed)
+                    }
+                    guard recvInto(&scratch, count: needed) else { return }
+                    blit(scratch, x: x, y: y, w: w, h: h)
+                }
+                publishFrame()
+                requestUpdate(incremental: true)
+            case 1: // SetColourMapEntries — skip
+                guard let rest = recvExact(5) else { return }
+                let count = Int(rest[3]) << 8 | Int(rest[4])
+                _ = recvExact(count * 6)
+            case 2: // Bell — ignore
+                break
+            case 3: // ServerCutText — guest clipboard -> iOS clipboard
+                guard let rest = recvExact(7) else { return }
+                let len = Int(rest[3]) << 24 | Int(rest[4]) << 16
+                        | Int(rest[5]) << 8 | Int(rest[6])
+                if len > 1_048_576 {
+                    // Clipboard bomb guard: consume in chunks,
+                    // never allocate the claimed length.
+                    guard len <= 67_108_864, discardExact(len) else { return }
+                } else if len > 0, let data = recvExact(len),
+                   clipboardEnabled,
+                   let text = String(bytes: data, encoding: .utf8) {
+                    DispatchQueue.main.async { UIPasteboard.general.string = text }
+                }
+            default:
+                return
+            }
+        }
+    }
+
+    /// Caller must hold `lock`. Union in C++ core: no Swift
+    /// tuple traffic per rect.
+    private func markDirty(x: Int, y: Int, w: Int, h: Int) {
+        core_dirty_add(&dirty, Int32(width), Int32(height),
+                       Int32(x), Int32(y), Int32(w), Int32(h))
+        if tilesX > 0 {
+            tileMask.withUnsafeMutableBufferPointer { mask in
+                _ = core_dirty_tiles(mask.baseAddress, Int32(tilesX),
+                                     Int32(width), Int32(height),
+                                     Int32(x), Int32(y),
+                                     Int32(w), Int32(h))
+            }
+        }
+    }
+
+    /// Caller must hold `lock`. Sizes the tile mask to the current
+    /// framebuffer and clears it.
+    private func resetTilesLocked() {
+        tilesX = (width + 63) / 64
+        tilesY = (height + 63) / 64
+        tileMask = [UInt64](repeating: 0,
+                            count: max(1, (tilesX * tilesY + 63) / 64))
+    }
+
+    /// The Metal side recreated its texture (new view / resize):
+    /// the next upload must be the full frame, not a dirty region
+    /// on top of uninitialised texture memory.
+    func requestFullUpload() {
+        lock.lock()
+        needsFullUpload = true
+        lock.unlock()
+    }
+
+    private func blit(_ data: [UInt8], x: Int, y: Int, w: Int, h: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        markDirty(x: x, y: y, w: w, h: h)
+        pixels.withUnsafeMutableBufferPointer { dst in
+            data.withUnsafeBufferPointer { src in
+                core_blit(dst.baseAddress, Int32(width), Int32(height),
+                          src.baseAddress, Int32(x), Int32(y),
+                          Int32(w), Int32(h))
+            }
+        }
+    }
+
+    private func copyRect(sx: Int, sy: Int, dx: Int, dy: Int, w: Int, h: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        markDirty(x: dx, y: dy, w: w, h: h)
+        pixels.withUnsafeMutableBufferPointer { buf in
+            core_copy_rect(buf.baseAddress, Int32(width), Int32(height),
+                           Int32(sx), Int32(sy), Int32(dx), Int32(dy),
+                           Int32(w), Int32(h))
+        }
+    }
+
+    private func publishFrame() {
+        // Frame pacing, RetroArch-style: present at most at the
+        // cap, but wait only the *remainder* of the interval so
+        // coalescing never adds a full frame of input latency.
+        // The guest still gets its incremental-update request
+        // every time, so no pixels are lost.
+        let now = Date()
+        let elapsed = now.timeIntervalSince(lastPublish)
+        if elapsed < minPublishInterval {
+            if !frameDirty {
+                frameDirty = true
+                let wait = minPublishInterval - elapsed
+                DispatchQueue.global(qos: .userInteractive)
+                    .asyncAfter(deadline: .now() + wait) { [weak self] in
+                        guard let self, self.frameDirty else { return }
+                        self.publishFrame()
+                    }
+            }
+            return
+        }
+        lastPublish = now
+        frameDirty = false
+        let nowNs = core_now_ns()
+        core_fps_push(&fpsMeter, nowNs)
+        measuredFPS = core_fps_value(&fpsMeter, nowNs)
+        frameVersion &+= 1
+        onFrameReady?()
+    }
+
+    /// Zero-copy access to the pixel buffer for the Metal upload.
+    /// The closure runs under the framebuffer lock; keep it to a
+    /// single texture replace.
+    func withPixels<T>(_ body: (UnsafePointer<UInt8>, Int, Int) -> T) -> T? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard width > 0, height > 0, !pixels.isEmpty else { return nil }
+        return pixels.withUnsafeBufferPointer {
+            body($0.baseAddress!, width, height)
+        }
+    }
+
+    /// Upload-plan variant (BOOST): hands the Metal side the
+    /// cheapest set of rectangles covering everything changed
+    /// since the last upload — the exact union rect for a local
+    /// change, merged 64x64 dirty tiles for diagonal changes
+    /// (cursor + clock: ~36 KB instead of the 3.6 MB union), or
+    /// the full frame when that is cheapest / forced. The core
+    /// picks by byte cost, charging each extra texture.replace
+    /// call a fixed overhead. Clears dirty state only when the
+    /// closure reports success.
+    func withUploadRegions(
+        _ body: (UnsafePointer<UInt8>, Int, Int,
+                 UnsafeBufferPointer<CoreRect>, Int) -> Bool
+    ) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard width > 0, height > 0, !pixels.isEmpty else { return false }
+        var rectCount = 0
+        if needsFullUpload {
+            uploadRects[0] = CoreRect(x: 0, y: 0,
+                                      w: Int32(width), h: Int32(height))
+            rectCount = 1
+        } else if dirty.valid != 0 {
+            let union = CoreRect(x: dirty.x0, y: dirty.y0,
+                                 w: dirty.x1 - dirty.x0,
+                                 h: dirty.y1 - dirty.y0)
+            let unionPx = Int64(union.w) * Int64(union.h)
+            var runs = -1
+            var tilePx: Int64 = 0
+            if tilesX > 0 {
+                runs = Int(tileMask.withUnsafeBufferPointer { mask in
+                    uploadRects.withUnsafeMutableBufferPointer { out in
+                        core_dirty_runs(mask.baseAddress, Int32(tilesX),
+                                        Int32(tilesY), Int32(width),
+                                        Int32(height), out.baseAddress,
+                                        Int32(out.count))
+                    }
+                })
+                if runs > 0 {
+                    for i in 0..<runs {
+                        tilePx += Int64(uploadRects[i].w)
+                            * Int64(uploadRects[i].h)
+                    }
+                }
+            }
+            let plan = core_choose_upload(
+                unionPx, runs > 0 ? tilePx : 0, Int32(max(runs, 0)),
+                Int64(width) * Int64(height))
+            switch plan {
+            case 2:
+                rectCount = runs
+            case 3:
+                uploadRects[0] = CoreRect(x: 0, y: 0, w: Int32(width),
+                                          h: Int32(height))
+                rectCount = 1
+            default:
+                uploadRects[0] = union
+                rectCount = 1
+            }
+        }
+        if rectCount == 0 { return true }
+        let ok = pixels.withUnsafeBufferPointer { buf in
+            uploadRects.withUnsafeBufferPointer { rects in
+                body(buf.baseAddress!, width, height,
+                     UnsafeBufferPointer(start: rects.baseAddress,
+                                         count: rectCount),
+                     width * 4)
+            }
+        }
+        if ok {
+            core_dirty_reset(&dirty)
+            for i in tileMask.indices { tileMask[i] = 0 }
+            needsFullUpload = false
+        }
+        return ok
+    }
+
+    /// CGImage only on demand (screenshot), never per frame.
+    func makeImage() -> CGImage? {
+        lock.lock()
+        let w = width, h = height
+        // Guard before touching the buffer: before connect pixels
+        // is empty and baseAddress is nil (simulation/static find).
+        guard w > 0, h > 0, pixels.count >= w * h * 4 else {
+            lock.unlock()
+            return nil
+        }
+        let data = Data(pixels)
+        lock.unlock()
+        guard w > 0, h > 0,
+              let provider = CGDataProvider(data: data as CFData)
+        else { return nil }
+        return CGImage(
+            width: w, height: h,
+            bitsPerComponent: 8, bitsPerPixel: 32,
+            bytesPerRow: w * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGBitmapInfo(rawValue:
+                CGImageAlphaInfo.noneSkipFirst.rawValue
+                | CGBitmapInfo.byteOrder32Little.rawValue),
+            provider: provider, decode: nil,
+            shouldInterpolate: false, intent: .defaultIntent)
+    }
+
+    // MARK: - Socket helpers
+
+    private func send(_ bytes: inout [UInt8]) {
+        guard fd >= 0 else { return }
+        sendLock.lock()
+        defer { sendLock.unlock() }
+        bytes.withUnsafeBufferPointer { buf in
+            var sent = 0
+            while sent < buf.count {
+                let n = write(fd, buf.baseAddress! + sent, buf.count - sent)
+                if n <= 0 { return }
+                sent += n
+            }
+        }
+    }
+
+    private func recvInto(_ buffer: inout [UInt8], count: Int) -> Bool {
+        var got = 0
+        while got < count {
+            let n = buffer.withUnsafeMutableBufferPointer {
+                read(fd, $0.baseAddress! + got, count - got)
+            }
+            if n <= 0 { return false }
+            got += n
+        }
+        return true
+    }
+
+    /// Consume and drop `count` bytes in fixed chunks: protocol
+    /// stays in sync, allocation stays O(1) whatever the guest
+    /// claimed. Returns false on a dead socket.
+    private func discardExact(_ count: Int) -> Bool {
+        var chunk = [UInt8](repeating: 0, count: 65_536)
+        var left = count
+        while left > 0 {
+            let n = min(left, chunk.count)
+            guard recvInto(&chunk, count: n) else { return false }
+            left -= n
+        }
+        return true
+    }
+
+    private func recvExact(_ count: Int) -> [UInt8]? {
+        var out = [UInt8](repeating: 0, count: count)
+        var got = 0
+        while got < count {
+            let n = out.withUnsafeMutableBufferPointer {
+                read(fd, $0.baseAddress! + got, count - got)
+            }
+            if n <= 0 { return nil }
+            got += n
+        }
+        return out
+    }
+}

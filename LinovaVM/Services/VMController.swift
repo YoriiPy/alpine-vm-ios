@@ -1,0 +1,964 @@
+import Foundation
+import SwiftUI
+import UIKit
+import Darwin
+
+@MainActor
+final class VMController: ObservableObject {
+    /// Shared instance so App Intents / Shortcuts drive the same VM.
+    static let shared = VMController()
+    @Published var state: VMState = .stopped
+    /// Console text lives in its own store so serial output does
+    /// not redraw the whole screen (display, status bar) — only
+    /// the terminal view observes it.
+    let consoleStore = ConsoleStore()
+    @Published var downloadProgress: Double = 0
+    @Published var config = VMConfig() {
+        didSet {
+            // Wide settings honesty: touching a detailed setting
+            // after applying a profile relabels the setup «Своя»,
+            // so the profile name never claims values it no longer
+            // has. Guarded against the relabel re-entering didSet.
+            if !normalizingConfig, config.profile != .custom,
+               !config.matchesCurrentPreset {
+                normalizingConfig = true
+                config.profile = .custom
+                normalizingConfig = false
+            }
+            vnc.clipboardEnabled = config.clipboardSync
+            if !config.idleSaverEnabled, vnc.idleThrottled {
+                vnc.idleThrottled = false
+                applyGovernor()
+            }
+            saveConfig()
+        }
+    }
+    private var normalizingConfig = false
+    /// User's own saved profile («Своя настройка»), persisted
+    /// separately so applying a preset never destroys it.
+    @Published var customProfile: VMConfig?
+    @Published var snapshots: [Snapshot] = []
+    /// COMBO governor output, shown in UI so the FPS cap is never
+    /// a mystery: "20 FPS · устройство горячее".
+    @Published var governorText: String = ""
+    /// Ghost session: rollback offer pending after shutdown.
+    @Published var ghostRollbackPending = false
+    /// Image store (магазин образов): active pack + installed sizes.
+    @Published var activeImagePackID = ImageStore.catalog[0].id
+    @Published var installedImageBytes: [String: Int64] = [:]
+    @Published var imageBusy = false
+    @Published var imageStatus = ""
+    private var ghostBackupReady = false
+    private var autoPaused = false
+    private var lastInputAt = Date()
+    private var idleTimer: Timer?
+    // BOOST dynamic resolution state (Games profile only).
+    private var dynResTimer: Timer?
+    private var dynResIndex = 0
+    private var dynResMaxIndex = 0
+    private var dynResDownStreak = 0
+    private var dynResUpStreak = 0
+    private var dynResCooldownUntil = Date.distantPast
+    private var dynResPending: (w: Int, h: Int)?
+    private var dynResPendingAt = Date.distantPast
+    private var dynResDisabled = false
+    private var vncWatchdog: Timer?
+    private var vncReconnects = 0
+    // True fullscreen: guest resolution matched to the device
+    // aspect; dynamic resolution pauses so the 16:9 ladder does
+    // not fight the fullscreen mode.
+    private var fullscreenActive = false
+    private var preFullscreenResolution: (w: Int, h: Int)?
+    private var fullscreenTarget: (w: Int, h: Int)?
+
+    let vnc = VNCClient()
+    let usage = UsageStats()
+    private let store = ImageStore()
+    private let engine = Engine()
+    private let configKey = "vmConfig"
+    private let snapshotsKey = "snapshots"
+    private let customProfileKey = "customProfile"
+
+    init() {
+        if let data = UserDefaults.standard.data(forKey: configKey),
+           let saved = try? JSONDecoder().decode(VMConfig.self, from: data) {
+            config = saved
+        }
+        if let data = UserDefaults.standard.data(forKey: customProfileKey),
+           let saved = try? JSONDecoder().decode(VMConfig.self, from: data) {
+            customProfile = saved
+        }
+        vnc.clipboardEnabled = config.clipboardSync
+        if let data = UserDefaults.standard.data(forKey: snapshotsKey),
+           let saved = try? JSONDecoder().decode([Snapshot].self, from: data) {
+            snapshots = saved
+        }
+        engine.onOutput = { [weak self] text in
+            Task { @MainActor in self?.append(text) }
+        }
+        // Crash recovery: marker set on start, cleared on clean
+        // exit. Still set at launch = app died while VM ran.
+        if UserDefaults.standard.bool(forKey: "vmWasRunning") {
+            Stability.journal("recovered after crash/kill while VM running")
+            Task { @MainActor in
+                self.append("[Восстановление: приложение завершилось при работающей Alpine. Диск мог не дописаться — при проблемах включи безопасный режим в настройках.]\n")
+            }
+        }
+        engine.onExit = { [weak self] in
+            UserDefaults.standard.set(false, forKey: "vmWasRunning")
+            Stability.journal("guest exited cleanly")
+            Task { @MainActor in
+                self?.vncWatchdog?.invalidate()
+                self?.append("\n[Alpine выключилась. Чтобы запустить снова, перезапусти приложение — QEMU запускается один раз на процесс.]\n")
+                self?.vnc.disconnect()
+                self?.usage.sessionStopped()
+                self?.state = .stopped
+                if let self, self.config.autoSnapshotMode == .onStop
+                    || self.config.autoSnapshotMode == .onStartAndStop {
+                    Task { await self.makeSnapshot(
+                        named: "Авто после выключения", autoBackup: true) }
+                }
+                if self?.ghostBackupReady == true {
+                    self?.ghostRollbackPending = true
+                }
+            }
+        }
+        engine.onError = { [weak self] message in
+            Stability.journal("engine error: \(message)")
+            Task { @MainActor in
+                self?.append("\n[Ошибка: \(message)]\n")
+                self?.state = .error
+            }
+        }
+    }
+
+    func refreshImageState() async {
+        activeImagePackID = await store.activePackID
+        installedImageBytes = await store.installedPacks()
+    }
+
+    /// Store: download a pack (resumable, mirror fallback, SHA-256
+    /// manifest) and make it active. Disk/snapshots are untouched —
+    /// the guest overlay survives a kernel pack switch.
+    func installImagePack(_ pack: ImagePack) async {
+        guard state == .stopped || state == .error, !imageBusy else {
+            imageStatus = "Сначала выключи Alpine"
+            return
+        }
+        imageBusy = true
+        downloadProgress = 0
+        imageStatus = "Скачиваю \(pack.title)…"
+        do {
+            try await store.downloadPack(pack) { [weak self] p in
+                Task { @MainActor in
+                    guard let self else { return }
+                    if abs(p - self.downloadProgress) >= 0.01 || p >= 1 {
+                        self.downloadProgress = p
+                    }
+                }
+            }
+            await store.setActivePack(pack.id)
+            imageStatus = "\(pack.title) установлен и выбран, SHA-256 записан"
+            append("[Образ: \(pack.title) готов]\n")
+        } catch {
+            imageStatus = "Ошибка: \(error.localizedDescription)"
+        }
+        imageBusy = false
+        await refreshImageState()
+    }
+
+    func activateImagePack(_ pack: ImagePack) async {
+        guard state == .stopped || state == .error else {
+            imageStatus = "Сначала выключи Alpine"
+            return
+        }
+        await store.setActivePack(pack.id)
+        imageStatus = "Выбран образ \(pack.title)"
+        await refreshImageState()
+    }
+
+    func deleteImagePack(_ pack: ImagePack) async {
+        try? await store.deletePack(pack.id)
+        await refreshImageState()
+    }
+
+    func verifyActiveImage() async {
+        do {
+            let ok = try await store.verifyActivePack()
+            imageStatus = ok
+                ? "SHA-256 активного образа совпал с манифестом"
+                : "Манифеста не было — записал SHA-256 текущих файлов"
+        } catch {
+            imageStatus = "Проверка не прошла: \(error.localizedDescription)"
+        }
+    }
+
+    func start() async {
+        guard state == .stopped || state == .error else { return }
+        if await !store.isImageReady {
+            state = .downloading
+            append("Скачиваю \(await store.activePack.title) (aarch64)…\n")
+            do {
+                try await store.downloadImages { [weak self] p in
+                    Task { @MainActor in
+                        guard let self else { return }
+                        // URLSession progress fires very often; only
+                        // republish on a visible (>=1%) change.
+                        if abs(p - self.downloadProgress) >= 0.01 || p >= 1 {
+                            self.downloadProgress = p
+                        }
+                    }
+                }
+            } catch {
+                append("Ошибка загрузки: \(error.localizedDescription)\n")
+                state = .error
+                return
+            }
+        }
+        if config.autoSnapshotMode == .onStart
+            || config.autoSnapshotMode == .onStartAndStop,
+           FileManager.default.fileExists(atPath: await store.diskPath.path) {
+            await makeSnapshot(named: "Авто перед запуском", autoBackup: true)
+        }
+        if config.ghostMode {
+            await makeGhostBackup()
+        }
+        state = .booting
+        append("Загрузка Alpine Linux…\n")
+        let paths = Engine.Paths(
+            kernel: await store.kernelPath,
+            initrd: await store.initrdPath,
+            modloop: await store.modloopPath,
+            disk: await store.diskPath,
+            sharedFolder: await store.sharedFolder,
+            serialSocket: await store.serialSocket,
+            qmpSocket: await store.qmpSocket)
+        if let problem = Stability.preflight(config: config, disk: paths.disk) {
+            append("[Проверка перед стартом: \(problem)]\n")
+            Stability.journal("preflight blocked: \(problem)")
+            state = .error
+            return
+        }
+        // Thermal launch plan: shrink this launch (never the saved
+        // profile) when hot/low-power/no-JIT. Reason is shown.
+        var plan = DeviceGovernor.launchPlan(config)
+        if config.safeMode {
+            plan = (config: Stability.safeModeConfig(plan.config),
+                    reason: "безопасный режим: 1 ядро, 512 МБ, программная графика")
+            append("[Безопасный режим включён]\n")
+        }
+        append("[JIT/тепло: \(plan.reason)]\n")
+        do {
+            try engine.start(config: plan.config, paths: paths)
+            UserDefaults.standard.set(true, forKey: "vmWasRunning")
+            Stability.journal("guest started profile=\(config.profile.rawValue) gpu=\(plan.config.graphicsMode.rawValue) safe=\(config.safeMode)")
+            state = .running
+            startVNCWatchdog()
+            usage.sessionStarted()
+            if config.enableGraphics {
+                applyGovernor()
+                vnc.connect(port: config.vncPort)
+            }
+            startIdleSaver()
+            startDynamicResolution(plan: plan.config)
+            append("SSH: ssh root@localhost -p \(config.sshPort) (после установки openssh в Alpine)\n")
+            if config.enableSharedFolder {
+                append("Файлы в гость: scp -P \(config.sshPort) файл root@localhost:/root/\n")
+            }
+        } catch {
+            append("Ошибка запуска: \(error.localizedDescription)\n")
+            state = .error
+        }
+    }
+
+    /// VNC watchdog: if the display link drops while the guest
+    /// runs, reconnect (bounded, with journal) instead of leaving
+    /// a frozen screen that looks like a hung Linux.
+    private func startVNCWatchdog() {
+        vncWatchdog?.invalidate()
+        vncReconnects = 0
+        vncWatchdog = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.state == .running,
+                      self.config.enableGraphics, !self.vnc.connected,
+                      self.vncReconnects < 12 else { return }
+                self.vncReconnects += 1
+                Stability.journal("vnc reconnect attempt \(self.vncReconnects)")
+                self.vnc.connect(port: self.config.vncPort)
+            }
+        }
+    }
+
+    /// Graceful shutdown: QMP system_powerdown, guest powers itself
+    /// off, onExit flips the state. Do not mark stopped here — the
+    /// guest is still running until it actually exits.
+    func stop() {
+        append("\n[Выключение Alpine…]\n")
+        engine.stop()
+    }
+
+    func forceStop() {
+        append("\n[Принудительная остановка]\n")
+        engine.forceStop()
+    }
+
+    func pause() {
+        engine.pause()
+        append("\n[Пауза]\n")
+    }
+
+    func resume() {
+        engine.resume()
+        append("\n[Продолжаем]\n")
+    }
+
+    /// One-tap first setup: persistent XFCE desktop (see SetupScript).
+    func runFirstSetup() {
+        guard state == .running else { return }
+        append("\n[Первая установка: XFCE + сохранение на диск. Это займёт несколько минут.]\n")
+        for line in SetupScript.lines {
+            send(line)
+        }
+        if JITManager.isAvailable {
+            send(SetupScript.warmupLine)
+        }
+    }
+
+    func send(_ line: String) {
+        usage.recordCommand()
+        noteInput()
+        append(line + "\n")
+        engine.send(line + "\n")
+    }
+
+    // MARK: - COMBO: adaptive governor + idle saver + auto-pause
+
+    /// Recompute the FPS cap from JIT/thermal/battery and apply it
+    /// live; called on start and on thermal/power notifications.
+    func applyGovernor() {
+        let decision = DeviceGovernor.decide(userLimit: config.fpsLimit, config: config)
+        vnc.fpsLimit = decision.fpsCap
+        governorText = "\(decision.fpsCap) FPS · \(decision.reason)"
+    }
+
+    /// BOOST dynamic resolution: every 5 s compare measured FPS
+    /// with the governor cap. Two consecutive struggling samples
+    /// step the guest resolution down the ladder (xrandr in the
+    /// guest, DesktopSize resizes our framebuffer); four samples
+    /// at the cap on a cool device step back up, never above the
+    /// launch plan. 20 s cooldown between changes. If the guest
+    /// does not actually resize (mode missing / no X session),
+    /// the feature disables itself for the session instead of
+    /// spamming the serial console.
+    private func startDynamicResolution(plan: VMConfig) {
+        dynResTimer?.invalidate()
+        dynResDisabled = false
+        dynResPending = nil
+        dynResDownStreak = 0
+        dynResUpStreak = 0
+        dynResMaxIndex = DeviceGovernor.ladderIndex(maxWidth: plan.displayWidth)
+        dynResIndex = dynResMaxIndex
+        guard config.dynamicResolution, config.enableGraphics else { return }
+        dynResTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.dynamicResolutionTick() }
+        }
+    }
+
+    private func dynamicResolutionTick() {
+        guard state == .running, !dynResDisabled, !fullscreenActive,
+              config.dynamicResolution, !vnc.idleThrottled else { return }
+        // Verify the previous xrandr actually resized the guest.
+        if let pending = dynResPending,
+           Date().timeIntervalSince(dynResPendingAt) > 10 {
+            dynResPending = nil
+            if vnc.guestWidth != pending.w || vnc.guestHeight != pending.h {
+                dynResDisabled = true
+                append("\n[Динамическое разрешение выключено: гость не сменил режим \(pending.w)×\(pending.h)]\n")
+                return
+            }
+        }
+        guard Date() >= dynResCooldownUntil else { return }
+        let step = DeviceGovernor.resolutionStep(
+            measuredFPS: vnc.measuredFPS, fpsCap: vnc.fpsLimit,
+            thermal: ProcessInfo.processInfo.thermalState)
+        switch step {
+        case -1:
+            dynResUpStreak = 0
+            dynResDownStreak += 1
+            guard dynResDownStreak >= 2,
+                  dynResIndex < DeviceGovernor.resolutionLadder.count - 1
+            else { return }
+            dynResIndex += 1
+            applyDynamicResolution(reason: "FPS \(Int(vnc.measuredFPS)) ниже цели")
+        case 1:
+            dynResDownStreak = 0
+            dynResUpStreak += 1
+            guard dynResUpStreak >= 4, dynResIndex > dynResMaxIndex
+            else { return }
+            dynResIndex -= 1
+            applyDynamicResolution(reason: "есть запас FPS и устройство холодное")
+        default:
+            dynResDownStreak = 0
+            dynResUpStreak = 0
+        }
+    }
+
+    private func applyDynamicResolution(reason: String) {
+        let mode = DeviceGovernor.resolutionLadder[dynResIndex]
+        dynResDownStreak = 0
+        dynResUpStreak = 0
+        dynResCooldownUntil = Date().addingTimeInterval(20)
+        dynResPending = mode
+        dynResPendingAt = Date()
+        append("\n[Динамическое разрешение: \(mode.w)×\(mode.h) — \(reason)]\n")
+        // First connected output wins; failure is silent in the
+        // guest and detected host-side via guestWidth above.
+        engine.send("for o in $(DISPLAY=:0 xrandr 2>/dev/null | awk '/ connected/{print $1}'); do DISPLAY=:0 xrandr --output $o --mode \(mode.w)x\(mode.h) 2>/dev/null && break; done\n")
+    }
+
+    /// Fullscreen without bars: ask the guest (xrandr) for a mode
+    /// with the device aspect ratio at the same pixel budget as
+    /// the configured resolution, so XFCE itself fills the whole
+    /// display — no letterbox, no stretch. Arbitrary modes are
+    /// created with --newmode when virtio-gpu does not offer them.
+    /// If the guest refuses, the Metal layer aspect-fills (slight
+    /// crop) so there are still no black bars; the failure is
+    /// journalled in the console instead of spamming retries.
+    /// Called on enter, on rotation and on VNC connect; repeat
+    /// calls with the same target are no-ops unless forced.
+    func enterFullscreen(viewSize: CGSize, force: Bool = false) {
+        fullscreenActive = true
+        guard viewSize.width > 0, viewSize.height > 0 else { return }
+        let budget = min(max(Double(config.displayWidth * config.displayHeight),
+                             640 * 360), 1920 * 1080)
+        let ratio = Double(viewSize.width / viewSize.height)
+        func round8(_ v: Double, _ lo: Int, _ hi: Int) -> Int {
+            min(max(Int((v / 8).rounded()) * 8, lo), hi)
+        }
+        let target = (w: round8((budget * ratio).squareRoot(), 320, 2560),
+                      h: round8((budget / ratio).squareRoot(), 320, 2560))
+        if !force, fullscreenTarget?.w == target.w,
+           fullscreenTarget?.h == target.h { return }
+        fullscreenTarget = target
+        guard state == .running else { return }
+        if preFullscreenResolution == nil, vnc.guestWidth > 0,
+           vnc.guestWidth != target.w || vnc.guestHeight != target.h {
+            preFullscreenResolution = (vnc.guestWidth, vnc.guestHeight)
+        }
+        append("\n[Полноэкранный режим: гость \(target.w)×\(target.h) под экран устройства]\n")
+        sendGuestResolution(target)
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 6_000_000_000)
+            guard let self, self.fullscreenActive,
+                  self.fullscreenTarget?.w == target.w,
+                  self.state == .running,
+                  self.vnc.guestWidth != target.w
+                    || self.vnc.guestHeight != target.h else { return }
+            self.append("[Гость не сменил режим на \(target.w)×\(target.h) — экран заполнен обрезкой краёв без чёрных полос]\n")
+        }
+    }
+
+    /// Leave fullscreen: restore the resolution the guest had
+    /// before, dynamic resolution resumes on its own tick.
+    func exitFullscreen() {
+        fullscreenActive = false
+        fullscreenTarget = nil
+        guard state == .running, let back = preFullscreenResolution else {
+            preFullscreenResolution = nil
+            return
+        }
+        preFullscreenResolution = nil
+        if vnc.guestWidth != back.w || vnc.guestHeight != back.h {
+            sendGuestResolution(back)
+        }
+    }
+
+    private func sendGuestResolution(_ mode: (w: Int, h: Int)) {
+        // Existing mode first; otherwise create one. Modeline is a
+        // generic 60 Hz approximation — virtio-gpu accepts it, the
+        // exact timings do not drive a physical panel here.
+        let clock = String(format: "%.2f",
+                           Double(mode.w * mode.h * 60) / 1_000_000)
+        let name = "\(mode.w)x\(mode.h)_fs"
+        engine.send("for o in $(DISPLAY=:0 xrandr 2>/dev/null | awk '/ connected/{print $1}'); do DISPLAY=:0 xrandr --output $o --mode \(mode.w)x\(mode.h) 2>/dev/null && break; DISPLAY=:0 xrandr --newmode \"\(name)\" \(clock) \(mode.w) \(mode.w + 48) \(mode.w + 80) \(mode.w + 160) \(mode.h) \(mode.h + 3) \(mode.h + 8) \(mode.h + 30) -hsync +vsync 2>/dev/null; DISPLAY=:0 xrandr --addmode $o \"\(name)\" 2>/dev/null; DISPLAY=:0 xrandr --output $o --mode \"\(name)\" 2>/dev/null && break; done\n")
+    }
+
+    func noteInput() {
+        lastInputAt = Date()
+        if vnc.idleThrottled {
+            vnc.idleThrottled = false
+            applyGovernor()
+        }
+    }
+
+    /// COMBO "idle saver": a guest nobody touches for 3 minutes
+    /// drops presentation to 5 fps (desktop clock, blinking cursor
+    /// still visible); any input restores the governor cap at once.
+    /// Saves battery without pausing the guest or losing state.
+    private func startIdleSaver() {
+        idleTimer?.invalidate()
+        idleTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.state == .running else { return }
+                if self.config.idleSaverEnabled,
+                   Date().timeIntervalSince(self.lastInputAt)
+                       > TimeInterval(self.config.idleTimeoutSec),
+                   !self.vnc.idleThrottled {
+                    self.vnc.idleThrottled = true
+                    self.vnc.fpsLimit = 5
+                    self.governorText = "5 FPS · простой гостя, экономия батареи"
+                }
+                // Thermal/battery may have changed meanwhile.
+                if !self.vnc.idleThrottled { self.applyGovernor() }
+            }
+        }
+    }
+
+    /// COMBO "auto-pause": backgrounding the app pauses the guest
+    /// via QMP instead of letting iOS freeze/kill it mid-write;
+    /// returning resumes only if we were the ones who paused.
+    func handleScenePhase(active: Bool) {
+        guard state == .running, config.autoPauseEnabled else { return }
+        if !active, !autoPaused {
+            autoPaused = true
+            engine.pause()
+            append("\n[Авто-пауза: приложение свёрнуто]\n")
+        } else if active, autoPaused {
+            autoPaused = false
+            engine.resume()
+            applyGovernor()
+            append("\n[Продолжаем после сворачивания]\n")
+        }
+    }
+
+    /// COMBO "preset with checkpoint": before installing a preset,
+    /// commit the current system state (lbu) and stamp a marker, so
+    /// a bad preset can be rolled back to the pre-preset overlay
+    /// instead of reinstalling from scratch. One tap, two jobs.
+    func installPreset(_ preset: Preset) {
+        guard state == .running else { return }
+        usage.recordAction()
+        append("\n[Контрольная точка перед пресетом «\(preset.rawValue)»…]\n")
+        send("LBU_BACKUPDIR=/media/vda1 lbu commit -d 2>/dev/null; echo \"preset-checkpoint $(date +%s) \(preset.rawValue)\" >> /root/.preset-history")
+        send(preset.command)
+        if JITManager.isAvailable {
+            send(preset.warmupCommand)
+        }
+        send("LBU_BACKUPDIR=/media/vda1 lbu commit -d 2>/dev/null; echo [пресет установлен и сохранён]")
+    }
+
+    func sendControlC() { engine.send("\u{03}") }
+
+    /// INVENTION "rescue button": one tap does the right safety
+    /// action for the current state — running guest gets an lbu
+    /// checkpoint, stopped VM gets an APFS disk snapshot. Classic
+    /// apps make the user know which mechanism applies; we don't.
+    func rescue() async {
+        if state == .running {
+            append("\n[Спасение: контрольная точка системы…]\n")
+            send("LBU_BACKUPDIR=/media/vda1 lbu commit -d 2>/dev/null; echo [контрольная точка сохранена]")
+        } else {
+            await makeSnapshot()
+        }
+        usage.recordAction()
+    }
+
+    /// INVENTION "session capsule": the whole setup — profile,
+    /// resources, snapshots list, lesson progress — as one small
+    /// JSON file to share/backup/restore on another device.
+    /// Classic VM export copies gigabytes; the capsule is kilobytes
+    /// because Alpine itself re-downloads and packages reinstall
+    /// from cache/presets.
+    func sessionCapsule() -> URL? {
+        struct Capsule: Codable {
+            var config: VMConfig
+            var snapshots: [Snapshot]
+            var lessonsDone: String
+            var exportedAt: Date
+        }
+        let capsule = Capsule(
+            config: config, snapshots: snapshots,
+            lessonsDone: UserDefaults.standard.string(forKey: "lessonsDone") ?? "",
+            exportedAt: Date())
+        guard let data = try? JSONEncoder().encode(capsule) else { return nil }
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("linovavm-session-capsule.json")
+        try? data.write(to: url)
+        return url
+    }
+
+    /// Send many lines (inbox transfer) without echoing base64
+    /// into the terminal log.
+    func sendLines(_ lines: [String]) {
+        usage.recordAction()
+        noteInput()
+        append("[передача файла в гость: \(lines.count) строк]\n")
+        for line in lines {
+            engine.send(line + "\n")
+        }
+    }
+
+    // MARK: - STEAL ghost session
+
+    private var ghostBackupURL: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("ghost-backup.img")
+    }
+
+    private func makeGhostBackup() async {
+        let fm = FileManager.default
+        let disk = await store.diskPath
+        guard fm.fileExists(atPath: disk.path) else {
+            append("[Ghost: диска ещё нет, откатывать нечего]\n")
+            return
+        }
+        try? fm.removeItem(at: ghostBackupURL)
+        do {
+            try cloneFile(from: disk, to: ghostBackupURL)
+            ghostBackupReady = true
+            append("[Ghost-сессия: диск сохранён, после выключения предложу откат]\n")
+        } catch {
+            append("[Ghost: не удалось сохранить диск: \(error.localizedDescription)]\n")
+        }
+    }
+
+    func ghostRollback() async {
+        guard state == .stopped, ghostBackupReady else { return }
+        let fm = FileManager.default
+        let disk = await store.diskPath
+        do {
+            if fm.fileExists(atPath: disk.path) { try fm.removeItem(at: disk) }
+            try cloneFile(from: ghostBackupURL, to: disk)
+            append("[Ghost: изменения сессии откачены]\n")
+        } catch {
+            append("[Ghost: ошибка отката: \(error.localizedDescription)]\n")
+        }
+        ghostDiscard()
+    }
+
+    func ghostDiscard() {
+        try? FileManager.default.removeItem(at: ghostBackupURL)
+        ghostBackupReady = false
+        ghostRollbackPending = false
+    }
+
+    // MARK: - Snapshots (disk copies; VM must be stopped)
+
+    func makeSnapshot() async {
+        await makeSnapshot(named: nil, autoBackup: false)
+    }
+
+    /// Snapshot slot: APFS clone + preview of the last guest frame
+    /// (the VNC framebuffer survives disconnect) + metadata.
+    /// Preview is a 320px JPEG, tens of KB — the slot list reads
+    /// like a photo timeline instead of identical timestamps.
+    @discardableResult
+    private func makeSnapshot(named: String?, autoBackup: Bool) async -> Bool {
+        guard state == .stopped else {
+            append("Снапшот делается только при остановленной VM.\n")
+            return false
+        }
+        let fm = FileManager.default
+        let folder = await store.snapshotsFolder
+        let disk = await store.diskPath
+        guard fm.fileExists(atPath: disk.path) else {
+            append("Диска ещё нет — сначала запусти Alpine.\n")
+            return false
+        }
+        do {
+            try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+            let stamp = Int(Date().timeIntervalSince1970)
+            let name = "snapshot-\(stamp)-\(UUID().uuidString.prefix(8)).img"
+            try cloneFile(from: disk, to: folder.appendingPathComponent(name))
+            let preview = saveSnapshotPreview(folder: folder, stamp: stamp)
+            let bytes = (try? fm.attributesOfItem(atPath: disk.path)[.size]
+                as? NSNumber)?.int64Value ?? 0
+            usage.recordAction()
+            snapshots.append(Snapshot(
+                name: named ?? "Снапшот \(snapshots.filter { !$0.autoBackup }.count + 1)",
+                date: Date(), fileName: name,
+                previewFileName: preview, diskBytes: bytes,
+                profileName: config.profileDisplayName,
+                autoBackup: autoBackup))
+            if autoBackup { await pruneAutoBackups() }
+            saveSnapshots()
+            append(autoBackup ? "Авто-бэкап перед откатом сохранён.\n"
+                              : "Снапшот сохранён.\n")
+            return true
+        } catch {
+            append("Ошибка снапшота: \(error.localizedDescription)\n")
+            return false
+        }
+    }
+
+    private func saveSnapshotPreview(folder: URL, stamp: Int) -> String? {
+        guard let cg = vnc.makeImage() else { return nil }
+        let full = UIImage(cgImage: cg)
+        let targetW: CGFloat = 320
+        guard full.size.width > targetW else {
+            let name = "preview-\(stamp).jpg"
+            guard let data = full.jpegData(compressionQuality: 0.7),
+                  (try? data.write(to: folder.appendingPathComponent(name))) != nil
+            else { return nil }
+            return name
+        }
+        let scale = targetW / full.size.width
+        let size = CGSize(width: targetW, height: full.size.height * scale)
+        let thumb = UIGraphicsImageRenderer(size: size).image { _ in
+            full.draw(in: CGRect(origin: .zero, size: size))
+        }
+        let name = "preview-\(stamp).jpg"
+        guard let data = thumb.jpegData(compressionQuality: 0.7),
+              (try? data.write(to: folder.appendingPathComponent(name))) != nil
+        else { return nil }
+        return name
+    }
+
+    func snapshotPreviewURL(_ snap: Snapshot) async -> URL? {
+        guard let preview = snap.previewFileName else { return nil }
+        let url = await store.snapshotsFolder.appendingPathComponent(preview)
+        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+    }
+
+    /// COMBO "restore with safety net": restoring first clones the
+    /// current disk into an auto-backup slot, so a wrong restore
+    /// is itself undoable. Classic VM apps restore destructively.
+    func restoreSnapshot(_ snap: Snapshot) async {
+        guard state == .stopped else {
+            append("Откат — только при остановленной VM.\n")
+            return
+        }
+        let fm = FileManager.default
+        let src = await store.snapshotsFolder.appendingPathComponent(snap.fileName)
+        let disk = await store.diskPath
+        guard fm.fileExists(atPath: src.path) else {
+            append("Файл снапшота «\(snap.name)» не найден.\n")
+            return
+        }
+        if fm.fileExists(atPath: disk.path) {
+            let ok = await makeSnapshot(
+                named: "Перед откатом к «\(snap.name)»", autoBackup: true)
+            guard ok else {
+                append("Откат отменён: не удалось сделать авто-бэкап.\n")
+                return
+            }
+        }
+        do {
+            if fm.fileExists(atPath: disk.path) { try fm.removeItem(at: disk) }
+            try cloneFile(from: src, to: disk)
+            append("Откачено к «\(snap.name)». Текущее состояние сохранено авто-бэкапом.\n")
+        } catch {
+            append("Ошибка отката: \(error.localizedDescription)\n")
+        }
+    }
+
+    func toggleSnapshotLock(_ snap: Snapshot) {
+        guard let i = snapshots.firstIndex(where: { $0.id == snap.id })
+        else { return }
+        snapshots[i].locked.toggle()
+        saveSnapshots()
+    }
+
+    func renameSnapshot(_ snap: Snapshot, to name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let i = snapshots.firstIndex(where: { $0.id == snap.id })
+        else { return }
+        snapshots[i].name = trimmed
+        saveSnapshots()
+    }
+
+    func deleteSnapshot(_ snap: Snapshot) async {
+        guard !snap.locked else {
+            append("Снапшот «\(snap.name)» заблокирован от удаления.\n")
+            return
+        }
+        let folder = await store.snapshotsFolder
+        try? FileManager.default.removeItem(
+            at: folder.appendingPathComponent(snap.fileName))
+        if let preview = snap.previewFileName {
+            try? FileManager.default.removeItem(
+                at: folder.appendingPathComponent(preview))
+        }
+        snapshots.removeAll { $0.id == snap.id }
+        saveSnapshots()
+    }
+
+    /// Keep only the newest N unlocked auto-backups (wide
+    /// setting, default 3); locked/manual slots are untouched.
+    private func pruneAutoBackups() async {
+        let keep = max(1, config.autoSnapshotKeep)
+        let autos = snapshots.filter { $0.autoBackup && !$0.locked }
+            .sorted { $0.date > $1.date }
+        guard autos.count > keep else { return }
+        let folder = await store.snapshotsFolder
+        for old in autos.dropFirst(keep) {
+            try? FileManager.default.removeItem(
+                at: folder.appendingPathComponent(old.fileName))
+            if let preview = old.previewFileName {
+                try? FileManager.default.removeItem(
+                    at: folder.appendingPathComponent(preview))
+            }
+            snapshots.removeAll { $0.id == old.id }
+        }
+    }
+
+    // MARK: - Wide settings: own profile + export/import JSON
+
+    /// Save the current detailed setup as the user's own profile.
+    /// It survives applying presets and app restarts.
+    func saveCurrentAsCustomProfile(name: String) {
+        var saved = config
+        saved.customProfileName = name
+        saved.profile = .custom
+        saved.sanitize()
+        customProfile = saved
+        if let data = try? JSONEncoder().encode(saved) {
+            UserDefaults.standard.set(data, forKey: customProfileKey)
+        }
+        normalizingConfig = true
+        config.customProfileName = saved.customProfileName
+        config.profile = .custom
+        normalizingConfig = false
+        saveConfig()
+        append("[Профиль «\(saved.customProfileName)» сохранён]\n")
+    }
+
+    func applyCustomProfile() {
+        guard let saved = customProfile else {
+            normalizingConfig = true
+            config.profile = .custom
+            normalizingConfig = false
+            saveConfig()
+            return
+        }
+        config = saved
+        append("[Применён профиль «\(saved.customProfileName)»]\n")
+    }
+
+    func deleteCustomProfile() {
+        customProfile = nil
+        UserDefaults.standard.removeObject(forKey: customProfileKey)
+    }
+
+    /// Whole wide setup as one small JSON file for share/Files.
+    func exportProfileURL() -> URL? {
+        let export = ProfileExport(
+            name: config.profileDisplayName,
+            exportedAt: Date(), config: config)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        guard let data = try? encoder.encode(export) else { return nil }
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("linovavm-profile.json")
+        try? data.write(to: url)
+        return url
+    }
+
+    /// Import a profile JSON (ProfileExport or bare VMConfig).
+    /// Values are sanitized to survivable ranges; hardware
+    /// graphics/sound experiments from a file are NOT enabled —
+    /// those stay explicit local opt-ins.
+    @discardableResult
+    func importProfile(data: Data) -> String? {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        var imported: VMConfig?
+        if let export = try? decoder.decode(ProfileExport.self, from: data),
+           (export.kind == "linovavm-profile" || export.kind == "alpine-vm-profile"),
+           export.version <= 1 {
+            imported = export.config
+        } else if let bare = try? decoder.decode(VMConfig.self, from: data) {
+            imported = bare
+        }
+        guard var cfg = imported else { return nil }
+        cfg.sanitize()
+        cfg.graphicsMode = .software
+        cfg.soundEnabled = false
+        cfg.safeMode = false
+        cfg.cpuOverride = nil
+        cfg.jitCacheOverrideMB = nil
+        cfg.displayOverrideWidth = nil
+        cfg.displayOverrideHeight = nil
+        config = cfg
+        append("[Импортирован профиль «\(cfg.profileDisplayName)»]\n")
+        return cfg.profileDisplayName
+    }
+
+    func resetImage() async {
+        guard state == .stopped || state == .error else {
+            append("Сначала выключи Alpine, потом удаляй образ.\n")
+            return
+        }
+        try? await store.deleteAll()
+        consoleStore.clear()
+        append("Образ и диск удалены. Следующий запуск скачает Alpine заново.\n")
+    }
+
+    private func append(_ text: String) {
+        consoleStore.append(text)
+    }
+
+    /// APFS clone: snapshot/restore is copy-on-write, near-instant
+    /// and takes no extra space until the disk diverges. Falls back
+    /// to a plain copy on non-APFS volumes.
+    private func cloneFile(from src: URL, to dst: URL) throws {
+        let rc = copyfile(src.path, dst.path, nil,
+                          copyfile_flags_t(COPYFILE_CLONE | COPYFILE_ALL))
+        if rc != 0 {
+            try FileManager.default.copyItem(at: src, to: dst)
+        }
+    }
+
+    private func saveConfig() {
+        if let data = try? JSONEncoder().encode(config) {
+            UserDefaults.standard.set(data, forKey: configKey)
+        }
+    }
+
+    private func saveSnapshots() {
+        if let data = try? JSONEncoder().encode(snapshots) {
+            UserDefaults.standard.set(data, forKey: snapshotsKey)
+        }
+    }
+}
+
+
+/// Coalescing console buffer: serial chunks arrive many times per
+/// second during boot; publishing each one redraws the terminal
+/// Text (and scrolls) every time. Buffer and flush at most every
+/// 100 ms; cap history at 60k chars (was 200k) — the terminal is
+/// a log view, not an archive, and Text layout cost grows with it.
+@MainActor
+final class ConsoleStore: ObservableObject {
+    @Published private(set) var text: String = ""
+    private var pending: String = ""
+    private var flushScheduled = false
+
+    func append(_ chunk: String) {
+        if pending.isEmpty { pending.reserveCapacity(8192) }
+        pending += chunk
+        guard !flushScheduled else { return }
+        flushScheduled = true
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 100_000_000)
+            self?.flush()
+        }
+    }
+
+    func clear() {
+        pending = ""
+        text = ""
+    }
+
+    private func flush() {
+        flushScheduled = false
+        guard !pending.isEmpty else { return }
+        text += pending
+        pending = ""
+        if text.count > 80_000 {
+            text = String(text.suffix(60_000))
+        }
+    }
+}

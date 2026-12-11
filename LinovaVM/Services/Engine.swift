@@ -1,0 +1,341 @@
+import Foundation
+
+/// Runs Alpine Linux (aarch64) on the QEMU ARM64 engine bundled with
+/// the app. Console is a Unix-socket serial port; control (shutdown,
+/// pause, resume) goes through QMP on another Unix socket, because
+/// qemu_system_shutdown_request is not exported by the framework.
+///
+/// Boot model — Alpine *diskless* (the mode the netboot kernel +
+/// initramfs are designed for):
+/// - No root= on the kernel command line: the initramfs brings up
+///   networking (ip=dhcp over slirp), installs alpine-base from
+///   alpine_repo into tmpfs and switch_roots into it.
+/// - root=/dev/vda would NOT work on first boot: the disk is empty
+///   and the netboot initramfs has no ext4 module (CONFIG_EXT4_FS=m,
+///   ext4.ko lives only in modloop), so mounting an ext4 root from
+///   this initramfs is impossible. Persistence instead uses the
+///   classic Alpine diskless scheme: a FAT data partition on /dev/vda
+///   holding the apk cache and the apkovl overlay (lbu commit);
+///   FAT/vfat modules ARE in the initramfs, so nlplug-findfs finds
+///   the overlay on every boot. See SetupScript.
+/// - modloop-virt is attached read-only as /dev/vdb so the running
+///   system can load the full module set (ext4, snd, ...) by mounting
+///   the squashfs; the initramfs only carries a boot subset.
+///
+/// QEMU can be initialised only once per process (UTM has the same
+/// limitation): after the guest exits, the app must be relaunched
+/// before starting again. `hasRun` enforces that honestly instead of
+/// aborting inside QEMU on a second qemu_init.
+final class Engine {
+    var onOutput: ((String) -> Void)?
+    var onExit: (() -> Void)?
+    var onError: ((String) -> Void)?
+
+    private var thread: Thread?
+    private var socketFD: Int32 = -1
+    private var qmpFD: Int32 = -1
+    private var readThread: Thread?
+    private(set) var running = false
+    private(set) var hasRun = false
+
+    struct Paths {
+        var kernel: URL
+        var initrd: URL
+        var modloop: URL
+        var disk: URL
+        var sharedFolder: URL
+        var serialSocket: URL
+        var qmpSocket: URL
+    }
+
+    enum EngineError: LocalizedError {
+        case alreadyRan
+        var errorDescription: String? {
+            "QEMU уже запускался в этом процессе. Закрой и снова открой приложение, чтобы запустить Linux ещё раз (ограничение движка, как в UTM)."
+        }
+    }
+
+    func start(config: VMConfig, paths: Paths) throws {
+        guard !running else { return }
+        guard !hasRun else { throw EngineError.alreadyRan }
+        try? FileManager.default.removeItem(at: paths.serialSocket)
+        try? FileManager.default.removeItem(at: paths.qmpSocket)
+        try FileManager.default.createDirectory(
+            at: paths.sharedFolder, withIntermediateDirectories: true)
+
+        // Create the data disk sparse; grow it if the user raised the
+        // size in settings (shrinking is never attempted).
+        let targetBytes = UInt64(config.diskGB) * 1024 * 1024 * 1024
+        if !FileManager.default.fileExists(atPath: paths.disk.path) {
+            FileManager.default.createFile(atPath: paths.disk.path, contents: nil)
+        }
+        let fh = try FileHandle(forWritingTo: paths.disk)
+        let current = try fh.seekToEnd()
+        if current < targetBytes {
+            try fh.truncate(atOffset: targetBytes)
+        }
+        try fh.close()
+
+        let args = Self.arguments(config: config, paths: paths)
+        running = true
+        hasRun = true
+
+        let t = Thread { [weak self] in
+            var cArgs: [UnsafeMutablePointer<CChar>?] = args.map { strdup($0) }
+            cArgs.append(nil)
+            // envp: QEMU/glib read HOME and TMPDIR; pass a minimal,
+            // valid environment instead of inheriting garbage.
+            let env = [
+                "HOME=\(NSHomeDirectory())",
+                "TMPDIR=\(NSTemporaryDirectory())",
+                "PATH=/usr/bin:/bin",
+            ]
+            var cEnv: [UnsafeMutablePointer<CChar>?] = env.map { strdup($0) }
+            cEnv.append(nil)
+            let rc = qemu_init(Int32(args.count), &cArgs, &cEnv)
+            if rc == 0 {
+                self?.connectSerial(path: paths.serialSocket.path)
+                self?.connectQMP(path: paths.qmpSocket.path)
+                qemu_main_loop()
+                qemu_cleanup()
+            } else {
+                self?.onError?("Движок QEMU не запустился (код \(rc)). Проверь настройки VM и перезапусти приложение.")
+            }
+            cArgs.forEach { free($0) }
+            cEnv.forEach { free($0) }
+            self?.running = false
+            self?.onExit?()
+        }
+        t.name = "qemu-aarch64"
+        // Sustained, not peak: userInitiated keeps vCPU work on
+        // performance cores without competing with UI/VNC
+        // (userInteractive) and cooking the phone into throttling.
+        t.qualityOfService = .userInitiated
+        thread = t
+        t.start()
+    }
+
+    /// Graceful ACPI powerdown via QMP; the guest shuts itself down.
+    func stop() {
+        qmpCommand("system_powerdown")
+    }
+
+    /// Hard quit via QMP (no guest cooperation).
+    func forceStop() {
+        qmpCommand("quit")
+        if socketFD >= 0 { close(socketFD); socketFD = -1 }
+        if qmpFD >= 0 { close(qmpFD); qmpFD = -1 }
+    }
+
+    func pause() { qmpCommand("stop") }
+    func resume() { qmpCommand("cont") }
+
+    func send(_ text: String) {
+        guard socketFD >= 0 else { return }
+        text.withCString { ptr in
+            _ = write(socketFD, ptr, strlen(ptr))
+        }
+    }
+
+    static func arguments(config: VMConfig, paths: Paths) -> [String] {
+        // Diskless Alpine: no root=, network repo, DHCP over slirp.
+        // modules= lists what the initramfs must load before switch_root;
+        // every name here exists in the netboot initramfs (verified by
+        // unpacking initramfs-virt: virtio_blk, virtio_net, virtio-gpu,
+        // xhci-hcd, usbhid, hid-generic, squashfs, loop, overlay, vfat).
+        let bootargs = [
+            "console=ttyAMA0,115200",
+            "earlycon=pl011,0x9000000",
+            "ip=dhcp",
+            "alpine_repo=https://dl-cdn.alpinelinux.org/alpine/v3.21/main",
+            "modules=virtio_blk,virtio_net,virtio-gpu,xhci-hcd,usbhid,hid-generic,squashfs,loop,overlay,vfat",
+            "pkgs=alpine-base",
+            // Less guest work for the JIT to translate: quieter
+            // boot logging, no CPU mitigations (meaningless under
+            // TCG, they only add guest branches), no watchdog.
+            "quiet",
+            "loglevel=3",
+            "mitigations=off",
+            "nowatchdog",
+            // Thermal/JIT hygiene: spread timer ticks across vCPUs
+            // instead of waking them all at once, no audit subsystem
+            // wakeups, no init-on-alloc/free zeroing passes for TCG
+            // to translate (local single-user VM; see docs/JIT.md).
+            "skew_tick=1",
+            "audit=0",
+            "init_on_alloc=0",
+            "init_on_free=0",
+        ].joined(separator: " ")
+
+        var a: [String] = [
+            "qemu-system-aarch64",
+            // highmem=off: guest RAM <=1.5 GB, no >4GB PCI window
+            // or its page tables to emulate. secure/virtualization
+            // stay off (defaults): no TrustZone/EL2 code paths.
+            "-machine", "virt,gic-version=3,highmem=off,secure=off,virtualization=off",
+            // cpu=max = best TCG emulation, minus two features that
+            // only cost heat here: SVE (Alpine/musl binaries take
+            // NEON paths; SVE state is huge and TCG translates it
+            // slowly) and PMU (perf counters nobody reads, periodic
+            // interrupts). Everything else max gives stays.
+            "-cpu", "max,sve=off,pmu=off",
+            // MTTCG: one host thread per vCPU. No icount (it is
+            // incompatible with MTTCG and serialises vCPUs), no
+            // one-insn-per-tb. split-wx is left to the UTM fork:
+            // on iOS it is the MAP_JIT W^X mechanism, not a knob.
+            "-accel", "tcg,thread=multi,tb-size=\(config.effectiveTBSizeMB)",
+            "-smp", "\(config.effectiveCores)",
+            "-m", "\(config.memoryMB)",
+            "-kernel", paths.kernel.path,
+            "-initrd", paths.initrd.path,
+            "-append", bootargs,
+            // PCI virtio (virtio_pci=y built into the Alpine virt
+            // kernel) rather than virtio-mmio transports.
+            // cache=writeback: host page cache absorbs guest writes
+            // (safe enough for a phone VM; a host crash can lose the
+            // last writes). discard/detect-zeroes=unmap keep the
+            // sparse disk file actually sparse on APFS.
+            // iothread: block IO off the main loop thread.
+            "-object", "iothread,id=io1",
+            "-drive", "file=\(paths.disk.path),format=raw,if=none,id=disk0,cache=writeback,discard=unmap,detect-zeroes=unmap,aio=threads",
+            "-device", "virtio-blk-pci,drive=disk0,iothread=io1,num-queues=\(config.effectiveCores)",
+            "-drive", "file=\(paths.modloop.path),format=raw,if=none,id=modloop0,readonly=on,aio=threads",
+            "-device", "virtio-blk-pci,drive=modloop0,iothread=io1,num-queues=\(config.effectiveCores)",
+            // Entropy, throttled: unthrottled virtio-rng can wake the
+            // host constantly; 1 KB/s is plenty for a desktop guest.
+            "-device", "virtio-rng-pci,max-bytes=1024,period=1000",
+            // Modern virtio only: no legacy transport emulation.
+            "-global", "virtio-pci.disable-legacy=on",
+            "-chardev", "socket,id=ser0,path=\(paths.serialSocket.path),server=on,wait=off",
+            "-serial", "chardev:ser0",
+            "-chardev", "socket,id=qmp0,path=\(paths.qmpSocket.path),server=on,wait=off",
+            "-mon", "chardev=qmp0,mode=control",
+            "-rtc", "base=utc",
+            "-nodefaults",
+            "-no-reboot",
+        ]
+        if config.enableNetwork {
+            // Wide settings: NAT with or without the SSH forward.
+            // No network at all = isolated guest (no netdev device).
+            let netdev = config.sshForwarding
+                ? "user,id=net0,hostfwd=tcp::\(config.sshPort)-:22"
+                : "user,id=net0"
+            a += [
+                "-netdev", netdev,
+                "-device", "virtio-net-pci,netdev=net0",
+            ]
+        }
+        if config.soundEnabled {
+            // Opt-in experiment, default off: guest sound card.
+            // The minimal engine is built without audio backends,
+            // so audiodev=none gives the guest a silent card and
+            // QEMU may refuse the device entirely — same honesty
+            // rules as hardware graphics (see Settings warning).
+            a += ["-audiodev", "none,id=snd0",
+                  "-device", "virtio-sound-pci,audiodev=snd0"]
+        }
+        if config.enableGraphics {
+            // Graphical display: virtio-gpu rendered by our own VNC
+            // client over QEMU's built-in VNC server on loopback.
+            // Guest resolution per profile: 1280x720 normally
+            // (10% fewer pixels than 1280x800), 960x540 in the
+            // Games profile where FPS beats sharpness.
+            // docs/GPU.md combo: software 2D device by default.
+            // Hardware (experimental, opt-in) switches to the
+            // virglrenderer backend: blob+hostmem unlock OpenGL
+            // 4.6-class capsets, venus=true adds the Vulkan
+            // capset (guest Mesa Venus -> virglrenderer ->
+            // MoltenVK -> Metal). hostmem 512M is a window, not
+            // an allocation: big enough for 960x540 textures,
+            // small enough for a phone. Needs the GPU engine
+            // build; minimal engine rejects virtio-gpu-gl-pci.
+            let gpuDevice = config.graphicsMode == .hardwareExperimental
+                ? "virtio-gpu-gl-pci,max_outputs=1,hostmem=512M,blob=true,venus=true,xres=\(config.displayWidth),yres=\(config.displayHeight)"
+                : "virtio-gpu-pci,max_outputs=1,xres=\(config.displayWidth),yres=\(config.displayHeight)"
+            a += ["-device", gpuDevice,
+                  "-device", "qemu-xhci",
+                  "-device", "usb-kbd",
+                  "-device", "usb-tablet",
+                  "-display", "vnc=127.0.0.1:\(config.vncPort - 5900),lossy=off,non-adaptive=on"]
+        } else {
+            a += ["-display", "none"]
+        }
+        return a
+    }
+
+    // MARK: - QMP
+
+    private func connectQMP(path: String) {
+        guard let fd = connectUnixSocket(path: path) else { return }
+        qmpFD = fd
+        qmpSend("{\"execute\":\"qmp_capabilities\"}\n")
+        // Drain greeting/responses so the socket buffer never blocks QEMU.
+        let t = Thread {
+            var buf = [UInt8](repeating: 0, count: 4096)
+            while read(fd, &buf, buf.count) > 0 {}
+        }
+        t.name = "qmp-reader"
+        t.start()
+    }
+
+    private func qmpCommand(_ command: String) {
+        qmpSend("{\"execute\":\"\(command)\"}\n")
+    }
+
+    private func qmpSend(_ text: String) {
+        guard qmpFD >= 0 else { return }
+        text.withCString { _ = write(qmpFD, $0, strlen($0)) }
+    }
+
+    // MARK: - Serial socket
+
+    private func connectSerial(path: String) {
+        guard let fd = connectUnixSocket(path: path) else { return }
+        socketFD = fd
+        startReader(fd: fd)
+    }
+
+    private func connectUnixSocket(path: String) -> Int32? {
+        // QEMU creates the listening sockets during init; retry briefly.
+        for _ in 0..<50 {
+            let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+            guard fd >= 0 else { return nil }
+            var addr = sockaddr_un()
+            addr.sun_family = sa_family_t(AF_UNIX)
+            let maxLen = MemoryLayout.size(ofValue: addr.sun_path)
+            path.withCString { src in
+                withUnsafeMutablePointer(to: &addr.sun_path) { dst in
+                    dst.withMemoryRebound(to: CChar.self, capacity: maxLen) {
+                        strncpy($0, src, maxLen - 1)
+                    }
+                }
+            }
+            let len = socklen_t(MemoryLayout<sockaddr_un>.size)
+            let rc = withUnsafePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    connect(fd, $0, len)
+                }
+            }
+            if rc == 0 { return fd }
+            close(fd)
+            Thread.sleep(forTimeInterval: 0.1)
+        }
+        return nil
+    }
+
+    private func startReader(fd: Int32) {
+        let t = Thread { [weak self] in
+            var buf = [UInt8](repeating: 0, count: 8192)
+            while true {
+                let n = read(fd, &buf, buf.count)
+                if n <= 0 { break }
+                if let text = String(bytes: buf[0..<n], encoding: .utf8) {
+                    self?.onOutput?(text)
+                }
+            }
+        }
+        t.name = "serial-reader"
+        readThread = t
+        t.start()
+    }
+}

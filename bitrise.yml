@@ -1,0 +1,66 @@
+# Bitrise — параллельный Mac CI для LinovaVM.ipa.
+# Бесплатный Hobby: 500 минут macOS/Linux в месяц, 1 приватное приложение,
+# безлимит публичных, таймаут сборки 90 минут, нужна верификация карты
+# ($0 авторизация). Раннеры Apple silicon (M2 Pro / M4 Pro).
+# Стек с Xcode 26 выбирается в настройках приложения Bitrise
+# (Stack: самый новый Xcode 26.x); скрипт сборки сам проверит iOS 26 SDK
+# и упадёт сразу с понятной причиной на старом стеке.
+# Аккаунт нужен твой, вход через GitHub.
+format_version: '13'
+default_step_lib_source: https://github.com/bitrise-io/bitrise-steplib.git
+project_type: ios
+
+app:
+  envs:
+  - ENGINE: source
+
+workflows:
+  build-ipa:
+    summary: Build LinovaVM IPA (engine plan A, fallback plan B)
+    steps:
+    - git-clone@8: {}
+    - script@1:
+        title: Build LinovaVM IPA
+        inputs:
+        - content: |-
+            #!/usr/bin/env bash
+            set -euo pipefail
+            ENGINE="${ENGINE:-source}" bash scripts/ci-build-ipa.sh
+            cp LinovaVM.ipa "$BITRISE_DEPLOY_DIR/LinovaVM.ipa"
+    - deploy-to-bitrise-io@2: {}
+
+  build-ipa-extract:
+    summary: Build LinovaVM IPA fast (engine from UTM SE)
+    envs:
+    - ENGINE: extract
+    steps:
+    - git-clone@8: {}
+    - script@1:
+        title: Build LinovaVM IPA (extract)
+        inputs:
+        - content: |-
+            #!/usr/bin/env bash
+            set -euo pipefail
+            ENGINE=extract bash scripts/ci-build-ipa.sh
+            cp LinovaVM.ipa "$BITRISE_DEPLOY_DIR/LinovaVM.ipa"
+    - deploy-to-bitrise-io@2: {}
+
+  build-ipa-gpu:
+    summary: Build LinovaVM IPA GPU experimental (VirGL/Venus)
+    envs:
+    - ENGINE: gpu
+    steps:
+    - git-clone@8: {}
+    - script@1:
+        title: Build LinovaVM IPA (GPU)
+        inputs:
+        - content: |-
+            #!/usr/bin/env bash
+            set -euo pipefail
+            ENGINE=gpu bash scripts/ci-build-ipa.sh
+            cp LinovaVM.ipa "$BITRISE_DEPLOY_DIR/LinovaVM.ipa"
+    - deploy-to-bitrise-io@2: {}
+
+trigger_map:
+- push_branch: main
+  workflow: build-ipa

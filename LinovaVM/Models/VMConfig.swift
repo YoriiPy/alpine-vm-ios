@@ -1,0 +1,598 @@
+import Foundation
+
+/// One-tap optimization profiles: the app is pre-tuned for Alpine
+/// instead of making the user build a VM from parts like
+/// general-purpose apps do. Applying a profile sets every detailed
+/// setting below it (cores, RAM, JIT cache, FPS, resolution,
+/// governor, thermal limit, auto-pause, snapshots, clipboard,
+/// mouse, sound, network); touching any of those afterwards
+/// switches the profile to «Своя» automatically (VMController),
+/// so the label never lies about what is actually configured.
+/// Legacy cases (dev/max) stay decodable for saved configs from
+/// older builds; they are not shown in the profile picker.
+enum Profile: String, CaseIterable, Codable {
+    case speed = "Максимальная скорость"
+    case balance = "Баланс"
+    case battery = "Экономия батареи"
+    case cold = "Холодный"
+    case games = "Игры"
+    case server = "Сервер"
+    case school = "Школа"
+    case custom = "Своя"
+    // Legacy raw values from v0.1 saved configs — do not rename.
+    case dev = "Разработка"
+    case max = "Максимум"
+
+    /// Profiles shown in Settings / onboarding / command palette.
+    static let optimizationCases: [Profile] = [
+        .speed, .balance, .battery, .cold, .games, .server, .school, .custom,
+    ]
+    static let onboardingCases: [Profile] = [
+        .speed, .balance, .battery, .cold, .games, .server, .school,
+    ]
+
+    var hint: String {
+        switch self {
+        case .speed: return "4 ядра, 1,5 ГБ, JIT-кэш 512 МБ, тепло терпим ради FPS"
+        case .balance: return "2 ядра, 768 МБ, XFCE и учёба/разработка без перегрева"
+        case .battery: return "30 FPS, 854×480, агрессивная экономия"
+        case .cold: return "1 ядро, 20 FPS — телефон максимально холодный"
+        case .games: return "Лёгкое 3D и эмуляторы: 960×540, FPS важнее разрешения"
+        case .server: return "Сеть и SSH, диск побольше, без графики и авто-паузы"
+        case .school: return "XFCE и учёба, быстрый старт, лёгкие ресурсы"
+        case .custom: return "Твои детальные настройки ниже, сохраняются как профиль"
+        case .dev: return "Python, компиляторы, SSH, общая папка"
+        case .max: return "Все ресурсы, графика XFCE"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .speed: return "bolt.fill"
+        case .balance: return "scale.3d"
+        case .battery: return "battery.75percent"
+        case .cold: return "snowflake"
+        case .games: return "gamecontroller.fill"
+        case .server: return "server.rack"
+        case .school: return "graduationcap.fill"
+        case .custom: return "slider.horizontal.3"
+        case .dev: return "hammer.fill"
+        case .max: return "flame.fill"
+        }
+    }
+}
+
+/// Guest 3D renderer. Software is the shipping default and the
+/// only path in the minimal engine. Hardware is an experimental
+/// spike (see docs/GPU.md): it needs the GPU engine build
+/// (scripts/build-engine-gpu.sh, CI engine=gpu) with
+/// virglrenderer/ANGLE/MoltenVK; on the minimal engine QEMU will
+/// refuse the virtio-gpu-gl device and the guest will not start.
+enum GraphicsMode: String, CaseIterable, Codable {
+    case software = "Программная"
+    case hardwareExperimental = "Аппаратная (эксперимент)"
+}
+
+/// Guest resolution preset. `.auto` keeps the per-profile default
+/// (and the behaviour of configs saved before this setting).
+enum ResolutionPreset: String, CaseIterable, Codable {
+    case auto = "Авто (по профилю)"
+    case r1920 = "1920×1080"
+    case r1280 = "1280×720"
+    case r1152 = "1152×648"
+    case r960 = "960×540"
+    case r854 = "854×480"
+    case r640 = "640×360"
+
+    var size: (w: Int, h: Int)? {
+        switch self {
+        case .auto: return nil
+        case .r1920: return (1920, 1080)
+        case .r1280: return (1280, 720)
+        case .r1152: return (1152, 648)
+        case .r960: return (960, 540)
+        case .r854: return (854, 480)
+        case .r640: return (640, 360)
+        }
+    }
+}
+
+/// How hard the adaptive governor cuts FPS/launch resources when
+/// the phone is hot, on low battery or without JIT.
+enum GovernorAggressiveness: String, CaseIterable, Codable {
+    case gentle = "Мягкий (скорость важнее)"
+    case balanced = "Сбалансированный"
+    case aggressive = "Агрессивный (холод и батарея)"
+}
+
+/// Thermal ceiling the user tolerates before the governor and the
+/// launch plan start shrinking the profile.
+enum ThermalLimit: String, CaseIterable, Codable {
+    case cool = "Держать холодным"
+    case balanced = "Обычный"
+    case performance = "Терпеть нагрев ради скорости"
+}
+
+enum AutoSnapshotMode: String, CaseIterable, Codable {
+    case off = "Выключены"
+    case onStart = "Перед запуском"
+    case onStop = "После выключения"
+    case onStartAndStop = "Перед запуском и после выключения"
+}
+
+/// Pointer behaviour on the guest screen (mirrors DisplayView).
+enum MouseModeSetting: String, CaseIterable, Codable {
+    case touch = "Касание"
+    case trackpad = "Трекпад"
+}
+
+struct VMConfig: Codable, Equatable {
+    enum CodingKeys: String, CodingKey {
+        case profile, cpuCores, memoryMB, diskGB, enableNetwork
+        case enableGraphics, vncPort, enableSharedFolder, sshPort, jitCacheMB
+        case fpsLimit, integerScaling, ghostMode, dynamicResolution, graphicsMode, safeMode
+        case resolution, governorAggressiveness, thermalLimit, autoPauseEnabled
+        case autoSnapshotMode, autoSnapshotKeep, clipboardSync, mouseMode
+        case soundEnabled, sshForwarding, idleSaverEnabled, idleTimeoutSec
+        case customProfileName, fullscreenDefault
+    }
+
+    init() {}
+
+    // decodeIfPresent everywhere: adding a field in an app update
+    // must not make the saved config undecodable (which would reset
+    // the user's profile/resources to defaults). Unknown enum raw
+    // values from a newer build also fall back instead of throwing.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        profile = (try? c.decodeIfPresent(Profile.self, forKey: .profile)) ?? nil ?? .balance
+        cpuCores = try c.decodeIfPresent(Int.self, forKey: .cpuCores) ?? 2
+        memoryMB = try c.decodeIfPresent(Int.self, forKey: .memoryMB) ?? 768
+        diskGB = try c.decodeIfPresent(Int.self, forKey: .diskGB) ?? 4
+        enableNetwork = try c.decodeIfPresent(Bool.self, forKey: .enableNetwork) ?? true
+        enableGraphics = try c.decodeIfPresent(Bool.self, forKey: .enableGraphics) ?? true
+        vncPort = try c.decodeIfPresent(Int.self, forKey: .vncPort) ?? 5901
+        enableSharedFolder = try c.decodeIfPresent(Bool.self, forKey: .enableSharedFolder) ?? true
+        sshPort = try c.decodeIfPresent(Int.self, forKey: .sshPort) ?? 2222
+        jitCacheMB = try c.decodeIfPresent(Int.self, forKey: .jitCacheMB) ?? 256
+        fpsLimit = try c.decodeIfPresent(Int.self, forKey: .fpsLimit) ?? 0
+        integerScaling = try c.decodeIfPresent(Bool.self, forKey: .integerScaling) ?? false
+        ghostMode = try c.decodeIfPresent(Bool.self, forKey: .ghostMode) ?? false
+        dynamicResolution = try c.decodeIfPresent(Bool.self, forKey: .dynamicResolution) ?? true
+        graphicsMode = (try? c.decodeIfPresent(GraphicsMode.self, forKey: .graphicsMode)) ?? nil ?? .software
+        safeMode = try c.decodeIfPresent(Bool.self, forKey: .safeMode) ?? false
+        resolution = (try? c.decodeIfPresent(ResolutionPreset.self, forKey: .resolution)) ?? nil ?? .auto
+        governorAggressiveness = (try? c.decodeIfPresent(GovernorAggressiveness.self, forKey: .governorAggressiveness)) ?? nil ?? .balanced
+        thermalLimit = (try? c.decodeIfPresent(ThermalLimit.self, forKey: .thermalLimit)) ?? nil ?? .balanced
+        autoPauseEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoPauseEnabled) ?? true
+        autoSnapshotMode = (try? c.decodeIfPresent(AutoSnapshotMode.self, forKey: .autoSnapshotMode)) ?? nil ?? .off
+        autoSnapshotKeep = try c.decodeIfPresent(Int.self, forKey: .autoSnapshotKeep) ?? 3
+        clipboardSync = try c.decodeIfPresent(Bool.self, forKey: .clipboardSync) ?? true
+        mouseMode = (try? c.decodeIfPresent(MouseModeSetting.self, forKey: .mouseMode)) ?? nil ?? .touch
+        soundEnabled = try c.decodeIfPresent(Bool.self, forKey: .soundEnabled) ?? false
+        sshForwarding = try c.decodeIfPresent(Bool.self, forKey: .sshForwarding) ?? true
+        idleSaverEnabled = try c.decodeIfPresent(Bool.self, forKey: .idleSaverEnabled) ?? true
+        idleTimeoutSec = try c.decodeIfPresent(Int.self, forKey: .idleTimeoutSec) ?? 180
+        customProfileName = try c.decodeIfPresent(String.self, forKey: .customProfileName) ?? "Своя"
+        fullscreenDefault = try c.decodeIfPresent(Bool.self, forKey: .fullscreenDefault) ?? false
+        sanitize()
+    }
+
+    var profile: Profile = .balance
+    var cpuCores: Int = 2
+    var memoryMB: Int = 768
+    var diskGB: Int = 4
+    var enableNetwork: Bool = true
+    var enableGraphics: Bool = true
+    var vncPort: Int = 5901
+    var enableSharedFolder: Bool = true
+    var sshPort: Int = 2222
+    /// TCG translation-block code cache (tb-size, MB), user-tunable.
+    /// Bigger cache = fewer re-translations of hot guest code
+    /// (XFCE/libs), at the cost of host RAM. Profiles pin it
+    /// (128 light … 512 speed/games); the detailed setting below
+    /// them can move it 64…1024 MB. Mechanism-based choice, not a
+    /// measured optimum — see docs/OPTIMIZATION.md.
+    var jitCacheMB: Int = 256
+    var tbSizeMB: Int { max(64, min(1024, jitCacheMB)) }
+
+    /// 0 = auto (governor: 60 with JIT, 30 without), else cap.
+    var fpsLimit: Int = 0
+    /// RetroArch-style integer scaling: whole-number pixel ratio,
+    /// sharper but may leave bigger black bars.
+    var integerScaling: Bool = false
+    /// STEAL (ghost session): disk is cloned before start and the
+    /// user is offered a rollback after shutdown — experiments
+    /// without consequences.
+    var ghostMode: Bool = false
+    /// BOOST dynamic resolution: guest resolution steps down the
+    /// ladder when measured FPS sags and back up with headroom
+    /// (see DeviceGovernor). Works in any profile now, not only
+    /// Games; manual resolution is the ladder ceiling.
+    var dynamicResolution: Bool = true
+    /// Default software: hardware path is opt-in only, never
+    /// silently enabled by a profile (docs/GPU.md combo rules).
+    var graphicsMode: GraphicsMode = .software
+    /// Stability safe mode: minimal launch (1 core, 512 MB,
+    /// software graphics) to recover from a broken profile.
+    var safeMode: Bool = false
+
+    // MARK: Wide detailed settings (under the profiles)
+
+    var resolution: ResolutionPreset = .auto
+    var governorAggressiveness: GovernorAggressiveness = .balanced
+    var thermalLimit: ThermalLimit = .balanced
+    /// Pause the guest via QMP when the app is backgrounded.
+    /// Server profile turns it off; iOS may still freeze the app.
+    var autoPauseEnabled: Bool = true
+    var autoSnapshotMode: AutoSnapshotMode = .off
+    /// Auto-backups kept (oldest pruned); manual/locked untouched.
+    var autoSnapshotKeep: Int = 3
+    /// VNC cut-text clipboard iOS ↔ guest, both directions.
+    var clipboardSync: Bool = true
+    var mouseMode: MouseModeSetting = .touch
+    /// Guest sound card (virtio-sound), opt-in experiment: the
+    /// minimal engine is built without audio backends, so there is
+    /// no audible output yet and QEMU may refuse the device.
+    /// Default off, never enabled by a profile.
+    var soundEnabled: Bool = false
+    /// Forward host sshPort → guest :22 over slirp user networking.
+    var sshForwarding: Bool = true
+    /// Idle saver: drop presentation FPS after no input.
+    var idleSaverEnabled: Bool = true
+    var idleTimeoutSec: Int = 180
+    /// Name of the user's own saved profile («Своя» by default).
+    var customProfileName: String = "Своя"
+    /// True fullscreen guest screen (no toolbar/status bar/black
+    /// bars) from app launch. Display preference only — not
+    /// profile-owned, profiles never flip it.
+    var fullscreenDefault: Bool = false
+
+    var profileDisplayName: String {
+        profile == .custom && !customProfileName.isEmpty
+            ? customProfileName : profile.rawValue
+    }
+
+    private var profileDefaultSize: (w: Int, h: Int) {
+        switch profile {
+        case .games: return (960, 540)
+        case .battery, .cold, .server: return (854, 480)
+        default: return (1280, 720)
+        }
+    }
+    var displayWidth: Int { displayOverrideWidth ?? resolution.size?.w ?? profileDefaultSize.w }
+    var displayHeight: Int { displayOverrideHeight ?? resolution.size?.h ?? profileDefaultSize.h }
+
+    /// Thermal launch-plan overrides (DeviceGovernor). Not persisted:
+    /// they describe this launch on this device state, not the user's
+    /// chosen profile. Cold device = no overrides = full profile.
+    var cpuOverride: Int? = nil
+    var jitCacheOverrideMB: Int? = nil
+    var displayOverrideWidth: Int? = nil
+    var displayOverrideHeight: Int? = nil
+    var effectiveCores: Int { max(1, min(cpuCores, cpuOverride ?? cpuCores)) }
+    var effectiveTBSizeMB: Int { max(64, min(tbSizeMB, jitCacheOverrideMB ?? tbSizeMB)) }
+
+    /// Clamp every numeric field to a range the phone/engine can
+    /// survive; imported or hand-edited JSON cannot smuggle in
+    /// 64 cores or a 1 TB disk. Safe defaults win over extremes.
+    mutating func sanitize() {
+        cpuCores = max(1, min(6, cpuCores))
+        memoryMB = max(256, min(4096, memoryMB))
+        diskGB = max(1, min(32, diskGB))
+        jitCacheMB = max(64, min(1024, jitCacheMB))
+        if ![0, 10, 15, 20, 30, 45, 60, 120, 240].contains(fpsLimit) {
+            fpsLimit = 0
+        }
+        sshPort = max(1024, min(65535, sshPort))
+        vncPort = max(5900, min(5999, vncPort))
+        autoSnapshotKeep = max(1, min(10, autoSnapshotKeep))
+        idleTimeoutSec = max(30, min(1800, idleTimeoutSec))
+        customProfileName = String(customProfileName
+            .trimmingCharacters(in: .whitespacesAndNewlines).prefix(40))
+        if customProfileName.isEmpty { customProfileName = "Своя" }
+    }
+
+    /// Fields a profile preset owns. Touching any of them after
+    /// applying a profile means the setup is no longer that
+    /// profile — VMController relabels it «Своя». Deliberately
+    /// excluded: graphicsMode/safeMode/ghostMode (safety switches,
+    /// never profile-owned), ports and the custom name.
+    var presetSignature: String {
+        [String(cpuCores), String(memoryMB), String(diskGB),
+         String(jitCacheMB), String(fpsLimit),
+         String(enableNetwork), String(sshForwarding),
+         String(enableGraphics), String(enableSharedFolder),
+         String(dynamicResolution), String(integerScaling),
+         resolution.rawValue, governorAggressiveness.rawValue,
+         thermalLimit.rawValue, String(autoPauseEnabled),
+         autoSnapshotMode.rawValue, String(autoSnapshotKeep),
+         String(clipboardSync), mouseMode.rawValue,
+         String(soundEnabled), String(idleSaverEnabled),
+         String(idleTimeoutSec)].joined(separator: "|")
+    }
+
+    var matchesCurrentPreset: Bool {
+        guard profile != .custom else { return true }
+        var probe = self
+        probe.apply(profile)
+        return probe.presetSignature == presetSignature
+    }
+
+    /// One tap = the whole detailed setup below. Never touches
+    /// hardware graphics, sound experiment stays off, safe mode
+    /// and ghost mode are left as the user set them.
+    mutating func apply(_ p: Profile) {
+        profile = p
+        switch p {
+        case .speed, .max:
+            cpuCores = 4; memoryMB = 1536; diskGB = 8; jitCacheMB = 512
+            fpsLimit = 0; resolution = .r1280; dynamicResolution = true
+            integerScaling = false
+            governorAggressiveness = .gentle; thermalLimit = .performance
+            enableNetwork = true; sshForwarding = true
+            enableGraphics = true; enableSharedFolder = true
+            autoPauseEnabled = true; autoSnapshotMode = .off
+            autoSnapshotKeep = 3; clipboardSync = true
+            mouseMode = .touch; soundEnabled = false
+            idleSaverEnabled = true; idleTimeoutSec = 300
+        case .balance, .dev:
+            cpuCores = 2; memoryMB = 768; diskGB = 4; jitCacheMB = 256
+            fpsLimit = 0; resolution = .r1280; dynamicResolution = true
+            integerScaling = false
+            governorAggressiveness = .balanced; thermalLimit = .balanced
+            enableNetwork = true; sshForwarding = true
+            enableGraphics = true; enableSharedFolder = true
+            autoPauseEnabled = true; autoSnapshotMode = .off
+            autoSnapshotKeep = 3; clipboardSync = true
+            mouseMode = .touch; soundEnabled = false
+            idleSaverEnabled = true; idleTimeoutSec = 180
+        case .battery:
+            cpuCores = 2; memoryMB = 512; diskGB = 4; jitCacheMB = 128
+            fpsLimit = 30; resolution = .r854; dynamicResolution = true
+            integerScaling = false
+            governorAggressiveness = .aggressive; thermalLimit = .cool
+            enableNetwork = true; sshForwarding = true
+            enableGraphics = true; enableSharedFolder = true
+            autoPauseEnabled = true; autoSnapshotMode = .off
+            autoSnapshotKeep = 3; clipboardSync = true
+            mouseMode = .touch; soundEnabled = false
+            idleSaverEnabled = true; idleTimeoutSec = 60
+        case .cold:
+            cpuCores = 1; memoryMB = 512; diskGB = 4; jitCacheMB = 128
+            fpsLimit = 20; resolution = .r854; dynamicResolution = true
+            integerScaling = false
+            governorAggressiveness = .aggressive; thermalLimit = .cool
+            enableNetwork = true; sshForwarding = true
+            enableGraphics = true; enableSharedFolder = true
+            autoPauseEnabled = true; autoSnapshotMode = .off
+            autoSnapshotKeep = 3; clipboardSync = true
+            mouseMode = .touch; soundEnabled = false
+            idleSaverEnabled = true; idleTimeoutSec = 60
+        case .games:
+            cpuCores = 4; memoryMB = 1536; diskGB = 8; jitCacheMB = 512
+            fpsLimit = 0; resolution = .r960; dynamicResolution = true
+            integerScaling = false
+            governorAggressiveness = .gentle; thermalLimit = .balanced
+            enableNetwork = true; sshForwarding = true
+            enableGraphics = true; enableSharedFolder = true
+            autoPauseEnabled = true; autoSnapshotMode = .off
+            autoSnapshotKeep = 3; clipboardSync = true
+            mouseMode = .touch; soundEnabled = false
+            idleSaverEnabled = true; idleTimeoutSec = 300
+        case .server:
+            cpuCores = 2; memoryMB = 512; diskGB = 8; jitCacheMB = 128
+            fpsLimit = 30; resolution = .r854; dynamicResolution = false
+            integerScaling = false
+            governorAggressiveness = .balanced; thermalLimit = .balanced
+            enableNetwork = true; sshForwarding = true
+            enableGraphics = false; enableSharedFolder = false
+            autoPauseEnabled = false; autoSnapshotMode = .off
+            autoSnapshotKeep = 3; clipboardSync = true
+            mouseMode = .touch; soundEnabled = false
+            idleSaverEnabled = true; idleTimeoutSec = 60
+        case .school:
+            cpuCores = 2; memoryMB = 512; diskGB = 2; jitCacheMB = 128
+            fpsLimit = 0; resolution = .r1280; dynamicResolution = true
+            integerScaling = false
+            governorAggressiveness = .balanced; thermalLimit = .balanced
+            enableNetwork = true; sshForwarding = true
+            enableGraphics = true; enableSharedFolder = true
+            autoPauseEnabled = true; autoSnapshotMode = .off
+            autoSnapshotKeep = 3; clipboardSync = true
+            mouseMode = .touch; soundEnabled = false
+            idleSaverEnabled = true; idleTimeoutSec = 180
+        case .custom:
+            break // detailed settings stay exactly as the user left them
+        }
+    }
+}
+
+/// Exportable profile file (share sheet / Files): the whole wide
+/// setup as small JSON, importable on another device. Versioned
+/// and kind-tagged so a random JSON cannot be applied by mistake;
+/// a bare VMConfig JSON is also accepted on import.
+struct ProfileExport: Codable {
+    var kind: String = "linovavm-profile"
+    var version: Int = 1
+    var name: String
+    var exportedAt: Date
+    var config: VMConfig
+}
+
+enum VMState: String {
+    case stopped = "Остановлена"
+    case downloading = "Скачивание Alpine"
+    case booting = "Загрузка"
+    case running = "Работает"
+    case error = "Ошибка"
+}
+
+/// Snapshot slot (STEAL top-5, no-name VM apps): preview thumbnail,
+/// lock against accidental deletion, profile/size metadata and
+/// auto-backup flag. All new fields decodeIfPresent so snapshots
+/// saved by older builds keep loading.
+struct Snapshot: Identifiable, Codable {
+    var id = UUID()
+    var name: String
+    var date: Date
+    var fileName: String
+    var locked: Bool = false
+    var previewFileName: String? = nil
+    var diskBytes: Int64 = 0
+    var profileName: String = ""
+    /// Created automatically before a restore; pruned to the
+    /// newest few so safety copies never pile up.
+    var autoBackup: Bool = false
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, date, fileName, locked, previewFileName
+        case diskBytes, profileName, autoBackup
+    }
+
+    init(name: String, date: Date, fileName: String,
+         locked: Bool = false, previewFileName: String? = nil,
+         diskBytes: Int64 = 0, profileName: String = "",
+         autoBackup: Bool = false) {
+        self.name = name
+        self.date = date
+        self.fileName = fileName
+        self.locked = locked
+        self.previewFileName = previewFileName
+        self.diskBytes = diskBytes
+        self.profileName = profileName
+        self.autoBackup = autoBackup
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        name = try c.decode(String.self, forKey: .name)
+        date = try c.decode(Date.self, forKey: .date)
+        fileName = try c.decode(String.self, forKey: .fileName)
+        locked = try c.decodeIfPresent(Bool.self, forKey: .locked) ?? false
+        previewFileName = try c.decodeIfPresent(String.self, forKey: .previewFileName)
+        diskBytes = try c.decodeIfPresent(Int64.self, forKey: .diskBytes) ?? 0
+        profileName = try c.decodeIfPresent(String.self, forKey: .profileName) ?? ""
+        autoBackup = try c.decodeIfPresent(Bool.self, forKey: .autoBackup) ?? false
+    }
+}
+
+
+/// One-tap program presets, UserLAnd-style: no manual apk hunting.
+enum Preset: String, CaseIterable {
+    case xfce = "Рабочий стол XFCE"
+    case python = "Python 3"
+    case devTools = "Компиляторы и Git"
+    case codeServer = "VS Code в браузере"
+    case ssh = "SSH-сервер"
+    case office = "Офис и PDF"
+    case media = "Медиа и картинки"
+    case games = "Лёгкие игры"
+    case games3D = "Лёгкое 3D (воксель/FPS)"
+
+    var hint: String {
+        switch self {
+        case .xfce: return "графика и вход"
+        case .python: return "python3 + pip"
+        case .devTools: return "gcc, make, git"
+        case .codeServer: return "code-server"
+        case .ssh: return "openssh"
+        case .office: return "libreoffice"
+        case .media: return "ffmpeg, imagemagick"
+        case .games: return "mesa, retroarch, supertuxkart"
+        case .games3D: return "llvmpipe, Minetest, SuperTuxKart, диагностика GL"
+        }
+    }
+
+    /// Diskless boot configures only the main repository; XFCE,
+    /// code-server and LibreOffice live in community. Every preset
+    /// therefore enables community and refreshes the index first.
+    private var prep: String {
+        // apk update re-downloads indexes over slirp and burns JIT
+        // cycles; only refresh when community was just added.
+        "grep -q community /etc/apk/repositories || { echo https://dl-cdn.alpinelinux.org/alpine/v3.21/community >> /etc/apk/repositories; apk update; }; "
+    }
+
+    var command: String {
+        prep + rawCommand
+    }
+
+    /// JIT warm-up: execute the preset's main binaries once, at idle
+    /// priority in the background, so TCG translates their hot paths
+    /// before the user taps them. Translation is per-process and
+    /// cannot be saved between launches (QEMU has no persistent TB
+    /// cache), so warming after install/boot is the only pre-warm
+    /// that exists. nice -n 19: never steals CPU/heat from the UI.
+    var warmupCommand: String {
+        let bins: String
+        switch self {
+        case .xfce: bins = "xfce4-terminal --version; xfwm4 --version; thunar --version"
+        case .python: bins = "python3 -c 'import sys,os,json,sqlite3,ssl'"
+        case .devTools: bins = "gcc --version; git --version; make --version"
+        case .codeServer: bins = "code-server --version"
+        case .ssh: bins = "sshd -V 2>&1; ssh -V 2>&1"
+        case .office: bins = "libreoffice --version"
+        case .media: bins = "ffmpeg -version; convert -version"
+        case .games: bins = "retroarch --version; supertuxkart --version"
+        case .games3D: bins = "minetest --version; supertuxkart --version"
+        }
+        return "(nice -n 19 sh -c \"\(bins)\" >/dev/null 2>&1 &)"
+    }
+
+    private var rawCommand: String {
+        switch self {
+        case .xfce:
+            return "apk add xfce4 xfce4-terminal lightdm-gtk-greeter dbus && rc-update add dbus && rc-update add lightdm && rc-service dbus start && rc-service lightdm start"
+        case .python:
+            return "apk add python3 py3-pip"
+        case .devTools:
+            return "apk add build-base git curl wget nano htop"
+        case .codeServer:
+            return "apk add code-server && code-server --bind-addr 0.0.0.0:8080 --auth none &"
+        case .ssh:
+            return "apk add openssh && rc-update add sshd && rc-service sshd start"
+        case .office:
+            return "apk add libreoffice"
+        case .media:
+            return "apk add ffmpeg imagemagick"
+        case .games:
+            return "apk add mesa-dri-gallium mesa-vulkan-swrast retroarch supertuxkart"
+        case .games3D:
+            // Honest software-3D stack for Alpine aarch64: Mesa
+            // llvmpipe (OpenGL) + Lavapipe/swrast (Vulkan), native
+            // voxel/FPS-class games, and a launcher that pins the
+            // software renderer, 4 llvmpipe threads and no vsync.
+            // No Box64/FEX/Wine: Alpine aarch64 has no such packages
+            // and Box64 does not support musl hosts (see docs/BOOST.md).
+            return "apk add mesa-dri-gallium mesa-vulkan-swrast mesa-vulkan-virtio mesa-utils vulkan-tools minetest supertuxkart && printf '%s\\n' '#!/bin/sh' 'export LIBGL_ALWAYS_SOFTWARE=1' 'export GALLIUM_DRIVER=llvmpipe' 'export LP_NUM_THREADS=4' 'export vblank_mode=0' 'exec \"$@\"' > /usr/local/bin/alpine-game3d && printf '%s\n' '#!/bin/sh' 'unset LIBGL_ALWAYS_SOFTWARE' 'export GALLIUM_DRIVER=virgl' 'export vblank_mode=0' 'exec \"$@\"' > /usr/local/bin/alpine-gpu3d && chmod +x /usr/local/bin/alpine-game3d /usr/local/bin/alpine-gpu3d && echo 'Запуск: alpine-game3d minetest  |  alpine-game3d supertuxkart' && echo 'Проверка рендера: glxinfo -B | grep -i renderer; vulkaninfo --summary | grep -i deviceName'"
+        }
+    }
+}
+
+
+/// STEAL (Wise transparent receipt): what a preset will cost,
+/// shown before installing. Sizes/times are honest estimates for
+/// Alpine aarch64 packages, labelled as estimates in the UI.
+struct PresetReceipt {
+    let packages: String
+    let sizeMB: Int
+    let minutesJIT: Int
+    let minutesNoJIT: Int
+}
+
+extension Preset {
+    var receipt: PresetReceipt {
+        switch self {
+        case .xfce: return .init(packages: "xfce4, lightdm, dbus и зависимости", sizeMB: 350, minutesJIT: 3, minutesNoJIT: 12)
+        case .python: return .init(packages: "python3, py3-pip", sizeMB: 60, minutesJIT: 1, minutesNoJIT: 4)
+        case .devTools: return .init(packages: "build-base (gcc, make), git, curl, nano, htop", sizeMB: 250, minutesJIT: 2, minutesNoJIT: 9)
+        case .codeServer: return .init(packages: "code-server и зависимости", sizeMB: 300, minutesJIT: 3, minutesNoJIT: 11)
+        case .ssh: return .init(packages: "openssh", sizeMB: 15, minutesJIT: 1, minutesNoJIT: 2)
+        case .office: return .init(packages: "libreoffice и зависимости", sizeMB: 700, minutesJIT: 6, minutesNoJIT: 25)
+        case .media: return .init(packages: "ffmpeg, imagemagick", sizeMB: 180, minutesJIT: 2, minutesNoJIT: 7)
+        case .games: return .init(packages: "mesa, retroarch, supertuxkart", sizeMB: 450, minutesJIT: 4, minutesNoJIT: 16)
+        case .games3D: return .init(packages: "mesa llvmpipe/Lavapipe + Venus (mesa-vulkan-virtio), mesa-utils, vulkan-tools, minetest, supertuxkart", sizeMB: 700, minutesJIT: 6, minutesNoJIT: 24)
+        }
+    }
+}

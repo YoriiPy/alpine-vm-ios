@@ -1,0 +1,56 @@
+# CircleCI — параллельный Mac CI для LinovaVM.ipa.
+# Бесплатный план: 30 000 кредитов/мес, macOS включён.
+# Класс macos.m4pro.medium (M4 Pro, 6 CPU / 28 ГБ) = 200 кредитов/мин,
+# то есть бесплатных минут хватает примерно на 150 минут macOS в месяц.
+# Xcode 26.2.0 образ есть на M4 Pro классах; скрипт сборки дополнительно
+# проверит iOS 26 SDK и упадёт сразу с понятной причиной на старом образе.
+# Аккаунт нужен твой, вход через GitHub.
+version: 2.1
+
+jobs:
+  build-ipa:
+    macos:
+      xcode: "26.2.0"
+    resource_class: macos.m4pro.medium
+    environment:
+      ENGINE: source
+    steps:
+      - checkout
+      - restore_cache:
+          keys:
+            - engine-v1-{{ checksum "scripts/build-engine.sh" }}-{{ checksum "scripts/fetch-engine.sh" }}
+      - run:
+          name: Build LinovaVM IPA (engine plan A, fallback plan B)
+          command: ENGINE=source bash scripts/ci-build-ipa.sh
+          no_output_timeout: 90m
+      - save_cache:
+          key: engine-v1-{{ checksum "scripts/build-engine.sh" }}-{{ checksum "scripts/fetch-engine.sh" }}
+          paths:
+            - Frameworks
+      - store_artifacts:
+          path: LinovaVM.ipa
+          destination: LinovaVM.ipa
+
+  build-ipa-extract:
+    macos:
+      xcode: "26.2.0"
+    resource_class: macos.m4pro.medium
+    environment:
+      ENGINE: extract
+    steps:
+      - checkout
+      - run:
+          name: Build LinovaVM IPA fast (engine from UTM SE)
+          command: ENGINE=extract bash scripts/ci-build-ipa.sh
+          no_output_timeout: 60m
+      - store_artifacts:
+          path: LinovaVM.ipa
+          destination: LinovaVM.ipa
+
+workflows:
+  build:
+    jobs:
+      - build-ipa:
+          filters:
+            branches:
+              only: main

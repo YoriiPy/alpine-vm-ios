@@ -1,0 +1,391 @@
+// LinovaVM low-level core implementation. See core.h.
+//
+// Assembly policy (user asked for asm everywhere it pays):
+// real ARM64 inline asm is used where it beats intrinsics or
+// where no intrinsic exists — prfm prefetch ahead of blit rows,
+// crc32 instructions for snapshot/capsule hashing, cnt for
+// dirty-tile population. Pixel copies themselves stay NEON
+// intrinsics + memcpy: clang already emits optimal ld1/st1
+// sequences for those, and hand asm there only risks the build.
+// Every asm site is guarded by __aarch64__ so host tests compile.
+
+#include "core.h"
+
+#include <algorithm>
+#include <cstring>
+#include <ctime>
+
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#define CORE_NEON 1
+#else
+#define CORE_NEON 0
+#endif
+
+namespace {
+
+// Prefetch a cache line for reading. prfm has no NEON intrinsic;
+// inline asm is the only way to emit it. Issued one row ahead in
+// blit/copy loops so the next row is in L1/L2 when we reach it.
+inline void prefetch_read(const void *p) {
+#if defined(__aarch64__)
+    __asm__ __volatile__("prfm pldl1keep, [%0]" ::"r"(p));
+#else
+    (void)p;
+#endif
+}
+
+// Wide row copy. 64 bytes per iteration with NEON ld1/st1 via
+// intrinsics; tail via memcpy. For rows >= 256 bytes memcpy's
+// own NEON loop is already optimal, so we only hand-roll the
+// small/medium rows where memcpy call overhead matters.
+inline void copy_row(uint8_t *dst, const uint8_t *src, size_t bytes) {
+#if CORE_NEON
+    if (bytes >= 64 && bytes < 256) {
+        size_t i = 0;
+        for (; i + 64 <= bytes; i += 64) {
+            uint8x16x4_t v = vld1q_u8_x4(src + i);
+            vst1q_u8_x4(dst + i, v);
+        }
+        if (i < bytes) std::memcpy(dst + i, src + i, bytes - i);
+        return;
+    }
+#endif
+    std::memcpy(dst, src, bytes);
+}
+
+inline void move_row(uint8_t *dst, const uint8_t *src, size_t bytes) {
+    // Overlap-safe: memmove is NEON-optimised in libSystem.
+    std::memmove(dst, src, bytes);
+}
+
+}  // namespace
+
+extern "C" {
+
+void core_blit(uint8_t *fb, int fb_w, int fb_h,
+               const uint8_t *src, int x, int y, int w, int h) {
+    if (!fb || !src || w <= 0 || h <= 0 || fb_w <= 0 || fb_h <= 0) return;
+    // Clip on all four sides: a rect hanging off the left/top edge
+    // must skip the corresponding source pixels, never write
+    // before the framebuffer (stability: guest-controlled coords).
+    const int cx = std::max(x, 0), cy = std::max(y, 0);
+    const int cw = std::min(w - (cx - x), fb_w - cx);
+    const int rows = std::min(h - (cy - y), fb_h - cy);
+    if (cw <= 0 || rows <= 0) return;
+    const uint8_t *s0 = src + ((size_t)(cy - y) * w + (cx - x)) * 4;
+    for (int r = 0; r < rows; ++r) {
+        if (r + 1 < rows) prefetch_read(s0 + (size_t)(r + 1) * w * 4);
+        copy_row(fb + ((size_t)(cy + r) * fb_w + cx) * 4,
+                 s0 + (size_t)r * w * 4, (size_t)cw * 4);
+    }
+}
+
+void core_copy_rect(uint8_t *fb, int fb_w, int fb_h,
+                    int sx, int sy, int dx, int dy, int w, int h) {
+    if (!fb || w <= 0 || h <= 0 || fb_w <= 0 || fb_h <= 0) return;
+    // Joint clip: shifting the destination window left/up must
+    // shift the source window by the same amount.
+    if (dx < 0) { sx -= dx; w += dx; dx = 0; }
+    if (dy < 0) { sy -= dy; h += dy; dy = 0; }
+    if (sx < 0) { dx -= sx; w += sx; sx = 0; }
+    if (sy < 0) { dy -= sy; h += sy; sy = 0; }
+    const int row_bytes = std::min({w, fb_w - dx, fb_w - sx}) * 4;
+    if (row_bytes <= 0) return;
+    const int rows = std::min({h, fb_h - dy, fb_h - sy});
+    if (rows <= 0) return;
+    // Overlap: copy away from the overlap direction.
+    if (dy > sy) {
+        for (int r = rows - 1; r >= 0; --r) {
+            if (r > 0) prefetch_read(fb + ((size_t)(sy + r - 1) * fb_w + sx) * 4);
+            move_row(fb + ((size_t)(dy + r) * fb_w + dx) * 4,
+                     fb + ((size_t)(sy + r) * fb_w + sx) * 4,
+                     (size_t)row_bytes);
+        }
+    } else {
+        for (int r = 0; r < rows; ++r) {
+            if (r + 1 < rows)
+                prefetch_read(fb + ((size_t)(sy + r + 1) * fb_w + sx) * 4);
+            move_row(fb + ((size_t)(dy + r) * fb_w + dx) * 4,
+                     fb + ((size_t)(sy + r) * fb_w + sx) * 4,
+                     (size_t)row_bytes);
+        }
+    }
+}
+
+void core_dirty_reset(CoreDirty *d) { d->valid = 0; }
+
+void core_dirty_add(CoreDirty *d, int fb_w, int fb_h,
+                    int x, int y, int w, int h) {
+    const int cx = std::max(x, 0), cy = std::max(y, 0);
+    const int cw = std::min(w, fb_w - cx), ch = std::min(h, fb_h - cy);
+    if (cw <= 0 || ch <= 0) return;
+    if (!d->valid) {
+        d->x0 = cx; d->y0 = cy; d->x1 = cx + cw; d->y1 = cy + ch;
+        d->valid = 1;
+        return;
+    }
+    d->x0 = std::min(d->x0, cx);
+    d->y0 = std::min(d->y0, cy);
+    d->x1 = std::max(d->x1, cx + cw);
+    d->y1 = std::max(d->y1, cy + ch);
+}
+
+int core_pointer_msg(uint8_t *out, int x, int y, uint8_t buttons) {
+    out[0] = 5; out[1] = buttons;
+    out[2] = (uint8_t)(x >> 8); out[3] = (uint8_t)x;
+    out[4] = (uint8_t)(y >> 8); out[5] = (uint8_t)y;
+    return 6;
+}
+
+int core_key_msg(uint8_t *out, uint32_t keysym, int down) {
+    out[0] = 4; out[1] = down ? 1 : 0; out[2] = 0; out[3] = 0;
+    out[4] = (uint8_t)(keysym >> 24); out[5] = (uint8_t)(keysym >> 16);
+    out[6] = (uint8_t)(keysym >> 8);  out[7] = (uint8_t)keysym;
+    return 8;
+}
+
+int core_type_msgs(uint8_t *out, const uint32_t *keysyms, int count) {
+    int n = 0;
+    for (int i = 0; i < count; ++i) {
+        n += core_key_msg(out + n, keysyms[i], 1);
+        n += core_key_msg(out + n, keysyms[i], 0);
+    }
+    return n;
+}
+
+CoreFPS core_fps_make(void) { CoreFPS f{}; return f; }
+
+void core_fps_push(CoreFPS *f, uint64_t now_ns) {
+    f->ts[f->head] = now_ns;
+    f->head = (f->head + 1) & 127;
+    if (f->count < 128) ++f->count;
+}
+
+double core_fps_value(const CoreFPS *f, uint64_t now_ns) {
+    const uint64_t window = 1000000000ull;  // 1 s
+    int n = 0;
+    for (int i = 0; i < f->count; ++i) {
+        int idx = (f->head - 1 - i) & 127;
+        if (now_ns - f->ts[idx] > window) break;
+        ++n;
+    }
+    return (double)n;
+}
+
+struct CoreRing {
+    uint8_t *buf;
+    size_t cap;
+    size_t head;  // read pos
+    size_t tail;  // write pos
+    size_t size;
+};
+
+CoreRing *core_ring_create(size_t capacity) {
+    auto *r = new CoreRing;
+    r->buf = new uint8_t[capacity];
+    r->cap = capacity;
+    r->head = r->tail = r->size = 0;
+    return r;
+}
+
+void core_ring_destroy(CoreRing *r) {
+    if (!r) return;
+    delete[] r->buf;
+    delete r;
+}
+
+void core_ring_write(CoreRing *r, const uint8_t *data, size_t len) {
+    if (len >= r->cap) {  // keep only the newest capacity bytes
+        data += len - r->cap;
+        len = r->cap;
+        r->head = r->tail = 0;
+        r->size = 0;
+    }
+    size_t first = std::min(len, r->cap - r->tail);
+    std::memcpy(r->buf + r->tail, data, first);
+    if (len > first) std::memcpy(r->buf, data + first, len - first);
+    r->tail = (r->tail + len) % r->cap;
+    r->size = std::min(r->cap, r->size + len);
+    if (r->size == r->cap) r->head = r->tail;  // oldest overwritten
+}
+
+size_t core_ring_drain(CoreRing *r, uint8_t *out, size_t cap) {
+    size_t n = std::min(cap, r->size);
+    size_t first = std::min(n, r->cap - r->head);
+    std::memcpy(out, r->buf + r->head, first);
+    if (n > first) std::memcpy(out + first, r->buf, n - first);
+    r->head = (r->head + n) % r->cap;
+    r->size -= n;
+    return n;
+}
+
+size_t core_ring_pending(const CoreRing *r) { return r->size; }
+
+uint64_t core_now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+}  // extern "C"
+
+// ---- Assembly-supercharged extras --------------------------------------
+// Declared in core.h via the same C ABI; kept here so the header
+// stays the single surface Swift sees. (Declarations appended to
+// core.h by the build; see docs/BOOST.md "Ассемблер".)
+extern "C" {
+
+// CRC32C (Castagnoli) with the ARM crc32 instructions: one
+// instruction per 8 bytes, no table, no NEON setup. Used for
+// snapshot/capsule integrity checks. No intrinsic-free C loop
+// comes close; __crc32cd intrinsic exists but the asm form
+// avoids header/feature-test friction in the Xcode build.
+uint32_t core_crc32c(const uint8_t *data, size_t len, uint32_t crc) {
+#if defined(__aarch64__)
+    uint32_t c = crc;
+    while (len >= 8) {
+        uint64_t v;
+        std::memcpy(&v, data, 8);
+        __asm__("crc32cx %w0, %w0, %x1" : "+r"(c) : "r"(v));
+        data += 8; len -= 8;
+    }
+    while (len--) {
+        __asm__("crc32cb %w0, %w0, %w1" : "+r"(c) : "r"((uint32_t)*data++));
+    }
+    return c;
+#else
+    // Host-test fallback: table-free bitwise CRC32C.
+    uint32_t c = crc;
+    for (size_t i = 0; i < len; ++i) {
+        c ^= data[i];
+        for (int k = 0; k < 8; ++k)
+            c = (c >> 1) ^ (0x82F63B78u & (uint32_t)-(int32_t)(c & 1));
+    }
+    return c;
+#endif
+}
+
+// Population count of a dirty-tile bitmask via NEON cnt + addv:
+// counts set tiles in a 64-bit mask in 3 instructions. Used to
+// decide partial vs full texture upload by dirty-tile ratio.
+int core_popcount64(uint64_t mask) {
+#if CORE_NEON
+    uint8x8_t v = vcreate_u8(mask);
+    uint8x8_t c = vcnt_u8(v);
+    return (int)vaddv_u8(c);
+#else
+    return __builtin_popcountll(mask);
+#endif
+}
+
+// Mark dirty tiles: fb split into 64x64 tiles, one bit per tile
+// in a caller mask array (row-major, tiles_x per row). Returns
+// number of newly dirtied tiles. Tile granularity is the combo:
+// union-rect uploads waste bytes on diagonal changes, per-tile
+// uploads waste calls on full-screen changes; the caller picks
+// by popcount ratio.
+int core_dirty_tiles(uint64_t *mask, int tiles_x, int fb_w, int fb_h,
+                     int x, int y, int w, int h) {
+    const int cx = std::max(x, 0), cy = std::max(y, 0);
+    const int cw = std::min(w, fb_w - cx), ch = std::min(h, fb_h - cy);
+    if (cw <= 0 || ch <= 0) return 0;
+    const int tx0 = cx >> 6, ty0 = cy >> 6;
+    const int tx1 = (cx + cw - 1) >> 6, ty1 = (cy + ch - 1) >> 6;
+    int added = 0;
+    for (int ty = ty0; ty <= ty1; ++ty) {
+        for (int tx = tx0; tx <= tx1; ++tx) {
+            int idx = ty * tiles_x + tx;
+            uint64_t bit = 1ull << (idx & 63);
+            uint64_t &word = mask[idx >> 6];
+            if (!(word & bit)) { word |= bit; ++added; }
+        }
+    }
+    return added;
+}
+
+int core_dirty_tile_count(const uint64_t *mask, int words) {
+    int n = 0;
+    for (int i = 0; i < words; ++i) n += core_popcount64(mask[i]);
+    return n;
+}
+
+// Merge dirty tiles into upload rectangles. Per tile row, adjacent
+// dirty tiles form one horizontal run; a run identical in x/w to a
+// run ending exactly one row above extends that rectangle downward
+// instead of starting a new one. A full-screen change therefore
+// collapses to a single rectangle (one replace call, same as the
+// union), while diagonal changes stay a few small rectangles.
+int core_dirty_runs(const uint64_t *mask, int tiles_x, int tiles_y,
+                    int fb_w, int fb_h, CoreRect *out, int out_cap) {
+    if (!mask || !out || tiles_x <= 0 || tiles_y <= 0) return -1;
+    int count = 0;
+    int prev_start = 0, prev_count = 0;  // rects ending at previous row
+    for (int ty = 0; ty < tiles_y; ++ty) {
+        const int y = ty << 6;
+        const int rh = std::min(64, fb_h - y);
+        if (rh <= 0) break;
+        int row_start = count, row_count = 0;
+        int tx = 0;
+        while (tx < tiles_x) {
+            int idx = ty * tiles_x + tx;
+            if (!(mask[idx >> 6] & (1ull << (idx & 63)))) { ++tx; continue; }
+            int tx0 = tx;
+            while (tx < tiles_x) {
+                int i2 = ty * tiles_x + tx;
+                if (!(mask[i2 >> 6] & (1ull << (i2 & 63)))) break;
+                ++tx;
+            }
+            const int x = tx0 << 6;
+            const int rw = std::min((tx - tx0) << 6, fb_w - x);
+            if (rw <= 0) continue;
+            // Vertical merge with an identical run from the row above.
+            bool merged = false;
+            for (int i = prev_start; i < prev_start + prev_count; ++i) {
+                if (out[i].x == x && out[i].w == rw &&
+                    out[i].y + out[i].h == y) {
+                    out[i].h += rh;
+                    merged = true;
+                    break;
+                }
+            }
+            if (merged) continue;
+            if (count >= out_cap) return -1;
+            out[count++] = CoreRect{x, y, rw, rh};
+            ++row_count;
+        }
+        // Rects that can still grow are this row's new ones plus
+        // merged ones from above; merged ones sit before row_start,
+        // so scan from prev_start. Extended rects keep y+h == next
+        // row top; stale ones fail that check and never re-merge.
+        prev_count = (row_start - prev_start) + row_count;
+        // prev_start stays: merged rects keep their slots.
+        (void)row_start;
+    }
+    return count;
+}
+
+// Pick the cheapest upload by bytes. Each extra texture.replace
+// call is charged 16384 px (64 KB) of equivalent copy work — a
+// deliberately conservative price for a driver call, so tiles win
+// only when they save real bytes (diagonal changes), never for a
+// few percent. Full frame wins ties against a near-full union:
+// same bytes, and it also heals any missed dirty bookkeeping.
+int core_choose_upload(int64_t union_px, int64_t tile_px, int runs,
+                       int64_t full_px) {
+    if (full_px <= 0 || (union_px <= 0 && tile_px <= 0)) return 0;
+    const int64_t kCallPx = 16384;
+    int64_t best = full_px;
+    int plan = 3;
+    if (union_px > 0 && union_px + kCallPx < best) {
+        best = union_px + kCallPx;
+        plan = 1;
+    }
+    if (tile_px > 0 && runs > 0 &&
+        tile_px + (int64_t)runs * kCallPx < best) {
+        plan = 2;
+    }
+    return plan;
+}
+
+}  // extern "C"

@@ -55,7 +55,12 @@ cd UTM
 git checkout -- scripts/build_dependencies.sh
 
 python3 - <<'PYEOF'
-import pathlib, sys
+import os, pathlib, sys
+# GPU plan (docs/GPU.md): ALPINE_GPU_ENGINE=1 keeps the virglrenderer /
+# epoxy / ANGLE(webkit) / Vulkan loader / MoltenVK stack that the
+# minimal build cuts, and enables QEMU OpenGL+virglrenderer.
+# Default (unset) is byte-identical to the minimal software engine.
+GPU = os.environ.get("ALPINE_GPU_ENGINE") == "1"
 
 p = pathlib.Path("scripts/build_dependencies.sh")
 s = p.read_text()
@@ -77,6 +82,14 @@ for line in [
     sub(line, "")
 
 # --- download_all: only what the minimal build compiles ---
+GPU_KEEP = {
+    '    clone $WEBKIT_REPO $WEBKIT_COMMIT "$WEBKIT_SUBDIRS"\n',
+    "    clone $EPOXY_REPO $EPOXY_COMMIT\n",
+    "    clone $VULKAN_LOADER_REPO $VULKAN_LOADER_COMMIT\n",
+    "    clone $VIRGLRENDERER_REPO $VIRGLRENDERER_COMMIT\n",
+    "    clone $MOLTENVK_REPO $MOLTENVK_COMMIT\n",
+    "    clone_moltenvk_dependences $MOLTENVK_REPO\n",
+}
 for line in [
     "    download $GPG_ERROR_SRC\n",
     "    download $GCRYPT_SRC\n",
@@ -107,6 +120,8 @@ for line in [
     "    clone $DXMT_REPO $DXMT_COMMIT\n",
     "    clone $D3DMETAL_REPO $D3DMETAL_COMMIT\n",
 ]:
+    if GPU and line in GPU_KEEP:
+        continue
     sub(line, "")
 
 # --- build_qemu_dependencies: minimal dependency set ---
@@ -130,7 +145,8 @@ s = s.replace(old_deps, new_deps)
 
 # --- final build sequence: no spice client, no Vulkan/D3D drivers ---
 sub("build_spice_client\n", "")
-sub("build_vulkan_drivers\n", "")
+if not GPU:
+    sub("build_vulkan_drivers\n", "")
 sub("build_d3d_drivers\n", "")
 
 # --- QEMU configure: one target, VNC graphics, TCG JIT, everything else off ---
@@ -139,7 +155,7 @@ sub(
     'QEMU_PLATFORM_BUILD_FLAGS="--enable-shared-lib --target-list=aarch64-softmmu '
     '--enable-vnc --enable-vnc-jpeg --enable-slirp --disable-slirp-smbd '
     '--enable-ucontext --with-coroutine=libucontext '
-    '--disable-spice --disable-virglrenderer --disable-opengl --disable-gtk '
+    '--disable-spice ' + ('--enable-virglrenderer --enable-opengl ' if GPU else '--disable-virglrenderer --disable-opengl ') + '--disable-gtk '
     '--disable-sdl --disable-cocoa --disable-curses --disable-vte '
     '--disable-docs --disable-guest-agent --disable-tools --disable-capstone '
     '--disable-plugins --disable-xen --disable-kvm --disable-hvf '
@@ -217,7 +233,7 @@ for fw in "$FRAMEWORKS_DIR"/*.framework; do
   rm -rf "$fw/Headers" "$fw/Modules" "$fw/PrivateHeaders"
 done
 
-echo "source-$UTM_TAG" > "$FRAMEWORKS_DIR/.utm-version"
+if [ "${ALPINE_GPU_ENGINE:-0}" = "1" ]; then echo "source-gpu-$UTM_TAG" > "$FRAMEWORKS_DIR/.utm-version"; else echo "source-$UTM_TAG" > "$FRAMEWORKS_DIR/.utm-version"; fi
 echo "Engine frameworks:"
 du -sh "$FRAMEWORKS_DIR"/* | sort -h
 echo "Total:"

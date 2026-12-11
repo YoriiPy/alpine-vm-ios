@@ -1,0 +1,378 @@
+import SwiftUI
+import AVKit
+import AVFoundation
+import UniformTypeIdentifiers
+import UIKit
+
+/// STEAL (Infuse/VLC): host media library. Video and music that
+/// arrive through the Inbox (or the Media folder, visible in the
+/// Files app) play natively on iOS with hardware decoding, PiP
+/// and background audio — instead of software-rendering every
+/// frame inside the emulated guest, which would burn JIT cycles
+/// and heat for zero benefit. The guest stores and produces
+/// files; the host plays them. Continue-watching positions and
+/// playback speed are remembered per file.
+@MainActor
+final class MediaStore: ObservableObject {
+    struct Item: Identifiable {
+        var id: String { url.path }
+        let url: URL
+        let size: Int64
+        let isVideo: Bool
+        var name: String { url.deletingPathExtension().lastPathComponent }
+        var sizeText: String {
+            ByteCountFormatter.string(fromByteCount: size, countStyle: .file)
+        }
+    }
+
+    @Published private(set) var items: [Item] = []
+    private let positionsKey = "mediaPositions"
+    private(set) var positions: [String: Double] = [:]
+
+    private static let videoExts: Set<String> = ["mp4", "mov", "m4v"]
+    private static let audioExts: Set<String> = ["mp3", "m4a", "aac", "wav", "flac", "aiff"]
+
+    var mediaFolder: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Media", isDirectory: true)
+    }
+    private var inboxFolder: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Inbox", isDirectory: true)
+    }
+
+    init() {
+        positions = UserDefaults.standard.dictionary(forKey: positionsKey)
+            as? [String: Double] ?? [:]
+        reload()
+    }
+
+    func reload() {
+        let fm = FileManager.default
+        try? fm.createDirectory(at: mediaFolder, withIntermediateDirectories: true)
+        var found: [Item] = []
+        for folder in [mediaFolder, inboxFolder] {
+            guard let walker = fm.enumerator(
+                at: folder, includingPropertiesForKeys: [.fileSizeKey],
+                options: [.skipsHiddenFiles]) else { continue }
+            for case let url as URL in walker {
+                let ext = url.pathExtension.lowercased()
+                let isVideo = Self.videoExts.contains(ext)
+                guard isVideo || Self.audioExts.contains(ext) else { continue }
+                let size = (try? url.resourceValues(
+                    forKeys: [.fileSizeKey]).fileSize) ?? 0
+                found.append(Item(url: url, size: Int64(size), isVideo: isVideo))
+            }
+        }
+        items = found.sorted {
+            $0.name.localizedStandardCompare($1.name) == .orderedAscending
+        }
+    }
+
+    func importFile(from src: URL) {
+        let fm = FileManager.default
+        let scoped = src.startAccessingSecurityScopedResource()
+        defer { if scoped { src.stopAccessingSecurityScopedResource() } }
+        var dest = mediaFolder.appendingPathComponent(src.lastPathComponent)
+        var n = 1
+        while fm.fileExists(atPath: dest.path) {
+            let base = src.deletingPathExtension().lastPathComponent
+            let ext = src.pathExtension
+            dest = mediaFolder.appendingPathComponent(
+                ext.isEmpty ? "\(base) \(n)" : "\(base) \(n).\(ext)")
+            n += 1
+        }
+        try? fm.copyItem(at: src, to: dest)
+        reload()
+    }
+
+    func delete(_ item: Item) {
+        try? FileManager.default.removeItem(at: item.url)
+        positions[item.url.path] = nil
+        savePositions()
+        reload()
+    }
+
+    func position(for item: Item) -> Double {
+        positions[item.url.path] ?? 0
+    }
+
+    func savePosition(_ seconds: Double, for url: URL, duration: Double) {
+        // Finished (or barely started) = no resume point.
+        if seconds < 5 || (duration > 0 && seconds > duration - 10) {
+            positions[url.path] = nil
+        } else {
+            positions[url.path] = seconds
+        }
+        savePositions()
+    }
+
+    private func savePositions() {
+        UserDefaults.standard.set(positions, forKey: positionsKey)
+    }
+}
+
+/// Player model: one AVPlayer, resume position, per-session speed,
+/// position saved every 5 s and on stop. Audio session is
+/// .playback so PiP/background audio keep working with the
+/// `audio` background mode declared in project.yml.
+@MainActor
+final class MediaPlayerModel: ObservableObject {
+    @Published private(set) var player: AVPlayer?
+    @Published private(set) var current: MediaStore.Item?
+    @Published var speed: Float = 1.0
+    private var timeObserver: Any?
+    private weak var store: MediaStore?
+
+    func play(_ item: MediaStore.Item, store: MediaStore) {
+        stop(save: true)
+        self.store = store
+        current = item
+        try? AVAudioSession.sharedInstance().setCategory(
+            .playback, mode: item.isVideo ? .moviePlayback : .default)
+        try? AVAudioSession.sharedInstance().setActive(true)
+        let avPlayer = AVPlayer(url: item.url)
+        player = avPlayer
+        let resume = store.position(for: item)
+        if resume > 5 {
+            avPlayer.seek(to: CMTime(seconds: resume, preferredTimescale: 600))
+        }
+        avPlayer.rate = speed
+        timeObserver = avPlayer.addPeriodicTimeObserver(
+            forInterval: CMTime(seconds: 5, preferredTimescale: 600),
+            queue: .main) { [weak self] time in
+            Task { @MainActor in self?.save(at: time.seconds) }
+        }
+    }
+
+    func setSpeed(_ value: Float) {
+        speed = value
+        if let player, player.timeControlStatus == .playing {
+            player.rate = value
+        }
+    }
+
+    func stop(save: Bool) {
+        if let player {
+            if save { save(at: player.currentTime().seconds) }
+            if let timeObserver {
+                player.removeTimeObserver(timeObserver)
+                self.timeObserver = nil
+            }
+            player.pause()
+        }
+        player = nil
+        current = nil
+    }
+
+    private func save(at seconds: Double) {
+        guard let current, let store, let player else { return }
+        let duration = player.currentItem?.duration.seconds ?? 0
+        store.savePosition(seconds, for: current.url,
+                           duration: duration.isFinite ? duration : 0)
+    }
+}
+
+/// AVPlayerViewController gives native controls, PiP and
+/// auto-PiP when leaving the app — no custom player chrome.
+struct PlayerControllerView: UIViewControllerRepresentable {
+    let player: AVPlayer
+
+    func makeUIViewController(context: Context) -> AVPlayerViewController {
+        let vc = AVPlayerViewController()
+        vc.player = player
+        vc.allowsPictureInPicturePlayback = true
+        vc.canStartPictureInPictureAutomaticallyFromInline = true
+        return vc
+    }
+
+    func updateUIViewController(_ vc: AVPlayerViewController, context: Context) {
+        if vc.player !== player { vc.player = player }
+    }
+}
+
+struct MediaLibraryView: View {
+    @Environment(\.dismiss) private var dismiss
+    @StateObject private var store = MediaStore()
+    @StateObject private var model = MediaPlayerModel()
+    @State private var showImporter = false
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if let player = model.player, let current = model.current {
+                    playerPane(player: player, current: current)
+                } else if store.items.isEmpty {
+                    emptyState
+                } else {
+                    list
+                }
+            }
+            .navigationTitle("Медиатека")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Готово") {
+                        model.stop(save: true)
+                        dismiss()
+                    }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        showImporter = true
+                    } label: {
+                        Label("Импорт", systemImage: "plus")
+                    }
+                }
+            }
+            .fileImporter(isPresented: $showImporter,
+                          allowedContentTypes: [.movie, .video, .audio],
+                          allowsMultipleSelection: true) { result in
+                if case .success(let urls) = result {
+                    urls.forEach { store.importFile(from: $0) }
+                }
+            }
+            .onAppear { store.reload() }
+        }
+    }
+
+    private var emptyState: some View {
+        VStack(spacing: 12) {
+            Image(systemName: "film.stack")
+                .font(.system(size: 44))
+                .foregroundStyle(.secondary)
+            Text("Пока пусто")
+                .font(.headline)
+            Text("Импортируй видео или музыку кнопкой «+», положи файлы в папку Media через «Файлы» — или пришли их в Инбокс. Играет сам iPhone с аппаратным декодированием, Linux не греется.")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 24)
+        }
+    }
+
+    private var list: some View {
+        List {
+            ForEach(store.items) { item in
+                Button {
+                    model.play(item, store: store)
+                } label: {
+                    MediaRow(item: item, resume: store.position(for: item))
+                }
+                .buttonStyle(.plain)
+                .swipeActions {
+                    Button(role: .destructive) {
+                        store.delete(item)
+                    } label: {
+                        Label("Удалить", systemImage: "trash")
+                    }
+                }
+            }
+        }
+    }
+
+    private func playerPane(player: AVPlayer,
+                            current: MediaStore.Item) -> some View {
+        VStack(spacing: 0) {
+            PlayerControllerView(player: player)
+                .frame(maxHeight: .infinity)
+                .background(Color.black)
+            HStack(spacing: 8) {
+                Button {
+                    model.stop(save: true)
+                    store.reload()
+                } label: {
+                    Label("К списку", systemImage: "chevron.left")
+                }
+                .buttonStyle(.bordered)
+                Spacer()
+                ForEach([Float(0.5), 1.0, 1.5, 2.0], id: \.self) { value in
+                    Button(value == 1.0 ? "1×" : "\(value)×") {
+                        model.setSpeed(value)
+                    }
+                    .font(.footnote.monospaced())
+                    .buttonStyle(.bordered)
+                    .tint(model.speed == value ? .accentColor : .secondary)
+                }
+            }
+            .padding(10)
+            Text(current.name)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .padding(.bottom, 8)
+        }
+    }
+}
+
+private struct MediaRow: View {
+    let item: MediaStore.Item
+    let resume: Double
+    @State private var thumbnail: UIImage?
+    @State private var durationText = ""
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Group {
+                if let thumbnail {
+                    Image(uiImage: thumbnail)
+                        .resizable()
+                        .scaledToFill()
+                } else {
+                    Image(systemName: item.isVideo ? "film" : "music.note")
+                        .font(.title3)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .frame(width: 72, height: 44)
+            .background(Color.secondary.opacity(0.15))
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(item.name)
+                    .lineLimit(2)
+                Text(detailText)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                if resume > 5 {
+                    Text("Продолжить с \(timeText(resume))")
+                        .font(.footnote)
+                        .foregroundStyle(.tint)
+                }
+            }
+            Spacer()
+            Image(systemName: "play.circle.fill")
+                .font(.title2)
+                .foregroundStyle(.tint)
+        }
+        .task { await loadMeta() }
+    }
+
+    private var detailText: String {
+        durationText.isEmpty ? item.sizeText : "\(durationText) · \(item.sizeText)"
+    }
+
+    private func timeText(_ seconds: Double) -> String {
+        let total = Int(seconds)
+        return String(format: "%d:%02d", total / 60, total % 60)
+    }
+
+    private func loadMeta() async {
+        let asset = AVURLAsset(url: item.url)
+        if let duration = try? await asset.load(.duration),
+           duration.seconds.isFinite, duration.seconds > 0 {
+            durationText = timeText(duration.seconds)
+        }
+        guard item.isVideo, thumbnail == nil else { return }
+        let url = item.url
+        thumbnail = await Task.detached(priority: .utility) {
+            let generator = AVAssetImageGenerator(asset: AVURLAsset(url: url))
+            generator.appliesPreferredTrackTransform = true
+            generator.maximumSize = CGSize(width: 216, height: 132)
+            let time = CMTime(seconds: 1, preferredTimescale: 600)
+            guard let cg = try? generator.copyCGImage(at: time, actualTime: nil)
+            else { return nil }
+            return UIImage(cgImage: cg)
+        }.value
+    }
+}

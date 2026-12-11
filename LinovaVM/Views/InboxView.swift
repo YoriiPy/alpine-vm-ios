@@ -1,0 +1,147 @@
+import SwiftUI
+import UniformTypeIdentifiers
+
+/// Saved Messages-style inbox: import from Files, send into the
+/// guest in one tap, share back out to iOS.
+struct InboxView: View {
+    @EnvironmentObject var vm: VMController
+    @Environment(\.dismiss) var dismiss
+    @StateObject private var inbox = InboxStore()
+    @State private var showImporter = false
+    @State private var showHistory = false
+    @State private var notice = ""
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if inbox.items.isEmpty {
+                    Text("Пусто. Импортируй файл из «Файлов» или положи его в папку Inbox приложения — он появится здесь.")
+                        .foregroundStyle(.secondary)
+                }
+                ForEach(inbox.items) { item in
+                    HStack {
+                        VStack(alignment: .leading) {
+                            Text(item.name)
+                            Text(item.sizeText)
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button("В Linux") { send(item) }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(vm.state != .running)
+                        ShareLink(item: item.url) {
+                            Image(systemName: "square.and.arrow.up")
+                        }
+                    }
+                    .swipeActions {
+                        Button(role: .destructive) { inbox.delete(item) } label: {
+                            Label("Удалить", systemImage: "trash")
+                        }
+                    }
+                }
+                if !notice.isEmpty {
+                    Text(notice).font(.footnote).foregroundStyle(.secondary)
+                }
+                Section {
+                    Text("История файлов: каждая версия до 10 МБ сохраняется автоматически (до 20 на файл), удаление и откат обратимы — кнопка часов сверху.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                    Text("Файлы до 2 МБ уходят в гостя через консоль в ~/Inbox без сети и SSH. Больше — через SCP после установки SSH-пресета.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .navigationTitle("Инбокс")
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Импорт") { showImporter = true }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Готово") { dismiss() }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button { showHistory = true } label: {
+                        Image(systemName: "clock.arrow.circlepath")
+                    }
+                    .accessibilityLabel("История файлов")
+                }
+            }
+            .fileImporter(isPresented: $showImporter,
+                          allowedContentTypes: [.item],
+                          allowsMultipleSelection: true) { result in
+                if case .success(let urls) = result {
+                    urls.forEach { inbox.importFile(from: $0) }
+                }
+            }
+            .onAppear { inbox.reload() }
+            .sheet(isPresented: $showHistory) {
+                LocalHistoryView(inbox: inbox)
+            }
+        }
+    }
+
+    private func send(_ item: Item) {
+        guard let lines = inbox.guestTransferLines(for: item) else {
+            notice = "Файл больше 2 МБ — передай через SCP: scp -P \(vm.config.sshPort) файл root@localhost:/root/Inbox/"
+            return
+        }
+        vm.sendLines(lines)
+        notice = "Отправляю «\(item.name)» в ~/Inbox гостя…"
+        dismiss()
+    }
+}
+
+/// Local History sheet: every revision of every inbox file,
+/// newest first, one tap to restore (restore itself is undoable).
+struct LocalHistoryView: View {
+    @ObservedObject var inbox: InboxStore
+    @Environment(\.dismiss) var dismiss
+    @State private var restored = ""
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if inbox.history.revisions.isEmpty {
+                    Text("Пока пусто. Версии появятся сами, когда файлы в инбоксе появятся или изменятся.")
+                        .foregroundStyle(.secondary)
+                }
+                ForEach(inbox.history.revisions) { revision in
+                    HStack {
+                        VStack(alignment: .leading) {
+                            Text(revision.originalName)
+                            Text("\(revision.date.formatted(date: .abbreviated, time: .shortened)) · \(revision.sizeText)")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button("Откатить") {
+                            inbox.restore(revision)
+                            restored = revision.originalName
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                    .swipeActions {
+                        Button(role: .destructive) {
+                            inbox.history.delete(revision)
+                        } label: {
+                            Label("Удалить версию", systemImage: "trash")
+                        }
+                    }
+                }
+                if !restored.isEmpty {
+                    Text("«\(restored)» откачен. Предыдущее состояние тоже сохранено в истории.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .navigationTitle("История файлов")
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Готово") { dismiss() }
+                }
+            }
+            .onAppear { inbox.history.reload() }
+        }
+    }
+}

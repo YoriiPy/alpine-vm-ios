@@ -1,0 +1,81 @@
+import Foundation
+import Darwin
+
+/// Stability pack: preflight checks, crash journal, safe mode.
+/// Everything here is cheap and local — no network, no guest
+/// cooperation needed, so it works exactly when things are broken.
+enum Stability {
+    static var journalURL: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory,
+                                            in: .userDomainMask)[0]
+        try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+        return base.appendingPathComponent("crash-journal.log")
+    }
+
+    /// Append one timestamped line; journal is capped so a crash
+    /// loop cannot fill the disk it is supposed to protect.
+    static func journal(_ event: String) {
+        let line = "\(ISO8601DateFormatter().string(from: Date())) \(event)\n"
+        let url = journalURL
+        if let fh = try? FileHandle(forWritingTo: url) {
+            defer { try? fh.close() }
+            let size = (try? fh.seekToEnd()) ?? 0
+            if size > 256 * 1024 {
+                try? fh.truncate(atOffset: 0)
+                try? fh.seek(toOffset: 0)
+            }
+            try? fh.write(contentsOf: Data(line.utf8))
+        } else {
+            try? line.write(to: url, atomically: true, encoding: .utf8)
+        }
+    }
+
+    static func journalText() -> String {
+        (try? String(contentsOf: journalURL, encoding: .utf8)) ?? "Журнал пуст"
+    }
+
+    /// Free bytes on the volume holding app data.
+    static func freeBytes() -> Int64 {
+        let url = FileManager.default.urls(for: .documentDirectory,
+                                           in: .userDomainMask)[0]
+        let values = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+        return values?.volumeAvailableCapacityForImportantUsage ?? Int64.max
+    }
+
+    /// Preflight before engine start. Returns a user-facing
+    /// problem, or nil when safe to boot. Checks: free space
+    /// (disk growth + snapshots), disk file sanity (exists or
+    /// will be created sparse; a truncated/odd file is flagged),
+    /// guest RAM vs actually available memory.
+    static func preflight(config: VMConfig, disk: URL) -> String? {
+        let free = freeBytes()
+        if free < 500 * 1024 * 1024 {
+            return "Мало свободного места: \(free / 1024 / 1024) МБ. Освободи хотя бы 500 МБ — диск и снапшоты не должны переполнить iPhone."
+        }
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: disk.path),
+           let size = attrs[.size] as? Int64, size > 0, size % 512 != 0 {
+            journal("disk odd size \(size)")
+            return "Файл диска повреждён (размер \(size) байт). Откатись на снапшот или включи безопасный режим и проверь диск из гостя."
+        }
+        let availableMB = Int(os_proc_available_memory() / 1024 / 1024)
+        if availableMB > 0 && config.memoryMB + config.effectiveTBSizeMB > availableMB {
+            return "Памяти может не хватить: гостю \(config.memoryMB) МБ + JIT-кэш \(config.effectiveTBSizeMB) МБ, доступно около \(availableMB) МБ. Уменьши память профиля или включи безопасный режим."
+        }
+        return nil
+    }
+
+    /// Safe mode launch config: minimal everything, software
+    /// graphics forced, so a broken profile/GPU experiment can
+    /// always boot to a terminal and be fixed from inside.
+    static func safeModeConfig(_ config: VMConfig) -> VMConfig {
+        var c = config
+        c.cpuCores = 1
+        c.memoryMB = 512
+        c.graphicsMode = .software
+        c.displayOverrideWidth = 854
+        c.displayOverrideHeight = 480
+        c.cpuOverride = 1
+        c.jitCacheOverrideMB = 128
+        return c
+    }
+}

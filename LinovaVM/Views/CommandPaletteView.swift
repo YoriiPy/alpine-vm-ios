@@ -1,0 +1,107 @@
+import SwiftUI
+
+/// STEAL (IDE): command palette, adapted from VS Code / Raycast.
+/// One searchable list for everything the app can do — start,
+/// pause, snapshot, presets, profiles, guest commands — instead
+/// of hunting through settings and quick-command chips.
+struct CommandPaletteView: View {
+    @EnvironmentObject var vm: VMController
+    @Environment(\.dismiss) var dismiss
+    @State private var query = ""
+
+    private struct Item: Identifiable {
+        let id = UUID()
+        let title: String
+        let hint: String
+        let icon: String
+        let enabled: Bool
+        let run: () -> Void
+    }
+
+    var body: some View {
+        NavigationStack {
+            List(filtered) { item in
+                Button {
+                    item.run()
+                    dismiss()
+                } label: {
+                    HStack {
+                        Image(systemName: item.icon)
+                            .frame(width: 28)
+                        VStack(alignment: .leading) {
+                            Text(item.title).foregroundStyle(.primary)
+                            Text(item.hint)
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                .disabled(!item.enabled)
+            }
+            .searchable(text: $query, prompt: "Команда, пресет, профиль…")
+            .navigationTitle("Команды")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Закрыть") { dismiss() }
+                }
+            }
+        }
+    }
+
+    private var filtered: [Item] {
+        let all = items
+        guard !query.isEmpty else { return all }
+        return all.filter {
+            $0.title.localizedCaseInsensitiveContains(query)
+                || $0.hint.localizedCaseInsensitiveContains(query)
+        }
+    }
+
+    private var items: [Item] {
+        var list: [Item] = [
+            Item(title: "Запустить Linux", hint: "старт VM", icon: "play.fill",
+                 enabled: vm.state == .stopped || vm.state == .error) {
+                Task { await vm.start() }
+            },
+            Item(title: "Выключить Linux", hint: "мягкое выключение гостя", icon: "power",
+                 enabled: vm.state == .running) { vm.stop() },
+            Item(title: "Пауза", hint: "заморозить гостя (QMP)", icon: "pause.fill",
+                 enabled: vm.state == .running) { vm.pause() },
+            Item(title: "Продолжить", hint: "снять с паузы", icon: "playpause.fill",
+                 enabled: vm.state == .running) { vm.resume() },
+            Item(title: "Первая установка XFCE", hint: "рабочий стол + сохранение на диск",
+                 icon: "wand.and.stars", enabled: vm.state == .running) {
+                vm.runFirstSetup()
+            },
+            Item(title: "Снапшот диска", hint: "APFS-клон, VM должна быть выключена",
+                 icon: "camera.fill", enabled: vm.state == .stopped) {
+                Task { await vm.makeSnapshot() }
+            },
+            Item(title: "Вставить из буфера", hint: "iOS clipboard → Linux",
+                 icon: "doc.on.clipboard", enabled: vm.state == .running) {
+                vm.vnc.sendClipboard()
+            },
+        ]
+        for preset in Preset.allCases {
+            list.append(Item(title: "Пресет: \(preset.rawValue)", hint: preset.hint,
+                             icon: "shippingbox.fill",
+                             enabled: vm.state == .running) {
+                vm.installPreset(preset)
+            })
+        }
+        for profile in Profile.onboardingCases {
+            list.append(Item(title: "Профиль: \(profile.rawValue)", hint: profile.hint,
+                             icon: "slider.horizontal.3", enabled: true) {
+                vm.config.apply(profile)
+            })
+        }
+        for cmd in ["apk update", "df -h", "free -m", "htop", "poweroff"] {
+            list.append(Item(title: cmd, hint: "команда в госте", icon: "terminal.fill",
+                             enabled: vm.state == .running) {
+                vm.send(cmd)
+            })
+        }
+        return list
+    }
+}

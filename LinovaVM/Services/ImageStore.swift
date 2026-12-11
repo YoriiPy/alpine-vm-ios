@@ -1,0 +1,371 @@
+import Foundation
+import CryptoKit
+
+/// One downloadable Alpine image pack in the built-in store
+/// (FEATURES top-5 no-name idea: готовые образы с возобновляемой
+/// загрузкой и sha256). Every pack is the official Alpine aarch64
+/// netboot trio for the virt kernel flavour:
+/// - vmlinuz-virt + initramfs-virt: direct kernel boot, diskless.
+/// - modloop-virt: full kernel module squashfs, attached read-only
+///   as /dev/vdb (initramfs alone has no ext4, no sound, ...).
+struct ImagePack: Identifiable, Hashable, Sendable {
+    let id: String
+    let title: String
+    /// Path segment under .../alpine/<channel>/releases/aarch64/netboot
+    let channel: String
+    let detail: String
+    let approxMB: Int
+    let badge: String
+}
+
+/// Downloads and verifies Alpine image packs, stores them in
+/// Documents (visible in the Files app). The default pack keeps the
+/// historic flat layout in Documents root so existing installs and
+/// disks keep working; other packs live in Documents/Images/<id>/.
+/// Integrity: each file must clear a minimum size (a truncated or
+/// HTML error page never boots) and its SHA-256 is recorded in a
+/// manifest at download time; «Проверить» re-hashes and compares.
+/// Downloads resume once from URLSession resume data and fall back
+/// to a public mirror if the CDN fails.
+actor ImageStore {
+    static let alpineVersion = "3.21"
+    static let catalog: [ImagePack] = [
+        ImagePack(id: "alpine-321", title: "Alpine 3.21",
+                  channel: "v3.21",
+                  detail: "Проверенная версия проекта, XFCE ставится пресетом",
+                  approxMB: 35, badge: "стабильная"),
+        ImagePack(id: "alpine-stable", title: "Alpine latest-stable",
+                  channel: "latest-stable",
+                  detail: "Свежий стабильный релиз Alpine, ядро и пакеты новее",
+                  approxMB: 37, badge: "новая"),
+        ImagePack(id: "alpine-edge", title: "Alpine edge",
+                  channel: "edge",
+                  detail: "Разработческая ветка: самое свежее, возможны сюрпризы",
+                  approxMB: 37, badge: "эксперимент"),
+    ]
+    private static let cdn = "https://dl-cdn.alpinelinux.org/alpine"
+    private static let mirror =
+        "https://mirror.math.princeton.edu/pub/alpinelinux"
+    private static let activeKey = "activeImagePack"
+    /// (file name, minimum plausible bytes) — kernel ~9.7 MB,
+    /// initrd ~8.7 MB, modloop ~16.4 MB at 3.21.
+    private static let files: [(name: String, minBytes: Int64)] = [
+        ("vmlinuz-virt", 5_000_000),
+        ("initramfs-virt", 4_000_000),
+        ("modloop-virt", 8_000_000),
+    ]
+
+    private let fm = FileManager.default
+    private(set) var activePackID: String
+
+    init() {
+        let saved = UserDefaults.standard.string(forKey: Self.activeKey)
+        activePackID = Self.catalog.contains { $0.id == saved }
+            ? saved! : Self.catalog[0].id
+    }
+
+    var activePack: ImagePack {
+        Self.catalog.first { $0.id == activePackID } ?? Self.catalog[0]
+    }
+
+    var documents: URL { fm.urls(for: .documentDirectory, in: .userDomainMask)[0] }
+    var diskPath: URL { documents.appendingPathComponent("alpine-disk.img") }
+    var sharedFolder: URL { documents.appendingPathComponent("Shared", isDirectory: true) }
+    var snapshotsFolder: URL { documents.appendingPathComponent("Snapshots", isDirectory: true) }
+    var serialSocket: URL {
+        FileManager.default.temporaryDirectory.appendingPathComponent("alpine-serial.sock")
+    }
+    var qmpSocket: URL {
+        FileManager.default.temporaryDirectory.appendingPathComponent("alpine-qmp.sock")
+    }
+
+    private func folder(for pack: ImagePack) -> URL {
+        // Default pack: historic flat Documents layout (compat).
+        pack.id == Self.catalog[0].id
+            ? documents
+            : documents.appendingPathComponent("Images/\(pack.id)",
+                                               isDirectory: true)
+    }
+
+    var kernelPath: URL { folder(for: activePack).appendingPathComponent("vmlinuz-virt") }
+    var initrdPath: URL { folder(for: activePack).appendingPathComponent("initramfs-virt") }
+    var modloopPath: URL { folder(for: activePack).appendingPathComponent("modloop-virt") }
+
+    private func fileSize(_ url: URL) -> Int64 {
+        let attrs = try? fm.attributesOfItem(atPath: url.path)
+        return (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+    }
+
+    private func isReady(_ pack: ImagePack) -> Bool {
+        let dir = folder(for: pack)
+        return Self.files.allSatisfy {
+            fileSize(dir.appendingPathComponent($0.name)) >= $0.minBytes
+        }
+    }
+
+    var isImageReady: Bool { isReady(activePack) }
+
+    /// Installed packs and their on-disk size, for the store UI.
+    func installedPacks() -> [String: Int64] {
+        var out: [String: Int64] = [:]
+        for pack in Self.catalog where isReady(pack) {
+            let dir = folder(for: pack)
+            out[pack.id] = Self.files.reduce(Int64(0)) {
+                $0 + fileSize(dir.appendingPathComponent($1.name))
+            }
+        }
+        return out
+    }
+
+    func setActivePack(_ id: String) {
+        guard Self.catalog.contains(where: { $0.id == id }) else { return }
+        activePackID = id
+        UserDefaults.standard.set(id, forKey: Self.activeKey)
+    }
+
+    /// Download (or re-download) the active pack. Weights roughly
+    /// by size: kernel 28%, initrd 25%, modloop 47%.
+    func downloadImages(progress: @escaping @Sendable (Double) -> Void) async throws {
+        try await downloadPack(activePack, progress: progress)
+    }
+
+    func downloadPack(_ pack: ImagePack,
+                      progress: @escaping @Sendable (Double) -> Void) async throws {
+        let dir = folder(for: pack)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        let weights = [0.28, 0.25, 0.47]
+        var done = 0.0
+        for (index, file) in Self.files.enumerated() {
+            let dest = dir.appendingPathComponent(file.name)
+            if fileSize(dest) >= file.minBytes {
+                // Already have this file (resume across packs/runs):
+                // do not re-download 35 MB for one missing piece.
+                done += weights[index]
+                progress(done)
+                continue
+            }
+            let base = done
+            let weight = weights[index]
+            try await downloadWithFallback(pack: pack, file: file.name,
+                                           to: dest) {
+                progress(base + $0 * weight)
+            }
+            guard fileSize(dest) >= file.minBytes else {
+                try? fm.removeItem(at: dest)
+                throw ImageStoreError.tooSmall(file.name)
+            }
+            done += weight
+            progress(done)
+        }
+        try writeManifest(pack)
+        progress(1)
+    }
+
+    /// Re-hash the active pack and compare with the manifest saved
+    /// at download time. No manifest (legacy install): record one
+    /// from the current files and report unverified-but-recorded.
+    func verifyActivePack() throws -> Bool {
+        let pack = activePack
+        guard isReady(pack) else { throw ImageStoreError.notInstalled }
+        let manifestURL = folder(for: pack)
+            .appendingPathComponent("image-manifest.json")
+        guard let data = try? Data(contentsOf: manifestURL),
+              let manifest = try? JSONDecoder().decode(Manifest.self,
+                                                       from: data),
+              manifest.packID == pack.id else {
+            try writeManifest(pack)
+            return false
+        }
+        for entry in manifest.files {
+            let url = folder(for: pack).appendingPathComponent(entry.name)
+            guard fileSize(url) == entry.bytes,
+                  try sha256(of: url) == entry.sha256 else {
+                throw ImageStoreError.hashMismatch(entry.name)
+            }
+        }
+        return true
+    }
+
+    func deletePack(_ id: String) throws {
+        guard id != activePackID,
+              let pack = Self.catalog.first(where: { $0.id == id })
+        else { return }
+        let dir = folder(for: pack)
+        if pack.id == Self.catalog[0].id {
+            for file in Self.files {
+                let url = dir.appendingPathComponent(file.name)
+                if fm.fileExists(atPath: url.path) {
+                    try fm.removeItem(at: url)
+                }
+            }
+        } else if fm.fileExists(atPath: dir.path) {
+            try fm.removeItem(at: dir)
+        }
+    }
+
+    func deleteAll() throws {
+        let dir = folder(for: activePack)
+        var urls = Self.files.map { dir.appendingPathComponent($0.name) }
+        urls.append(dir.appendingPathComponent("image-manifest.json"))
+        urls.append(diskPath)
+        for url in urls where fm.fileExists(atPath: url.path) {
+            try fm.removeItem(at: url)
+        }
+    }
+
+    // MARK: - Manifest + hashing
+
+    private struct Manifest: Codable {
+        struct Entry: Codable {
+            let name: String
+            let bytes: Int64
+            let sha256: String
+        }
+        let packID: String
+        let channel: String
+        let downloadedAt: Date
+        let files: [Entry]
+    }
+
+    private func writeManifest(_ pack: ImagePack) throws {
+        let dir = folder(for: pack)
+        let entries = try Self.files.map { file -> Manifest.Entry in
+            let url = dir.appendingPathComponent(file.name)
+            return Manifest.Entry(name: file.name,
+                                  bytes: fileSize(url),
+                                  sha256: try sha256(of: url))
+        }
+        let manifest = Manifest(packID: pack.id, channel: pack.channel,
+                                downloadedAt: Date(), files: entries)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try encoder.encode(manifest).write(
+            to: dir.appendingPathComponent("image-manifest.json"),
+            options: .atomic)
+    }
+
+    /// Streaming SHA-256: 35 MB never sits in RAM at once.
+    private func sha256(of url: URL) throws -> String {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        while let chunk = try handle.read(upToCount: 1 << 20),
+              !chunk.isEmpty {
+            hasher.update(data: chunk)
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }
+            .joined()
+    }
+
+    // MARK: - Download with mirror fallback
+
+    private func downloadWithFallback(
+        pack: ImagePack, file: String, to dest: URL,
+        progress: @escaping @Sendable (Double) -> Void
+    ) async throws {
+        let path = "\(pack.channel)/releases/aarch64/netboot/\(file)"
+        let urls = ["\(Self.cdn)/\(path)", "\(Self.mirror)/\(path)"]
+            .compactMap(URL.init(string:))
+        var lastError: Error = ImageStoreError.notInstalled
+        for url in urls {
+            do {
+                try await download(url, to: dest, progress: progress)
+                return
+            } catch {
+                lastError = error
+            }
+        }
+        throw lastError
+    }
+
+    /// Download with real progress and one resume attempt. The
+    /// previous byte-by-byte AsyncBytes loop appended ~35M single
+    /// bytes to Data, needlessly slow and memory-hungry on a phone.
+    private func download(_ url: URL, to dest: URL,
+                          progress: @escaping @Sendable (Double) -> Void) async throws {
+        let downloader = FileDownloader(progress: progress)
+        let tmp = try await downloader.download(url)
+        if fm.fileExists(atPath: dest.path) {
+            try fm.removeItem(at: dest)
+        }
+        try fm.moveItem(at: tmp, to: dest)
+        progress(1)
+    }
+}
+
+enum ImageStoreError: LocalizedError {
+    case tooSmall(String)
+    case hashMismatch(String)
+    case notInstalled
+
+    var errorDescription: String? {
+        switch self {
+        case .tooSmall(let name):
+            return "Файл \(name) скачался обрезанным, попробуй ещё раз"
+        case .hashMismatch(let name):
+            return "SHA-256 файла \(name) не совпал — образ повреждён, перекачай его"
+        case .notInstalled:
+            return "Образ не установлен"
+        }
+    }
+}
+
+private final class FileDownloader: NSObject, URLSessionDownloadDelegate {
+    private let progress: @Sendable (Double) -> Void
+    private var continuation: CheckedContinuation<URL, Error>?
+    private var retriedWithResumeData = false
+
+    init(progress: @escaping @Sendable (Double) -> Void) {
+        self.progress = progress
+    }
+
+    func download(_ url: URL) async throws -> URL {
+        try await withCheckedThrowingContinuation { cont in
+            continuation = cont
+            let session = URLSession(configuration: .default,
+                                     delegate: self, delegateQueue: nil)
+            session.downloadTask(with: url).resume()
+        }
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
+                    didWriteData bytesWritten: Int64,
+                    totalBytesWritten: Int64,
+                    totalBytesExpectedToWrite: Int64) {
+        if totalBytesExpectedToWrite > 0 {
+            progress(Double(totalBytesWritten) / Double(totalBytesExpectedToWrite))
+        }
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
+                    didFinishDownloadingTo location: URL) {
+        // The temp file is deleted when this returns; move it out first.
+        let keep = FileManager.default.temporaryDirectory
+            .appendingPathComponent("alpine-dl-\(UUID().uuidString)")
+        do {
+            try FileManager.default.moveItem(at: location, to: keep)
+            continuation?.resume(returning: keep)
+        } catch {
+            continuation?.resume(throwing: error)
+        }
+        continuation = nil
+        session.finishTasksAndInvalidate()
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    didCompleteWithError error: Error?) {
+        guard let error else { return }
+        // One resume attempt from where the connection dropped —
+        // 35 MB on mobile data should not restart from zero.
+        let resumeData = (error as NSError)
+            .userInfo[NSURLSessionDownloadTaskResumeData] as? Data
+        if let resumeData, !retriedWithResumeData {
+            retriedWithResumeData = true
+            session.downloadTask(withResumeData: resumeData).resume()
+            return
+        }
+        continuation?.resume(throwing: error)
+        continuation = nil
+        session.finishTasksAndInvalidate()
+    }
+}
