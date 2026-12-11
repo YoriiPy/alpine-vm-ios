@@ -10,7 +10,7 @@ struct CommandPaletteView: View {
     @State private var query = ""
 
     private struct Item: Identifiable {
-        let id = UUID()
+        var id: String { title }
         let title: String
         let hint: String
         let icon: String

@@ -95,6 +95,9 @@ final class VNCClient: ObservableObject {
     private(set) var measuredFPS: Double = 0
     private let lock = NSLock()
     private let sendLock = NSLock()
+    /// Input sends run here, never on the caller's (main) thread:
+    /// a blocking write to a stalled QEMU must not freeze UI.
+    private let sendQueue = DispatchQueue(label: "linovavm.vnc-send", qos: .userInteractive)
     private var minPublishInterval: TimeInterval {
         let fps = fpsLimit > 0 ? fpsLimit : (JITManager.isAvailable ? 60 : 30)
         return 1.0 / Double(max(fps, 1))
@@ -557,16 +560,6 @@ final class VNCClient: ObservableObject {
     }
 
     /// Zero-copy access to the pixel buffer for the Metal upload.
-    /// The closure runs under the framebuffer lock; keep it to a
-    /// single texture replace.
-    func withPixels<T>(_ body: (UnsafePointer<UInt8>, Int, Int) -> T) -> T? {
-        lock.lock()
-        defer { lock.unlock() }
-        guard width > 0, height > 0, !pixels.isEmpty else { return nil }
-        return pixels.withUnsafeBufferPointer {
-            body($0.baseAddress!, width, height)
-        }
-    }
 
     /// Upload-plan variant (BOOST): hands the Metal side the
     /// cheapest set of rectangles covering everything changed
@@ -679,7 +672,10 @@ final class VNCClient: ObservableObject {
         let socketFD = fd
         fdLock.unlock()
         guard socketFD >= 0 else { return }
-        send(&bytes, to: socketFD)
+        var copy = bytes
+        sendQueue.async { [weak self] in
+            self?.send(&copy, to: socketFD)
+        }
     }
 
     private func send(_ bytes: inout [UInt8], to socketFD: Int32) {

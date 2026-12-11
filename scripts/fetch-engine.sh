@@ -10,6 +10,8 @@
 # stamp file matches the pinned version, do nothing.
 set -euo pipefail
 
+echo "WARNING: UTM SE engine is TCI - NO JIT. legacy.js cannot help this build."
+
 UTM_VERSION="5.0.9-2"
 UTM_IPA_URL="https://github.com/utmapp/UTM/releases/download/v${UTM_VERSION}/UTM-SE.ipa"
 # SHA-256 of UTM-SE.ipa for v5.0.9-2, computed from the release asset.

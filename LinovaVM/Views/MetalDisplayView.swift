@@ -31,16 +31,28 @@ struct MetalDisplayView: UIViewRepresentable {
         view.enableSetNeedsDisplay = true
         view.contentScaleFactor = UIScreen.main.scale
         context.coordinator.view = view
-        vnc.onFrameReady = { [weak view] in
-            DispatchQueue.main.async { view?.setNeedsDisplay() }
+        let coordinator = context.coordinator
+        vnc.onFrameReady = { [weak view, weak coordinator] in
+            // Coalesce: at high FPS caps a main-queue hop per
+            // frame backlogs stale draws. One pending flag.
+            guard coordinator?.claimPendingDraw() == true else { return }
+            DispatchQueue.main.async {
+                coordinator?.clearPendingDraw()
+                view?.setNeedsDisplay()
+            }
         }
         return view
     }
 
     func updateUIView(_ view: MTKView, context: Context) {
+        // Redraw only when presentation actually changes; parent
+        // updates (drag, typing, vm publishes) must not cost a
+        // drawable + clear + triangle with no new guest frame.
+        let changed = context.coordinator.integerScaling != integerScaling
+            || context.coordinator.fillScreen != fillScreen
         context.coordinator.integerScaling = integerScaling
         context.coordinator.fillScreen = fillScreen
-        view.setNeedsDisplay()
+        if changed { view.setNeedsDisplay() }
     }
 
     final class Coordinator: NSObject, MTKViewDelegate {
@@ -55,6 +67,17 @@ struct MetalDisplayView: UIViewRepresentable {
         private var texture: MTLTexture?
         private var textureSize = (w: 0, h: 0)
         private var drawnVersion = -1
+        private var pendingDraw = false
+        private let pendingLock = NSLock()
+        func claimPendingDraw() -> Bool {
+            pendingLock.lock(); defer { pendingLock.unlock() }
+            if pendingDraw { return false }
+            pendingDraw = true
+            return true
+        }
+        func clearPendingDraw() {
+            pendingLock.lock(); pendingDraw = false; pendingLock.unlock()
+        }
 
         init(vnc: VNCClient) {
             self.vnc = vnc

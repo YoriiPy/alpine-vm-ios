@@ -1171,6 +1171,9 @@ final class ConsoleStore: ObservableObject {
     func append(_ chunk: String) {
         if pending.isEmpty { pending.reserveCapacity(8192) }
         pending += chunk
+        if pending.count > 32_000 {
+            pending = String(pending.suffix(32_000))
+        }
         guard !flushScheduled else { return }
         flushScheduled = true
         Task { @MainActor [weak self] in

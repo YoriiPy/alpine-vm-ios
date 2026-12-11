@@ -18,13 +18,15 @@ final class UsageStats: ObservableObject {
     static let actionGoal = 3
 
     private let defaults = UserDefaults.standard
-    private var sessionStartedAt: Date?
     private var minuteTimer: Timer?
 
-    private var todayKey: String {
+    private static let dayFormatter: DateFormatter = {
         let f = DateFormatter()
         f.dateFormat = "yyyy-MM-dd"
-        return f.string(from: Date())
+        return f
+    }()
+    private var todayKey: String {
+        Self.dayFormatter.string(from: Date())
     }
 
     init() {
@@ -36,7 +38,6 @@ final class UsageStats: ObservableObject {
     func sessionStarted() {
         rolloverIfNeeded()
         recordLaunchDay()
-        sessionStartedAt = Date()
         minuteTimer?.invalidate()
         minuteTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.tickMinute() }
@@ -46,7 +47,6 @@ final class UsageStats: ObservableObject {
     func sessionStopped() {
         minuteTimer?.invalidate()
         minuteTimer = nil
-        sessionStartedAt = nil
     }
 
     func recordCommand() {

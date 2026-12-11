@@ -34,7 +34,8 @@ enum JITManager {
         return rc == 0 && (flags & CS_DEBUGGED) != 0
     }()
 
-    static let isAvailable: Bool = probe() || isDebuggerAttached
+    static let isAvailable: Bool = engineKind != "extract"
+        && (probe() || isDebuggerAttached)
 
     /// Host page size: the TCG code cache is page-aligned by QEMU;
     /// probing with a sub-page size could succeed where a real
@@ -66,7 +67,22 @@ enum JITManager {
             || ProcessInfo.processInfo.environment["LIVECONTAINER"] != nil
     }()
 
+    /// Which QEMU engine CI bundled (engine-kind.txt, written by
+    /// the workflow). "extract" = UTM SE TCI engine: it has no
+    /// JIT at all, no script can enable it. Say so plainly
+    /// instead of sending the user through StikDebug steps.
+    static let engineKind: String = {
+        guard let url = Bundle.main.url(forResource: "engine-kind",
+                                        withExtension: "txt"),
+              let text = try? String(contentsOf: url, encoding: .utf8)
+        else { return "unknown" }
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }()
+
     static var statusText: String {
+        if engineKind == "extract" {
+            return "В этой сборке движок UTM SE без JIT (план Б): Linux работает медленно, скрипты не помогут. Нужна сборка с движком из исходников (план А)."
+        }
         if isAvailable {
             return isDebuggerAttached
                 ? "Отладчик подключён — JIT должен работать (iOS 26/27 TXM: нужен legacy.js, не universal.js)"

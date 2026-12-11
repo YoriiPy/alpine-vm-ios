@@ -18,10 +18,6 @@ enum DeviceGovernor {
         var reason: String
     }
 
-    static func decide(userLimit: Int) -> Decision {
-        decide(userLimit: userLimit, config: VMConfig())
-    }
-
     /// Wide-settings governor: aggressiveness scales every cap,
     /// the thermal limit shifts which thermal state starts cuts.
     /// Gentle+performance (speed profile) tolerates heat for FPS;
@@ -100,10 +96,10 @@ enum DeviceGovernor {
     static func recommendedProfile() -> (profile: Profile, reason: String) {
         let thermal = ProcessInfo.processInfo.thermalState
         if thermal == .serious || thermal == .critical {
-            return (.school, "устройство горячее — лёгкий профиль")
+            return (.cold, "устройство горячее — холодный профиль")
         }
         if !JITManager.isAvailable {
-            return (.school, "без JIT тяжёлые профили будут тормозить")
+            return (.cold, "без JIT тяжёлые профили будут тормозить")
         }
         if ProcessInfo.processInfo.isLowPowerModeEnabled {
             return (.school, "режим энергосбережения")
@@ -147,7 +143,8 @@ extension DeviceGovernor {
             && (config.thermalLimit == .cool
                 || config.governorAggressiveness == .aggressive)
         if shrinkHard || shrinkWarm || lowPower || (!charging && battery >= 0 && battery < 0.15) {
-            c.cpuOverride = 2; c.jitCacheOverrideMB = 256
+            c.cpuOverride = 2
+            c.jitCacheOverrideMB = JITManager.isAvailable ? 256 : 128
             shrinkDisplay(&c, toWidth: 960, height: 540)
             return (c, "тепло/батарея: до 2 ядер, кэш JIT до 256 МБ, 960×540 — sustained без троттлинга")
         }

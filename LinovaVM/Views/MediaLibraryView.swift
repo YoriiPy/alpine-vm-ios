@@ -20,6 +20,11 @@ final class MediaStore: ObservableObject {
         let size: Int64
         let isVideo: Bool
         var name: String { url.deletingPathExtension().lastPathComponent }
+        nonisolated init(url: URL, size: Int64, isVideo: Bool) {
+            self.url = url
+            self.size = size
+            self.isVideo = isVideo
+        }
         var sizeText: String {
             ByteCountFormatter.string(fromByteCount: size, countStyle: .file)
         }
@@ -44,46 +49,75 @@ final class MediaStore: ObservableObject {
     init() {
         positions = UserDefaults.standard.dictionary(forKey: positionsKey)
             as? [String: Double] ?? [:]
-        reload()
     }
 
     func reload() {
+        // Scan off the main actor: recursive enumerator over
+        // Media+Inbox froze the UI on open (and ran twice:
+        // init + onAppear). Publish only the result.
+        let folders = [mediaFolder, inboxFolder]
+        Task.detached(priority: .utility) { [weak self] in
+            let found = Self.scan(folders: folders)
+            await MainActor.run {
+                self?.items = found.map {
+                    Item(url: $0.url, size: $0.size, isVideo: $0.isVideo)
+                }
+            }
+        }
+    }
+
+    nonisolated private static func scan(folders: [URL])
+        -> [(url: URL, size: Int64, isVideo: Bool)] {
         let fm = FileManager.default
-        try? fm.createDirectory(at: mediaFolder, withIntermediateDirectories: true)
-        var found: [Item] = []
-        for folder in [mediaFolder, inboxFolder] {
+        if let first = folders.first {
+            try? fm.createDirectory(at: first,
+                                    withIntermediateDirectories: true)
+        }
+        var found: [(url: URL, size: Int64, isVideo: Bool)] = []
+        for folder in folders {
             guard let walker = fm.enumerator(
                 at: folder, includingPropertiesForKeys: [.fileSizeKey],
                 options: [.skipsHiddenFiles]) else { continue }
             for case let url as URL in walker {
                 let ext = url.pathExtension.lowercased()
-                let isVideo = Self.videoExts.contains(ext)
-                guard isVideo || Self.audioExts.contains(ext) else { continue }
+                let isVideo = videoExts.contains(ext)
+                guard isVideo || audioExts.contains(ext) else { continue }
                 let size = (try? url.resourceValues(
                     forKeys: [.fileSizeKey]).fileSize) ?? 0
-                found.append(Item(url: url, size: Int64(size), isVideo: isVideo))
+                found.append((url: url, size: Int64(size),
+                              isVideo: isVideo))
             }
         }
-        items = found.sorted {
-            $0.name.localizedStandardCompare($1.name) == .orderedAscending
+        return found.sorted {
+            $0.url.deletingPathExtension().lastPathComponent
+                .localizedStandardCompare(
+                    $1.url.deletingPathExtension().lastPathComponent)
+                == .orderedAscending
         }
     }
 
     func importFile(from src: URL) {
-        let fm = FileManager.default
-        let scoped = src.startAccessingSecurityScopedResource()
-        defer { if scoped { src.stopAccessingSecurityScopedResource() } }
-        var dest = mediaFolder.appendingPathComponent(src.lastPathComponent)
-        var n = 1
-        while fm.fileExists(atPath: dest.path) {
-            let base = src.deletingPathExtension().lastPathComponent
-            let ext = src.pathExtension
-            dest = mediaFolder.appendingPathComponent(
-                ext.isEmpty ? "\(base) \(n)" : "\(base) \(n).\(ext)")
-            n += 1
+        // Copy off the main actor: a multi-GB video import used
+        // to freeze the whole UI until copyItem returned.
+        let folder = mediaFolder
+        Task.detached(priority: .utility) { [weak self] in
+            let fm = FileManager.default
+            let scoped = src.startAccessingSecurityScopedResource()
+            defer { if scoped { src.stopAccessingSecurityScopedResource() } }
+            try? fm.createDirectory(at: folder,
+                                    withIntermediateDirectories: true)
+            var dest = folder.appendingPathComponent(src.lastPathComponent)
+            var n = 1
+            while fm.fileExists(atPath: dest.path) {
+                let base = src.deletingPathExtension().lastPathComponent
+                let ext = src.pathExtension
+                dest = folder.appendingPathComponent(
+                    ext.isEmpty ? "\(base) \(n)" : "\(base) \(n).\(ext)")
+                n += 1
+            }
+            try? fm.copyItem(at: src, to: dest)
+            await MainActor.run { self?.reload() }
         }
-        try? fm.copyItem(at: src, to: dest)
-        reload()
     }
 
     func delete(_ item: Item) {

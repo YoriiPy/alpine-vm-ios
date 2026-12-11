@@ -9,6 +9,8 @@ enum Stability {
     /// and the VNC thread; without a lock two appends (or an
     /// append racing the 256 KB truncate) interleave/lose lines.
     private static let journalLock = NSLock()
+    private static let journalQueue = DispatchQueue(label: "linovavm.journal", qos: .utility)
+    private static let isoFormatter = ISO8601DateFormatter()
 
     static var journalURL: URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory,
@@ -20,9 +22,16 @@ enum Stability {
     /// Append one timestamped line; journal is capped so a crash
     /// loop cannot fill the disk it is supposed to protect.
     static func journal(_ event: String) {
+        // Fire-and-forget on a utility queue: callers include the
+        // main actor (watchdog), and open/seek/write there is a
+        // visible hitch. Order is preserved by the serial queue.
+        journalQueue.async { journalSync(event) }
+    }
+
+    private static func journalSync(_ event: String) {
         journalLock.lock()
         defer { journalLock.unlock() }
-        let line = "\(ISO8601DateFormatter().string(from: Date())) \(event)\n"
+        let line = "\(isoFormatter.string(from: Date())) \(event)\n"
         let url = journalURL
         if let fh = try? FileHandle(forWritingTo: url) {
             defer { try? fh.close() }

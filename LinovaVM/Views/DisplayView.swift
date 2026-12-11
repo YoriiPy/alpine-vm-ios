@@ -26,14 +26,22 @@ struct DisplayView: View {
     @State private var showQuickMenu = false
     @State private var chromeVisible = false
     @State private var chromeHideTask: Task<Void, Never>?
+    @State private var resizeTask: Task<Void, Never>?
     @State private var lastSize = CGSize.zero
     @State private var gamepadMode = false
     @State private var pressedGameKeys: Set<UInt32> = []
     @State private var paused = false
-    @State private var cursor = CGPoint(x: 640, y: 400)
+    /// Pointer bookkeeping in a plain box, NOT @State: writing
+    /// @State 60x/s during a drag rebuilt the whole DisplayView
+    /// (chrome, key row, keyboard field) per sample. Only the
+    /// drag indicator is visual state.
+    private final class PointerBox {
+        var cursor = CGPoint(x: 640, y: 400)
+        var lastSent = Date.distantPast
+        var lastPos = CGPoint(x: -100, y: -100)
+    }
+    @State private var pointer = PointerBox()
     @State private var dragIndicator: CGPoint?
-    @State private var lastPointerSent = Date.distantPast
-    @State private var lastPointerPos = CGPoint(x: -100, y: -100)
     private var mouseMode: MouseMode { MouseMode(rawValue: mouseModeRaw) ?? .touch }
     @State private var keyboardText = ""
     @State private var suppressKeyboardChange = false
@@ -70,9 +78,17 @@ struct DisplayView: View {
             }
             .onChange(of: geo.size) { _, size in
                 // Rotation while fullscreen: guest aspect follows
-                // the display, still no bars either way round.
+                // the display. Debounced: onChange fires for every
+                // intermediate animation size, and each one used to
+                // spam an xrandr modeline into the guest.
                 lastSize = size
-                if fullscreen { vm.enterFullscreen(viewSize: size) }
+                guard fullscreen else { return }
+                resizeTask?.cancel()
+                resizeTask = Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 300_000_000)
+                    guard !Task.isCancelled else { return }
+                    vm.enterFullscreen(viewSize: size)
+                }
             }
             .onChange(of: fullscreen) { _, on in
                 if on {
@@ -98,7 +114,6 @@ struct DisplayView: View {
     }
 
 
-    private var loadingText: String { "Графический Linux загружается…\nПервый запуск: установи XFCE командой из быстрых команд под экраном." }
     @ViewBuilder private func screenLayer(_ geo: GeometryProxy) -> some View {
     if vnc.connected {
         // Metal presentation: GPU scaling, no CGImage
@@ -417,26 +432,26 @@ struct DisplayView: View {
                 // input queue. 60/sec and >=2pt movement is plenty
                 // for a desktop pointer.
                 let now = Date()
-                let moved = hypot(value.location.x - lastPointerPos.x,
-                                  value.location.y - lastPointerPos.y)
-                guard now.timeIntervalSince(lastPointerSent) >= 1.0 / 60.0,
+                let moved = hypot(value.location.x - pointer.lastPos.x,
+                                  value.location.y - pointer.lastPos.y)
+                guard now.timeIntervalSince(pointer.lastSent) >= 1.0 / 60.0,
                       moved >= 2 else { return }
-                lastPointerSent = now
-                lastPointerPos = value.location
+                pointer.lastSent = now
+                pointer.lastPos = value.location
                 dragIndicator = value.location
                 vm.noteInput()
                 switch mouseMode {
                 case .touch:
                     let p = guestPoint(value.location, in: size)
-                    cursor = CGPoint(x: p.x, y: p.y)
+                    pointer.cursor = CGPoint(x: p.x, y: p.y)
                     vnc.pointer(x: p.x, y: p.y, buttons: 1)
                 case .trackpad:
                     // Relative movement, Screens/bVNC-style: the
-                    // finger drags the cursor, tap clicks in place.
+                    // finger drags the pointer.cursor, tap clicks in place.
                     let dx = value.translation.width
                     let dy = value.translation.height
-                    let p = (x: Int(min(max(cursor.x + dx, 0), CGFloat(max(vnc.guestWidth - 1, 0)))),
-                             y: Int(min(max(cursor.y + dy, 0), CGFloat(max(vnc.guestHeight - 1, 0)))))
+                    let p = (x: Int(min(max(pointer.cursor.x + dx, 0), CGFloat(max(vnc.guestWidth - 1, 0)))),
+                             y: Int(min(max(pointer.cursor.y + dy, 0), CGFloat(max(vnc.guestHeight - 1, 0)))))
                     vnc.pointer(x: p.x, y: p.y, buttons: 0)
                 }
             }
@@ -448,11 +463,11 @@ struct DisplayView: View {
                 case .touch:
                     p = guestPoint(value.location, in: size)
                 case .trackpad:
-                    cursor = CGPoint(
-                        x: min(max(cursor.x + value.translation.width, 0), CGFloat(max(vnc.guestWidth - 1, 0))),
-                        y: min(max(cursor.y + value.translation.height, 0), CGFloat(max(vnc.guestHeight - 1, 0))))
-                    p = (Int(cursor.x), Int(cursor.y))
-                    // Tap in trackpad mode is a click at the cursor.
+                    pointer.cursor = CGPoint(
+                        x: min(max(pointer.cursor.x + value.translation.width, 0), CGFloat(max(vnc.guestWidth - 1, 0))),
+                        y: min(max(pointer.cursor.y + value.translation.height, 0), CGFloat(max(vnc.guestHeight - 1, 0))))
+                    p = (Int(pointer.cursor.x), Int(pointer.cursor.y))
+                    // Tap in trackpad mode is a click at the pointer.cursor.
                     if abs(value.translation.width) < 6 && abs(value.translation.height) < 6 {
                         vnc.pointer(x: p.x, y: p.y, buttons: isLongPress ? 4 : 1)
                     }

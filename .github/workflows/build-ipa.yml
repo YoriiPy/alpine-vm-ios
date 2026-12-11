@@ -72,8 +72,17 @@ jobs:
       - name: Extract engine from UTM SE (plan B / fallback)
         if: steps.cache-engine.outputs.cache-hit != 'true' && ((inputs.engine || 'source') == 'extract' || steps.build-engine.outcome == 'failure')
         run: |
-          echo "::warning::Using extracted UTM SE engine (plan B)"
+          echo "::error::Engine plan A failed or extract requested: bundling UTM SE engine WITHOUT JIT. This IPA will be slow; do not publish as a JIT release."
+          echo "## ⚠️ Engine: extract (UTM SE, NO JIT)" >> "$GITHUB_STEP_SUMMARY"
           bash scripts/fetch-engine.sh
+
+      - name: Stamp engine kind into the app bundle
+        run: |
+          KIND="${{ inputs.engine || 'source' }}"
+          if [ "${{ steps.build-engine.outcome }}" = "failure" ]; then KIND="extract"; fi
+          echo "$KIND" > LinovaVM/Resources/engine-kind.txt
+          echo "Engine kind: $KIND" >> "$GITHUB_STEP_SUMMARY"
+          cat LinovaVM/Resources/engine-kind.txt
 
       - name: Verify engine dependencies
         run: |

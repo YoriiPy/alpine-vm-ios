@@ -160,6 +160,14 @@ final class Engine {
         }
     }
 
+    /// MTTCG only pays with >1 vCPU and real JIT. One core,
+    /// no-JIT or the TCI extract engine: single-thread TCG,
+    /// less heat and no pointless host threads.
+    static func accelArg(_ config: VMConfig) -> String {
+        let multi = config.effectiveCores > 1 && JITManager.isAvailable
+        return "tcg,thread=\(multi ? "multi" : "single"),tb-size=\(config.effectiveTBSizeMB)"
+    }
+
     static func arguments(config rawConfig: VMConfig, paths: Paths) -> [String] {
         var config = rawConfig
         config.sanitize()
@@ -208,7 +216,7 @@ final class Engine {
             // incompatible with MTTCG and serialises vCPUs), no
             // one-insn-per-tb. split-wx is left to the UTM fork:
             // on iOS it is the MAP_JIT W^X mechanism, not a knob.
-            "-accel", "tcg,thread=multi,tb-size=\(config.effectiveTBSizeMB)",
+            "-accel", accelArg(config),
             "-smp", "\(config.effectiveCores)",
             "-m", "\(config.memoryMB)",
             "-kernel", paths.kernel.path,

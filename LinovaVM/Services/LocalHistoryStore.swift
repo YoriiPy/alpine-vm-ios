@@ -18,6 +18,13 @@ final class LocalHistoryStore: ObservableObject {
         let date: Date
         let size: Int64
         var url: URL { URL(fileURLWithPath: id) }
+        nonisolated init(id: String, originalName: String,
+                         date: Date, size: Int64) {
+            self.id = id
+            self.originalName = originalName
+            self.date = date
+            self.size = size
+        }
         var sizeText: String {
             ByteCountFormatter.string(fromByteCount: size, countStyle: .file)
         }
@@ -28,7 +35,7 @@ final class LocalHistoryStore: ObservableObject {
 
     @Published private(set) var revisions: [Revision] = []
 
-    private var root: URL {
+    nonisolated private var root: URL {
         FileManager.default.urls(for: .applicationSupportDirectory,
                                  in: .userDomainMask)[0]
             .appendingPathComponent("LocalHistory", isDirectory: true)
@@ -38,7 +45,7 @@ final class LocalHistoryStore: ObservableObject {
 
     /// Directory key: hash of the file name, so any name is a safe
     /// path component and same-named files share one history.
-    private func directory(for name: String) -> URL {
+    nonisolated private func directory(for name: String) -> URL {
         let digest = SHA256.hash(data: Data(name.utf8))
         let key = digest.prefix(8).map { String(format: "%02x", $0) }.joined()
         return root.appendingPathComponent(key, isDirectory: true)
@@ -47,6 +54,16 @@ final class LocalHistoryStore: ObservableObject {
     /// Record the current content of `url` as a revision unless the
     /// newest revision already holds identical bytes.
     func record(_ url: URL) {
+        // Reading/comparing up to 10 MB per inbox file on the
+        // main actor froze Inbox opening. Work in background,
+        // publish via reload() afterwards.
+        Task.detached(priority: .utility) { [weak self] in
+            self?.recordSync(url)
+            await MainActor.run { self?.reload() }
+        }
+    }
+
+    nonisolated private func recordSync(_ url: URL) {
         let fm = FileManager.default
         guard let attrs = try? fm.attributesOfItem(atPath: url.path),
               let size = attrs[.size] as? Int64,
@@ -65,23 +82,23 @@ final class LocalHistoryStore: ObservableObject {
         let dest = dir.appendingPathComponent("\(stamp)__\(url.lastPathComponent)")
         try? data.write(to: dest, options: .atomic)
         prune(dir: dir, name: url.lastPathComponent)
-        reload()
     }
 
     func reload() {
-        let fm = FileManager.default
-        try? fm.createDirectory(at: root, withIntermediateDirectories: true)
-        let dirs = (try? fm.contentsOfDirectory(
-            at: root, includingPropertiesForKeys: nil)) ?? []
-        revisions = dirs.flatMap { dir -> [Revision] in
-            let files = (try? fm.contentsOfDirectory(
-                at: dir, includingPropertiesForKeys: [.fileSizeKey])) ?? []
-            return files.compactMap { parse($0) }
-        }.sorted { $0.date > $1.date }
-    }
-
-    func revisions(for name: String) -> [Revision] {
-        revisions.filter { $0.originalName == name }
+        let rootURL = root
+        Task.detached(priority: .utility) { [weak self] in
+            let fm = FileManager.default
+            try? fm.createDirectory(at: rootURL,
+                                    withIntermediateDirectories: true)
+            let dirs = (try? fm.contentsOfDirectory(
+                at: rootURL, includingPropertiesForKeys: nil)) ?? []
+            let found: [Revision] = dirs.flatMap { dir -> [Revision] in
+                let files = (try? fm.contentsOfDirectory(
+                    at: dir, includingPropertiesForKeys: [.fileSizeKey])) ?? []
+                return files.compactMap { self?.parse($0) }
+            }.sorted { $0.date > $1.date }
+            await MainActor.run { self?.revisions = found }
+        }
     }
 
     /// Restore a revision into `folder`, first recording whatever
@@ -103,7 +120,7 @@ final class LocalHistoryStore: ObservableObject {
 
     // MARK: - Internals
 
-    private func parse(_ url: URL) -> Revision? {
+    nonisolated private func parse(_ url: URL) -> Revision? {
         let name = url.lastPathComponent
         guard let sep = name.range(of: "__"),
               let stamp = Int64(name[..<sep.lowerBound]) else { return nil }
@@ -114,7 +131,7 @@ final class LocalHistoryStore: ObservableObject {
                         size: Int64(size))
     }
 
-    private func storedRevisions(in dir: URL, name: String) -> [Revision] {
+    nonisolated private func storedRevisions(in dir: URL, name: String) -> [Revision] {
         let files = (try? FileManager.default.contentsOfDirectory(
             at: dir, includingPropertiesForKeys: [.fileSizeKey])) ?? []
         return files.compactMap { parse($0) }
@@ -122,7 +139,7 @@ final class LocalHistoryStore: ObservableObject {
             .sorted { $0.date > $1.date }
     }
 
-    private func prune(dir: URL, name: String) {
+    nonisolated private func prune(dir: URL, name: String) {
         let all = storedRevisions(in: dir, name: name)
         for extra in all.dropFirst(Self.maxRevisionsPerFile) {
             try? FileManager.default.removeItem(at: extra.url)

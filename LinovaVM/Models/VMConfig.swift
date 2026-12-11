@@ -278,9 +278,11 @@ struct VMConfig: Codable, Equatable {
     /// 64 cores or a 1 TB disk. Safe defaults win over extremes.
     mutating func sanitize() {
         cpuCores = max(1, min(6, cpuCores))
-        memoryMB = max(256, min(4096, memoryMB))
+        // highmem=off caps guest RAM at 1.5 GB in practice;
+        // larger values only bought a jetsam/generic QEMU error.
+        memoryMB = max(256, min(1536, memoryMB))
         diskGB = max(1, min(32, diskGB))
-        jitCacheMB = max(64, min(1024, jitCacheMB))
+        jitCacheMB = max(64, min(512, jitCacheMB))
         if ![0, 10, 15, 20, 30, 45, 60, 120, 240].contains(fpsLimit) {
             fpsLimit = 0
         }

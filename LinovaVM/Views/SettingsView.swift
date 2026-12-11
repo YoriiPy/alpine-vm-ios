@@ -2,12 +2,6 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct SettingsView: View {
-    private func profileTitle(_ p: Profile) -> String {
-        if p == .custom {
-            return vm.customProfile?.customProfileName ?? vm.config.customProfileName
-        }
-        return p.rawValue
-    }
     @EnvironmentObject var vm: VMController
     @Environment(\.dismiss) var dismiss
     @State private var confirmReset = false
@@ -23,6 +17,8 @@ struct SettingsView: View {
     @State private var showAddShortcut = false
     @State private var shortcutName = ""
     @State private var shortcutCommand = ""
+    @State private var shareURL: URL?
+    @State private var shareText: String?
 
     private func presetReceipt(_ r: PresetReceipt) -> String {
         let minutes: Int = JITManager.isAvailable ? r.minutesJIT : r.minutesNoJIT
@@ -136,11 +132,11 @@ struct SettingsView: View {
                     .buttonStyle(.borderless)
                 }
             }
-            if let url = vm.exportProfileURL() {
-                ShareLink(item: url) {
-                    Label("Экспорт профиля JSON",
-                          systemImage: "square.and.arrow.up")
-                }
+            Button {
+                shareURL = vm.exportProfileURL()
+            } label: {
+                Label("Экспорт профиля JSON",
+                      systemImage: "square.and.arrow.up")
             }
             Button {
                 showImporter = true
@@ -332,8 +328,8 @@ struct SettingsView: View {
             Toggle("Безопасный режим запуска", isOn: $vm.config.safeMode)
             Text("1 ядро, 512 МБ, программная графика — для восстановления после сбоев профиля или экспериментальной графики. Перед стартом проверяются свободное место, диск и память; обрыв экрана сам переподключается.")
                 .font(.footnote).foregroundStyle(.secondary)
-            ShareLink(item: Stability.journalText()) {
-                Text("Экспорт журнала аварий")
+            Button("Экспорт журнала аварий") {
+                shareText = Stability.journalText()
             }
         }
     }
@@ -402,11 +398,11 @@ struct SettingsView: View {
     }
     @ViewBuilder private var section14: some View {
         Section("Капсула сессии") {
-            if let url = vm.sessionCapsule() {
-                ShareLink(item: url) {
-                    Label("Поделиться настройками и прогрессом",
-                          systemImage: "capsule")
-                }
+            Button {
+                shareURL = vm.sessionCapsule()
+            } label: {
+                Label("Поделиться настройками и прогрессом",
+                      systemImage: "capsule")
             }
             Text("Профиль, ресурсы, список снапшотов и прогресс уроков одним маленьким файлом — вместо экспорта гигабайтов диска.")
                 .font(.footnote)
@@ -501,11 +497,11 @@ struct SettingsView: View {
             } label: {
                 Label("Свой ярлык", systemImage: "plus.circle")
             }
-            if let url = vm.exportShortcutsURL() {
-                ShareLink(item: url) {
-                    Label("Экспорт ярлыков JSON",
-                          systemImage: "square.and.arrow.up")
-                }
+            Button {
+                shareURL = vm.exportShortcutsURL()
+            } label: {
+                Label("Экспорт ярлыков JSON",
+                      systemImage: "square.and.arrow.up")
             }
             Text("Один тап: лимит FPS ярлыка применяется сразу, приложение запускается в рабочем столе гостя. Профиль ярлыка применяется, только пока Linux остановлен: память и ядра работающей VM на лету не меняются. Приложение должно быть установлено пресетом или apk.")
                 .font(.footnote)
@@ -682,7 +678,10 @@ struct SettingsView: View {
             defer {
                 if scoped { url.stopAccessingSecurityScopedResource() }
             }
-            if let data = try? Data(contentsOf: url),
+            let size: Int = (try? url.resourceValues(
+                forKeys: [.fileSizeKey]).fileSize) ?? 0
+            if size <= 1_000_000,
+               let data = try? Data(contentsOf: url),
                let name = vm.importProfile(data: data) {
                 importStatus = "Импортирован профиль «\(name)»"
             } else {
@@ -692,10 +691,46 @@ struct SettingsView: View {
             importStatus = "Импорт отменён: \(error.localizedDescription)"
         }
     }
+    private var shareURLPresented: Binding<Bool> {
+        Binding(get: { shareURL != nil },
+                set: { if !$0 { shareURL = nil } })
+    }
+    private var shareTextPresented: Binding<Bool> {
+        Binding(get: { shareText != nil },
+                set: { if !$0 { shareText = nil } })
+    }
+    @ViewBuilder private var shareURLSheet: some View {
+        if let url = shareURL {
+            VStack(spacing: 16) {
+                Text(url.lastPathComponent).font(.headline)
+                ShareLink(item: url) {
+                    Label("Поделиться файлом",
+                          systemImage: "square.and.arrow.up")
+                }
+            }
+            .padding()
+            .presentationDetents([.height(180)])
+        }
+    }
+    @ViewBuilder private var shareTextSheet: some View {
+        if let text = shareText {
+            VStack(spacing: 16) {
+                Text("Журнал аварий").font(.headline)
+                ShareLink(item: text) {
+                    Label("Поделиться журналом",
+                          systemImage: "square.and.arrow.up")
+                }
+            }
+            .padding()
+            .presentationDetents([.height(180)])
+        }
+    }
     private func withImporterReset<V: View>(_ v: V) -> some View {
         v.fileImporter(isPresented: $showImporter, allowedContentTypes: [.json]) { result in
                 handleImport(result)
             }
+            .sheet(isPresented: shareURLPresented) { shareURLSheet }
+            .sheet(isPresented: shareTextPresented) { shareTextSheet }
             .confirmationDialog("Удалить образ Alpine и диск?", isPresented: $confirmReset) {
                 Button("Удалить", role: .destructive) {
                     Task { await vm.resetImage() }

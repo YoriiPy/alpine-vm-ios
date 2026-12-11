@@ -28,7 +28,6 @@ struct ImagePack: Identifiable, Hashable, Sendable {
 /// Downloads resume once from URLSession resume data and fall back
 /// to a public mirror if the CDN fails.
 actor ImageStore {
-    static let alpineVersion = "3.21"
     static let catalog: [ImagePack] = [
         ImagePack(id: "alpine-321", title: "Alpine 3.21",
                   channel: "v3.21",
