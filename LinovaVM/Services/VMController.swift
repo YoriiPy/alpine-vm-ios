@@ -351,7 +351,7 @@ final class VMController: ObservableObject {
         jitLive = live
         Stability.journal("jit live \(wasLive) -> \(live) tunnel=\(tunnel)")
         guard state == .running, engineMode == .jit else { return }
-        if wasLive, !live, !jitPausedForTunnel, !manualPaused {
+        if wasLive, !live, !jitPausedForTunnel {
             // Tunnel/debugger died mid-run: pause the guest
             // instead of letting QEMU die on the next legacy
             // brk. The app stays open, JIT shows as off.
@@ -809,6 +809,16 @@ final class VMController: ObservableObject {
     func resume() {
         guard state == .running else { return }
         manualPaused = false
+        // Fuzz-found (tests/user_harness.py): manual resume
+        // after the tunnel died must not wake a JIT guest
+        // into a dead debugger — QEMU dies on the next brk.
+        // Keep the tunnel pause until JIT is live again;
+        // refreshJITLive resumes it then.
+        if engineMode == .jit, !jitLive {
+            jitPausedForTunnel = true
+            append("\n[JIT выключен, пауза.]\n")
+            return
+        }
         jitPausedForTunnel = false
         engine.resume()
         append("\n[Продолжаем]\n")

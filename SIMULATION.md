@@ -105,3 +105,17 @@
   HEADER_SEARCH_PATHS на удаляемый Headers/ (предупреждение, не фатально),
   скрипты не executable (CI зовёт через bash), summary workflow врёт про
   fallback для gpu. Раннер macos-26 офлайн не верифицируем.
+
+## User harness без Mac (2026-12-12)
+
+`tests/user_harness.py` — имитация обычного пользователя локально.
+Честно: IPA на Linux не запускается (нет iOS-симулятора, SwiftUI,
+Metal, iOS-QEMU и JIT-отладчика; Swift на этой машине нет).
+Harness гоняет поведенческую модель: drift-guard извлекает VMState,
+sanitize-диапазоны и капы из Swift, 7 сценариев пользователя,
+fuzz действий (50k шагов × seed), fuzz конфига и RFB-длин,
+инварианты после каждого шага. Нашёл реальный баг: ручной
+resume() будил JIT-гостя при мёртвом туннеле — исправлено в
+VMController (гость ждёт возврата JIT). Настоящий запуск IPA —
+только Mac + Xcode Simulator (без JIT/TCI-движка гость там не
+стартует) или iPhone Гасана; CI собирает, но не запускает UI.
