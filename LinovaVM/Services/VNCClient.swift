@@ -116,9 +116,13 @@ final class VNCClient: ObservableObject {
     /// Input sends run here, never on the caller's (main) thread:
     /// a blocking write to a stalled QEMU must not freeze UI.
     private let sendQueue = DispatchQueue(label: "linovavm.vnc-send", qos: .userInteractive)
+    /// Display ceiling cached once: a manual 240 FPS cap on a
+    /// 60 Hz panel made VNC receive+blit 4x the frames Metal
+    /// could ever show.
+    private let displayMaxFPS = max(UIScreen.main.maximumFramesPerSecond, 1)
     private var minPublishInterval: TimeInterval {
         let fps = fpsLimit > 0 ? fpsLimit : (JITManager.isAvailable ? 60 : 30)
-        return 1.0 / Double(max(fps, 1))
+        return 1.0 / Double(max(min(fps, displayMaxFPS), 1))
     }
 
     func connect(port: Int) {
@@ -240,8 +244,12 @@ final class VNCClient: ObservableObject {
             let socketFD = fd
             fdLock.unlock()
             if socketFD >= 0 {
-                var msg = Array(inputDrainBuf[..<Int(n)])
-                send(&msg, to: socketFD)
+                // Write straight from the drain buffer: the
+                // Array copy per drain was pure allocator churn
+                // at drag rate (send is synchronous here).
+                inputDrainBuf.withUnsafeBufferPointer { buf in
+                    writeAll(socketFD, buf.baseAddress!, Int(n))
+                }
             }
             // fd < 0: disconnected — drained and discarded, so
             // stale input never replays into the next session.
@@ -334,6 +342,9 @@ final class VNCClient: ObservableObject {
         fdLock.lock()
         if generation == gen { fd = socketFD }
         fdLock.unlock()
+        // Fresh connection: no buffered bytes may leak from
+        // the previous session into this handshake.
+        resetRecvBuffer()
         guard isCurrent(gen), handshake(socketFD) else {
             finish(socketFD, generation: gen)
             return
@@ -772,24 +783,94 @@ final class VNCClient: ObservableObject {
 
     private func send(_ bytes: inout [UInt8], to socketFD: Int32) {
         guard !bytes.isEmpty else { return }
+        bytes.withUnsafeBufferPointer { buf in
+            writeAll(socketFD, buf.baseAddress!, buf.count)
+        }
+    }
+
+    private func writeAll(_ socketFD: Int32,
+                          _ base: UnsafePointer<UInt8>,
+                          _ count: Int) {
         sendLock.lock()
         defer { sendLock.unlock() }
-        bytes.withUnsafeBufferPointer { buf in
-            var sent = 0
-            while sent < buf.count {
-                let n = write(socketFD, buf.baseAddress! + sent,
-                              buf.count - sent)
-                if n < 0, errno == EINTR { continue }
-                if n <= 0 { return }
-                sent += n
+        var sent = 0
+        while sent < count {
+            let n = write(socketFD, base + sent, count - sent)
+            if n < 0, errno == EINTR { continue }
+            if n <= 0 { return }
+            sent += n
+        }
+    }
+
+    // Buffered receive: protocol headers are 1-12 bytes and a
+    // frame can carry hundreds of rects; one read() syscall +
+    // one [UInt8] allocation per header was 10-50x the needed
+    // protocol overhead on text/terminal frames. Small reads
+    // are served from a 64 KB buffer refilled with one read;
+    // large payloads drain the buffer first, then read direct
+    // into the caller's scratch (no extra copy). Recursive
+    // lock: discardExact -> recvInto nesting, and a reconnect
+    // thread can never interleave buffer state with the old
+    // thread's final reads.
+    private let recvLock = NSRecursiveLock()
+    private var inBuf = [UInt8](repeating: 0, count: 65_536)
+    private var inPos = 0
+    private var inLen = 0
+
+    private func resetRecvBuffer() {
+        recvLock.lock()
+        inPos = 0
+        inLen = 0
+        recvLock.unlock()
+    }
+
+    /// Caller holds recvLock. One read into the free tail;
+    /// false on dead socket.
+    private func refillRecvBuffer(_ socketFD: Int32) -> Bool {
+        if inPos > 0 {
+            let left = inLen - inPos
+            if left > 0 {
+                inBuf.withUnsafeMutableBufferPointer { buf in
+                    memmove(buf.baseAddress!,
+                            buf.baseAddress! + inPos, left)
+                }
             }
+            inLen = left
+            inPos = 0
+        }
+        guard inLen < inBuf.count else { return true }
+        while true {
+            let n = inBuf.withUnsafeMutableBufferPointer {
+                read(socketFD, $0.baseAddress! + inLen,
+                     inBuf.count - inLen)
+            }
+            if n < 0, errno == EINTR { continue }
+            if n <= 0 { return false }
+            inLen += n
+            return true
         }
     }
 
     private func recvInto(_ socketFD: Int32, _ buffer: inout [UInt8],
                           count: Int) -> Bool {
         guard count >= 0, buffer.count >= count else { return false }
+        recvLock.lock()
+        defer { recvLock.unlock() }
         var got = 0
+        // Drain buffered bytes first: they precede anything
+        // still in the socket.
+        let buffered = min(count, inLen - inPos)
+        if buffered > 0 {
+            buffer.withUnsafeMutableBufferPointer { dst in
+                inBuf.withUnsafeBufferPointer { src in
+                    memcpy(dst.baseAddress!,
+                           src.baseAddress! + inPos, buffered)
+                }
+            }
+            inPos += buffered
+            got += buffered
+            if inPos == inLen { inPos = 0; inLen = 0 }
+        }
         while got < count {
             let n = buffer.withUnsafeMutableBufferPointer {
                 read(socketFD, $0.baseAddress! + got, count - got)
@@ -817,16 +898,18 @@ final class VNCClient: ObservableObject {
 
     private func recvExact(_ socketFD: Int32, _ count: Int) -> [UInt8]? {
         guard count >= 0, count <= 67_108_864 else { return nil }
-        var out = [UInt8](repeating: 0, count: count)
-        var got = 0
-        while got < count {
-            let n = out.withUnsafeMutableBufferPointer {
-                read(socketFD, $0.baseAddress! + got, count - got)
-            }
-            if n < 0, errno == EINTR { continue }
-            if n <= 0 { return nil }
-            got += n
+        if count > 8192 {
+            var out = [UInt8](repeating: 0, count: count)
+            return recvInto(socketFD, &out, count: count) ? out : nil
         }
+        recvLock.lock()
+        defer { recvLock.unlock() }
+        while inLen - inPos < count {
+            guard refillRecvBuffer(socketFD) else { return nil }
+        }
+        let out = Array(inBuf[inPos..<(inPos + count)])
+        inPos += count
+        if inPos == inLen { inPos = 0; inLen = 0 }
         return out
     }
 }

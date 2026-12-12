@@ -107,6 +107,9 @@ final class GamepadMonitor: ObservableObject {
         if x < -0.5 { want.insert(left) }
         if x > 0.5 { want.insert(right) }
         let had = stickKeys[id] ?? []
+        // Bluetooth sticks report tens-hundreds of samples/s;
+        // held-at-edge jitter usually changes nothing.
+        guard want != had else { return }
         for keysym in want.subtracting(had) { press(keysym) }
         for keysym in had.subtracting(want) { release(keysym) }
         stickKeys[id] = want

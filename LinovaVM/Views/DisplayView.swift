@@ -11,6 +11,28 @@ enum MouseMode: String, CaseIterable {
     case trackpad = "Трекпад"
 }
 
+/// Drag indicator state isolated from DisplayView: as @State
+/// on the parent, every drag sample (60/s) rebuilt the whole
+/// screen — chrome, key row, pad overlay. Only this tiny
+/// view observes the model now.
+@MainActor
+final class DragIndicatorModel: ObservableObject {
+    @Published var pos: CGPoint?
+}
+
+struct DragIndicatorView: View {
+    @ObservedObject var model: DragIndicatorModel
+    var body: some View {
+        if let pos = model.pos {
+            Circle()
+                .fill(Color.blue.opacity(0.5))
+                .frame(width: 28, height: 28)
+                .position(pos)
+                .allowsHitTesting(false)
+        }
+    }
+}
+
 struct DisplayView: View {
     /// Plain reference, NOT @EnvironmentObject/@ObservedObject:
     /// observing the whole VMController redrew the display on every
@@ -58,7 +80,7 @@ struct DisplayView: View {
         var lastPos = CGPoint(x: -100, y: -100)
     }
     @State private var pointer = PointerBox()
-    @State private var dragIndicator: CGPoint?
+    @StateObject private var dragIndicator = DragIndicatorModel()
     private var mouseMode: MouseMode { MouseMode(rawValue: mouseModeRaw) ?? .touch }
     @State private var keyboardText = ""
     @State private var suppressKeyboardChange = false
@@ -86,13 +108,7 @@ struct DisplayView: View {
                 edgeStrip
                 focusExit
                 keyboardField
-                if let pos = dragIndicator {
-                    Circle()
-                        .fill(Color.blue.opacity(0.5))
-                        .frame(width: 28, height: 28)
-                        .position(pos)
-                        .allowsHitTesting(false)
-                }
+                DragIndicatorView(model: dragIndicator)
                 if replay.isBuffering {
                     // Honest recording indicator, always visible
                     // while the rolling buffer runs.
@@ -529,7 +545,7 @@ struct DisplayView: View {
                       moved >= 2 else { return }
                 pointer.lastSent = now
                 pointer.lastPos = value.location
-                dragIndicator = value.location
+                dragIndicator.pos = value.location
                 vm.noteInput()
                 switch mouseMode {
                 case .touch:
@@ -547,7 +563,7 @@ struct DisplayView: View {
                 }
             }
             .onEnded { value in
-                dragIndicator = nil
+                dragIndicator.pos = nil
                 let isLongPress = value.time.timeIntervalSinceNow < -0.5
                 let p: (x: Int, y: Int)
                 switch mouseMode {

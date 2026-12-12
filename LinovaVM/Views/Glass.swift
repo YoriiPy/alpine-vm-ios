@@ -252,8 +252,12 @@ struct StatusDot: View {
         Circle()
             .fill(color)
             .frame(width: 11, height: 11)
-            .shadow(color: color.opacity(glow ? 0.95 : 0.35),
-                    radius: glow ? 9 : 3)
+            // Static shadow: animating blur radius forced a
+            // compositing blur pass every display frame,
+            // forever, while running. Scale+opacity pulse
+            // reads the same and costs the GPU almost nothing.
+            .shadow(color: color.opacity(0.55), radius: 5)
+            .opacity(glow ? 1 : 0.65)
             .scaleEffect(glow ? 1.18 : 1)
             .animation(pulsing
                 ? .easeInOut(duration: 1.1).repeatForever(

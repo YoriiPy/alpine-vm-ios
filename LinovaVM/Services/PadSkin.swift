@@ -156,19 +156,53 @@ enum PadSkinStore {
     /// Import byte cap: 24 elements of JSON fit far below this.
     static let maxImportBytes = 262_144
 
+    /// Decoded-skins cache: resolve/all are called from SwiftUI
+    /// body (DisplayView, Settings) — decoding JSON from
+    /// UserDefaults on every body evaluation cost up to 60
+    /// decodes/s during a drag. Invalidated in save(), the only
+    /// write path. Lock: resolve can run off-main (shortcuts).
+    private static let cacheLock = NSLock()
+    private static var cachedCustom: [PadSkin]?
+    private static var cachedAll: [PadSkin]?
+
     static var custom: [PadSkin] {
-        guard let data = UserDefaults.standard.data(forKey: key),
-              let skins = try? JSONDecoder().decode(
-                  [PadSkin].self, from: data) else { return [] }
-        return skins.filter { $0.isValid }
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        if let cachedCustom { return cachedCustom }
+        let skins: [PadSkin]
+        if let data = UserDefaults.standard.data(forKey: key),
+           let decoded = try? JSONDecoder().decode(
+               [PadSkin].self, from: data) {
+            skins = decoded.filter { $0.isValid }
+        } else {
+            skins = []
+        }
+        cachedCustom = skins
+        return skins
     }
 
-    static var all: [PadSkin] { PadSkin.builtins + custom }
+    static var all: [PadSkin] {
+        cacheLock.lock()
+        if let cachedAll {
+            cacheLock.unlock()
+            return cachedAll
+        }
+        cacheLock.unlock()
+        let merged = PadSkin.builtins + custom
+        cacheLock.lock()
+        cachedAll = merged
+        cacheLock.unlock()
+        return merged
+    }
 
     /// Any id (builtin, custom, stale from a deleted skin or an
     /// old shortcut) resolves to a real skin; never crashes.
     static func resolve(id: String) -> PadSkin {
-        all.first { $0.id == id } ?? PadSkin.builtins[0]
+        // Builtin ids (the common case) never touch the store.
+        if let builtin = PadSkin.builtins.first(where: { $0.id == id }) {
+            return builtin
+        }
+        return custom.first { $0.id == id } ?? PadSkin.builtins[0]
     }
 
     static func exists(id: String) -> Bool {
@@ -180,6 +214,10 @@ enum PadSkinStore {
             Array(skins.prefix(maxCustom))) {
             UserDefaults.standard.set(data, forKey: key)
         }
+        cacheLock.lock()
+        cachedCustom = nil
+        cachedAll = nil
+        cacheLock.unlock()
     }
 
     /// Add a skin as a new custom copy with a fresh id.

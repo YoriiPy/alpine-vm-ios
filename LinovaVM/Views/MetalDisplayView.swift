@@ -137,7 +137,11 @@ struct MetalDisplayView: UIViewRepresentable {
             // kilobytes into the texture instead of the whole
             // frame, and diagonal changes no longer upload the
             // whole union rect either.
-            if drawnVersion != vnc.frameVersion {
+            // Capture BEFORE upload: reading frameVersion after
+            // could eat a frame published during the upload,
+            // leaving a stale screen until the next frame.
+            let version = vnc.frameVersion
+            if drawnVersion != version {
                 if texture == nil || textureSize.w != vnc.guestWidth
                     || textureSize.h != vnc.guestHeight {
                     // Fresh texture: dirty rectangles alone would
@@ -149,7 +153,7 @@ struct MetalDisplayView: UIViewRepresentable {
                     upload(device: device, pixels: pixels, w: w, h: h,
                            regions: regions, stride: stride)
                 }
-                if uploaded { drawnVersion = vnc.frameVersion }
+                if uploaded { drawnVersion = version }
             }
             guard let texture else { return }
 

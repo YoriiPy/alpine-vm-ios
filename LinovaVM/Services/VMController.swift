@@ -105,7 +105,10 @@ final class VMController: ObservableObject {
                 normalizingConfig = false
             }
             vnc.clipboardEnabled = config.clipboardSync
-        ShopiAutoReport.flush()
+            // No ShopiAutoReport.flush() here: didSet fires on
+            // every stepper tick and flush decoded the queue
+            // each time (POST storm on a slow endpoint). Flush
+            // happens on launch and on enqueue.
             if !config.idleSaverEnabled, vnc.idleThrottled {
                 vnc.idleThrottled = false
                 applyGovernor()
@@ -337,6 +340,10 @@ final class VMController: ObservableObject {
             withTimeInterval: 2, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refreshJITLive() }
         }
+        // Tolerance lets the system coalesce wakeups with
+        // other timers instead of waking the CPU exactly on
+        // every deadline; 2 s JIT detection tolerates +0.5 s.
+        jitMonitorTimer?.tolerance = 0.5
     }
 
     private func refreshJITLive() {
@@ -732,7 +739,10 @@ final class VMController: ObservableObject {
                     self?.jitWaitTimer = nil
                     return
                 }
-                self.jitAttachedNow = JITManager.isDebuggerAttachedNow
+                let attached = JITManager.isDebuggerAttachedNow
+                if self.jitAttachedNow != attached {
+                    self.jitAttachedNow = attached
+                }
                 if self.jitWaitCountdown > 0 {
                     self.jitWaitCountdown -= 1
                     if self.jitWaitCountdown > 0 { return }
@@ -968,7 +978,13 @@ final class VMController: ObservableObject {
             autoTierStreak = 1
         }
         let tier = autoTier ?? decision.tier
-        let text = "🤖 \(tier.icon) \(tier.rawValue) · нагрузка \(decision.loadScore)% · \(decision.reason)"
+        // Published text excludes the volatile loadScore: it
+        // changed nearly every 5 s tick and rebuilt every view
+        // observing vm (settings form, chat, display chrome)
+        // for a number nobody watches that closely. Tier and
+        // reason change rarely; score stays in the journal
+        // line on tier change.
+        let text = "🤖 \(tier.icon) \(tier.rawValue) · \(decision.reason)"
         if autoText != text { autoText = text }
         if autoFPSCap != decision.fpsCap {
             autoFPSCap = decision.fpsCap
@@ -1087,6 +1103,7 @@ final class VMController: ObservableObject {
         dynResTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.dynamicResolutionTick() }
         }
+        dynResTimer?.tolerance = 1
     }
 
     private func dynamicResolutionTick() {
@@ -1256,6 +1273,7 @@ final class VMController: ObservableObject {
                 if !self.vnc.idleThrottled { self.applyGovernor() }
             }
         }
+        idleTimer?.tolerance = 5
     }
 
     /// COMBO "auto-pause": backgrounding the app pauses the guest
@@ -1945,7 +1963,11 @@ final class ConsoleStore: ObservableObject {
         if pending.isEmpty { pending.reserveCapacity(8192) }
         pending += chunk
         pendingUTF8 += chunk.utf8.count
-        if pendingUTF8 > 32_000 {
+        // Amortized trim: cutting to 32k on every chunk past
+        // the cap copied 32 KB + rescanned utf8.count per
+        // 8 KB of guest flood (~8x copy work). Trim only at
+        // 2x the cap, back to the cap: O(1) amortized.
+        if pendingUTF8 > 64_000 {
             pending = String(pending.suffix(32_000))
             pendingUTF8 = pending.utf8.count
         }
@@ -1969,7 +1991,10 @@ final class ConsoleStore: ObservableObject {
         text += pending
         pending = ""
         pendingUTF8 = 0
-        if text.count > 24_000 {
+        // Same amortization: suffix copy only when history
+        // doubles past the kept window, not every 200 ms
+        // flush during a flood.
+        if text.count > 32_000 {
             text = String(text.suffix(16_000))
         }
     }

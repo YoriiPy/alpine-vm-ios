@@ -163,8 +163,9 @@ final class GuestAudio {
         try? session.setCategory(.playback, mode: .default,
                                  options: [.mixWithOthers])
         try? session.setPreferredSampleRate(Double(Self.sampleRate))
-        // Ask for 3 ms; the system decides (read back in start()).
-        try? session.setPreferredIOBufferDuration(0.003)
+        // Ask for 5 ms; the system decides (read back in start()).
+        // 3 ms meant ~333 render callbacks/s even in silence.
+        try? session.setPreferredIOBufferDuration(0.005)
         try? session.setActive(true)
     }
 
@@ -191,7 +192,9 @@ final class GuestAudio {
         var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
         while !shouldStop {
             pfd.revents = 0
-            let ready = poll(&pfd, 1, 20)  // 20 ms: stop latency cap
+            let ready = poll(&pfd, 1, 100)  // 100 ms: stop latency cap;
+            // data wakes poll instantly, the timeout is only the
+            // idle wakeup rate (was 50/s on a P-core thread)
             if ready < 0 {
                 if errno == EINTR { continue }
                 break

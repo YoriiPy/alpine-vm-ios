@@ -453,6 +453,19 @@ final class Engine {
         return "tcg,thread=\(multi ? "multi" : "single"),tb-size=\(config.effectiveTBSizeMB)"
     }
 
+    /// Extra virtqueues only pay when vCPUs really run in
+    /// parallel. On the iOS 26/27 single-thread TCG path all
+    /// vCPUs timeshare one host thread, so cores-many queues
+    /// just multiply virtqueue interrupts and guest lock
+    /// traffic for zero parallelism.
+    private static func virtioQueues(_ config: VMConfig,
+                                     mode: EngineMode) -> Int {
+        if mode == .jit, JITManager.hasJITEngine {
+            if #available(iOS 26.0, *) { return 1 }
+        }
+        return max(1, config.effectiveCores)
+    }
+
     static func arguments(config rawConfig: VMConfig, paths: Paths,
                           mode: EngineMode = .jit) -> [String] {
         var config = rawConfig
@@ -544,9 +557,9 @@ final class Engine {
             // iothread: block IO off the main loop thread.
             "-object", "iothread,id=io1",
             "-drive", "file=\(paths.disk.path),format=raw,if=none,id=disk0,cache=writeback,discard=unmap,detect-zeroes=unmap,aio=threads",
-            "-device", "virtio-blk-pci,drive=disk0,iothread=io1,num-queues=\(config.effectiveCores)",
-            "-drive", "file=\(paths.modloop.path),format=raw,if=none,id=modloop0,readonly=on,aio=threads",
-            "-device", "virtio-blk-pci,drive=modloop0,iothread=io1,num-queues=\(config.effectiveCores)",
+            "-device", "virtio-blk-pci,drive=disk0,iothread=io1,num-queues=\(virtioQueues(config, mode: mode))",
+            "-drive", "file=\(paths.modloop.path),format=raw,if=none,id=modloop0,readonly=on,cache=unsafe,aio=threads",
+            "-device", "virtio-blk-pci,drive=modloop0,iothread=io1,num-queues=\(virtioQueues(config, mode: mode))",
             // Modern virtio only: no legacy transport emulation.
             "-global", "virtio-pci.disable-legacy=on",
             "-chardev", "socket,id=ser0,path=\(paths.serialSocket.path),server=on,wait=off",
@@ -584,12 +597,13 @@ final class Engine {
             // AVAudioSourceNode + lock-free ring. Fixed 48 kHz
             // stereo s16 = iPhone native rate, no guest
             // resampling. timer-period/buffer-length are
-            // microseconds: 1 ms timer + 10 ms backend buffer is
-            // the low-latency floor; the adaptive ring target
+            // microseconds: 4 ms timer + 20 ms backend buffer
+            // (1 ms meant QEMU's audio timer woke 1000x/s even
+            // in silence); the adaptive ring target
             // (25-80 ms) absorbs the underrun jitter this
             // creates under TCG instead of a fixed big buffer.
             a += ["-audiodev",
-                  "wav,id=snd0,path=\(paths.audioFIFO.path),timer-period=1000,out.fixed-settings=on,out.frequency=48000,out.channels=2,out.format=s16,out.buffer-length=10000",
+                  "wav,id=snd0,path=\(paths.audioFIFO.path),timer-period=4000,out.fixed-settings=on,out.frequency=48000,out.channels=2,out.format=s16,out.buffer-length=20000",
                   "-device", "virtio-sound-pci,audiodev=snd0,streams=1"]
         }
         if config.enableGraphics {
@@ -651,16 +665,22 @@ final class Engine {
     }
 
     private func qmpSend(_ text: String) {
-        guard qmpFD >= 0, !text.isEmpty else { return }
+        let fd = qmpFD
+        guard fd >= 0, !text.isEmpty else { return }
         let bytes = Array(text.utf8)
-        bytes.withUnsafeBufferPointer { buf in
-            var sent = 0
-            while sent < buf.count {
-                let n = write(qmpFD, buf.baseAddress! + sent,
-                              buf.count - sent)
-                if n < 0, errno == EINTR { continue }
-                if n <= 0 { return }
-                sent += n
+        // Same queue as serial: a wedged QEMU with a full QMP
+        // socket buffer used to block write() on the main
+        // actor (pause/stop/throttle) and freeze UI forever.
+        sendQueue.async {
+            bytes.withUnsafeBufferPointer { buf in
+                var sent = 0
+                while sent < buf.count {
+                    let n = write(fd, buf.baseAddress! + sent,
+                                  buf.count - sent)
+                    if n < 0, errno == EINTR { continue }
+                    if n <= 0 { return }
+                    sent += n
+                }
             }
         }
     }
@@ -713,17 +733,26 @@ final class Engine {
 
     private func startReader(fd: Int32) {
         let t = Thread { [weak self] in
-            var buf = [UInt8](repeating: 0, count: 8192)
+            var buf = [UInt8](repeating: 0, count: 32768)
             // A multi-byte UTF-8 scalar split across reads used
             // to make String(bytes:) fail and drop the whole
-            // 8 KB chunk (Cyrillic guest output). Carry the
+            // chunk (Cyrillic guest output). Carry the
             // incomplete tail into the next read.
             var pending: [UInt8] = []
-            while true {
-                let n = read(fd, &buf, buf.count)
-                if n < 0, errno == EINTR { continue }
-                if n <= 0 { break }
-                pending.append(contentsOf: buf[0..<n])
+            pending.reserveCapacity(65536)
+            // Batching: every emitted chunk becomes a Task on
+            // the main actor plus a String copy. A guest
+            // flooding serial (yes, apk upgrade, dmesg) used
+            // to enqueue those tasks faster than main could
+            // drain them — unbounded queue, unbounded memory,
+            // the 32 KB console cap sits after the queue and
+            // cannot save it. Coalesce here instead: emit at
+            // 64 KB, or when the guest pauses for 16 ms.
+            // Interactive echo gains at most 16 ms.
+            var pfd = pollfd(fd: fd, events: Int16(POLLIN),
+                             revents: 0)
+            var batchStart = Date.distantPast
+            func emit() {
                 // Lossy-decode all but a possible incomplete
                 // trailing scalar (<=3 bytes). Binary guest
                 // output used to grow pending without bound
@@ -739,12 +768,34 @@ final class Engine {
                     }
                 }
                 let cut = pending.count - keep
-                if cut > 0 {
-                    self?.onOutput?(String(
-                        decoding: pending[0..<cut], as: UTF8.self))
-                    pending.removeFirst(cut)
-                }
+                guard cut > 0 else { return }
+                self?.onOutput?(String(
+                    decoding: pending[0..<cut], as: UTF8.self))
+                pending.removeFirst(cut)
             }
+            while true {
+                let n = read(fd, &buf, buf.count)
+                if n < 0, errno == EINTR { continue }
+                if n <= 0 { break }
+                if pending.isEmpty { batchStart = Date() }
+                pending.append(contentsOf: buf[0..<n])
+                // Size cap, plus age cap: a slow trickle with
+                // gaps under 16 ms must not hold output hostage
+                // until 64 KB accumulate.
+                if pending.count >= 65536
+                    || Date().timeIntervalSince(batchStart) > 0.25 {
+                    emit()
+                    continue
+                }
+                // More already queued? Keep coalescing without
+                // waiting; only a real pause flushes.
+                pfd.revents = 0
+                let ready = poll(&pfd, 1, 16)
+                if ready == 0 { emit() }
+                // ready > 0: loop and read more into the batch.
+                // ready < 0 (EINTR): loop; read handles it.
+            }
+            emit()
         }
         t.name = "serial-reader"
         readThread = t

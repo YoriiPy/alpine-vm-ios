@@ -16,15 +16,21 @@ struct PadOverlayView: View {
 
     /// Elements with a finger down or a hold latch on.
     @State private var active: Set<String> = []
-    /// keysym -> how many elements currently hold it.
-    @State private var heldCounts: [UInt32: Int] = [:]
-    @State private var turboTasks: [String: Task<Void, Never>] = [:]
-    /// Bumped on every turbo start/stop: a cancelled task that
-    /// wakes late must not release a newer press of the element.
-    @State private var turboGeneration: [String: Int] = [:]
-    /// Elements whose turbo task currently holds a press, so
-    /// finger-up releases exactly that press and no other's.
-    @State private var turboPressed: Set<String> = []
+    /// Non-visual bookkeeping in a plain box, NOT @State:
+    /// turbo press/release mutated @State 60x/s and rebuilt
+    /// every neon button (gradients + shadows) each time,
+    /// though only `active` is visual.
+    private final class PadBox {
+        /// keysym -> how many elements currently hold it.
+        var heldCounts: [UInt32: Int] = [:]
+        var turboTasks: [String: Task<Void, Never>] = [:]
+        /// Bumped on every turbo start/stop: a cancelled task
+        /// that wakes late must not release a newer press.
+        var turboGeneration: [String: Int] = [:]
+        /// Elements whose turbo task currently holds a press.
+        var turboPressed: Set<String> = []
+    }
+    @State private var box = PadBox()
 
     var body: some View {
         GeometryReader { geo in
@@ -120,10 +126,10 @@ struct PadOverlayView: View {
             guard active.remove(element.id) != nil else { return }
             // The task releases its current press itself; if it
             // is between repeats there is nothing held.
-            turboGeneration[element.id, default: 0] += 1
-            turboTasks[element.id]?.cancel()
-            turboTasks[element.id] = nil
-            if turboPressed.remove(element.id) != nil {
+            box.turboGeneration[element.id, default: 0] += 1
+            box.turboTasks[element.id]?.cancel()
+            box.turboTasks[element.id] = nil
+            if box.turboPressed.remove(element.id) != nil {
                 release(element)
             }
         case .hold:
@@ -139,17 +145,17 @@ struct PadOverlayView: View {
 
     private func startTurbo(_ element: PadElement) {
         let halfNs = UInt64(500_000_000 / max(element.turboHz, 1))
-        turboGeneration[element.id, default: 0] += 1
-        let generation = turboGeneration[element.id, default: 0]
-        turboTasks[element.id] = Task { @MainActor in
+        box.turboGeneration[element.id, default: 0] += 1
+        let generation = box.turboGeneration[element.id, default: 0]
+        box.turboTasks[element.id] = Task { @MainActor in
             while !Task.isCancelled,
-                  turboGeneration[element.id] == generation {
+                  box.turboGeneration[element.id] == generation {
                 press(element)
-                turboPressed.insert(element.id)
+                box.turboPressed.insert(element.id)
                 try? await Task.sleep(nanoseconds: halfNs)
-                guard turboGeneration[element.id] == generation
+                guard box.turboGeneration[element.id] == generation
                 else { break }
-                turboPressed.remove(element.id)
+                box.turboPressed.remove(element.id)
                 release(element)
                 if Task.isCancelled { break }
                 try? await Task.sleep(nanoseconds: halfNs)
@@ -159,8 +165,8 @@ struct PadOverlayView: View {
 
     private func press(_ element: PadElement) {
         for keysym in element.bindings {
-            let count = (heldCounts[keysym] ?? 0) + 1
-            heldCounts[keysym] = count
+            let count = (box.heldCounts[keysym] ?? 0) + 1
+            box.heldCounts[keysym] = count
             if count == 1 { vnc.key(keysym, down: true) }
         }
         noteInput()
@@ -168,27 +174,27 @@ struct PadOverlayView: View {
 
     private func release(_ element: PadElement) {
         for keysym in element.bindings {
-            guard let count = heldCounts[keysym], count > 0 else {
+            guard let count = box.heldCounts[keysym], count > 0 else {
                 continue // already force-released by releaseAll
             }
             if count == 1 {
-                heldCounts[keysym] = nil
+                box.heldCounts[keysym] = nil
                 vnc.key(keysym, down: false)
             } else {
-                heldCounts[keysym] = count - 1
+                box.heldCounts[keysym] = count - 1
             }
         }
     }
 
     private func releaseAll() {
-        for id in turboTasks.keys {
-            turboGeneration[id, default: 0] += 1
+        for id in box.turboTasks.keys {
+            box.turboGeneration[id, default: 0] += 1
         }
-        for task in turboTasks.values { task.cancel() }
-        turboTasks.removeAll()
-        for keysym in heldCounts.keys { vnc.key(keysym, down: false) }
-        heldCounts.removeAll()
-        turboPressed.removeAll()
+        for task in box.turboTasks.values { task.cancel() }
+        box.turboTasks.removeAll()
+        for keysym in box.heldCounts.keys { vnc.key(keysym, down: false) }
+        box.heldCounts.removeAll()
+        box.turboPressed.removeAll()
         active.removeAll()
     }
 

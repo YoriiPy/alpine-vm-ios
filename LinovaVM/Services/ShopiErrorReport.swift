@@ -237,10 +237,18 @@ enum ShopiAutoReport {
 
     /// Send everything queued. Called on launch and
     /// after a crash report is prepared.
+    /// One POST at a time: flush() is called from launch,
+    /// enqueue and (formerly) every config change; without
+    /// this guard a slow endpoint spawned parallel duplicate
+    /// POSTs of the same 24 KB report.
+    private static var flushInFlight = false
+
     static func flush() {
-        guard isEnabled, let url = endpoint else { return }
+        guard isEnabled, let url = endpoint,
+              !flushInFlight else { return }
         let queue = loadQueue()
         guard let item = queue.first else { return }
+        flushInFlight = true
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.timeoutInterval = 15
@@ -255,6 +263,7 @@ enum ShopiAutoReport {
             let code = (resp as? HTTPURLResponse)?
                 .statusCode ?? 0
             DispatchQueue.main.async {
+                flushInFlight = false
                 if err == nil, (200..<300).contains(code) {
                     var sent = UserDefaults.standard
                         .stringArray(forKey: sentKey) ?? []

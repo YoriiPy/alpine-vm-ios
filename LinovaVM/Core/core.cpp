@@ -366,12 +366,21 @@ int core_dirty_runs(const uint64_t *mask, int tiles_x, int tiles_y,
     if ((int64_t)tiles_x * 64 < fb_w || (int64_t)tiles_y * 64 < fb_h)
         return -1;  // mask layout does not cover the frame
     int count = 0;
-    int prev_start = 0, prev_count = 0;  // rects ending at previous row
+    // Candidate rects that can still grow into the next row:
+    // only rects created or merged in the previous row. The
+    // old code rescanned every rect from all previous rows
+    // for every run — O(runs^2), ~125k iterations/frame on
+    // checkerboard dirt at 2560x1600. Indices live in fixed
+    // stack arrays; past the cap we fall back to scanning
+    // all rects (still correct, just the old price).
+    int cand[1024], next_cand[1024];
+    int cand_count = 0;
+    bool cand_overflow = false;
     for (int ty = 0; ty < tiles_y; ++ty) {
         const int y = ty << 6;
         const int rh = std::min(64, fb_h - y);
         if (rh <= 0) break;
-        int row_start = count, row_count = 0;
+        int next_count = 0;
         int tx = 0;
         while (tx < tiles_x) {
             int idx = ty * tiles_x + tx;
@@ -385,28 +394,44 @@ int core_dirty_runs(const uint64_t *mask, int tiles_x, int tiles_y,
             const int x = tx0 << 6;
             const int rw = std::min((tx - tx0) << 6, fb_w - x);
             if (rw <= 0) continue;
-            // Vertical merge with an identical run from the row above.
-            bool merged = false;
-            for (int i = prev_start; i < prev_start + prev_count; ++i) {
-                if (out[i].x == x && out[i].w == rw &&
-                    out[i].y + out[i].h == y) {
-                    out[i].h += rh;
-                    merged = true;
-                    break;
+            // Vertical merge with an identical run above.
+            int merged_idx = -1;
+            if (!cand_overflow) {
+                for (int i = 0; i < cand_count; ++i) {
+                    CoreRect &r = out[cand[i]];
+                    if (r.x == x && r.w == rw && r.y + r.h == y) {
+                        r.h += rh;
+                        merged_idx = cand[i];
+                        break;
+                    }
+                }
+            } else {
+                for (int i = 0; i < count; ++i) {
+                    if (out[i].x == x && out[i].w == rw &&
+                        out[i].y + out[i].h == y) {
+                        out[i].h += rh;
+                        merged_idx = i;
+                        break;
+                    }
                 }
             }
-            if (merged) continue;
+            if (merged_idx >= 0) {
+                if (next_count < 1024)
+                    next_cand[next_count++] = merged_idx;
+                else
+                    cand_overflow = true;
+                continue;
+            }
             if (count >= out_cap) return -1;
-            out[count++] = CoreRect{x, y, rw, rh};
-            ++row_count;
+            out[count] = CoreRect{x, y, rw, rh};
+            if (next_count < 1024)
+                next_cand[next_count++] = count;
+            else
+                cand_overflow = true;
+            ++count;
         }
-        // Rects that can still grow are this row's new ones plus
-        // merged ones from above; merged ones sit before row_start,
-        // so scan from prev_start. Extended rects keep y+h == next
-        // row top; stale ones fail that check and never re-merge.
-        prev_count = (row_start - prev_start) + row_count;
-        // prev_start stays: merged rects keep their slots.
-        (void)row_start;
+        cand_count = next_count;
+        for (int i = 0; i < next_count; ++i) cand[i] = next_cand[i];
     }
     return count;
 }

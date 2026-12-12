@@ -71,8 +71,15 @@ enum GuestControl {
         while Date() < deadline {
             try? await Task.sleep(nanoseconds: 400_000_000)
             let text = vm.consoleStore.text
-            guard text.count > start else { continue }
-            let fresh = String(text.dropFirst(start))
+            // Console history is trimmed to a suffix, so
+            // `start` can point past the end after a flood —
+            // then search the whole (unique-tagged) window
+            // instead of never seeing END. Cap the copied
+            // window so a 180 s apk run does not recopy an
+            // ever-growing tail 2.5x/s.
+            let fresh = text.count > start
+                ? String(text.dropFirst(start).suffix(32_000))
+                : String(text.suffix(32_000))
             if let end = fresh.range(of: "\(tag)-END-") {
                 let body = fresh[..<end.lowerBound]
                 let lines = body.split(separator: "\n")
