@@ -176,6 +176,50 @@ final class VMController: ObservableObject {
     let usage = UsageStats()
     private let store = ImageStore()
     private let engine = Engine()
+    /// Serial queue for every disk-file operation (snapshot
+    /// clone/fingerprint/preview, restore swap, ghost backup,
+    /// slot deletion). VMController is @MainActor, so these
+    /// used to run synchronously on main: an APFS clone is
+    /// fast, but the non-APFS fallback is a full multi-GB
+    /// copyItem, the preview is a framebuffer copy + render +
+    /// JPEG encode, and deleting a multi-GB slot is not free
+    /// either — each froze the UI for its whole duration.
+    /// Serial, so a queued delete can never race the clone
+    /// that follows it. diskBusy is the main-side interlock
+    /// the synchronous version got for free: start() and a
+    /// second snapshot/restore must not interleave with an
+    /// in-flight clone of the live disk.
+    private let diskQueue = DispatchQueue(
+        label: "linovavm.disk", qos: .utility)
+    private var diskBusy = false
+
+    private func diskWork<T>(
+        _ work: @escaping () -> T) async -> T {
+        await withCheckedContinuation { cont in
+            diskQueue.async { cont.resume(returning: work()) }
+        }
+    }
+
+    /// Download-progress gate, checked on the caller's thread
+    /// BEFORE hopping to main: URLSession progress can fire
+    /// hundreds of times/s, and the old code created a
+    /// MainActor task for every callback just to discover
+    /// the change was under 1% and drop it.
+    private final class ProgressGate {
+        private let lock = NSLock()
+        private var lastSent = -1.0
+        func worthSending(_ p: Double) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            if p >= 1 || lastSent < 0
+                || abs(p - lastSent) >= 0.01 {
+                lastSent = p >= 1 ? -1 : p
+                return true
+            }
+            return false
+        }
+    }
+    private nonisolated let progressGate = ProgressGate()
     private let configKey = "vmConfig"
     private let snapshotsKey = "snapshots"
     private let customProfileKey = "customProfile"
@@ -397,12 +441,9 @@ final class VMController: ObservableObject {
         imageStatus = "Скачиваю \(pack.title)…"
         do {
             try await store.downloadPack(pack) { [weak self] p in
-                Task { @MainActor in
-                    guard let self else { return }
-                    if abs(p - self.downloadProgress) >= 0.01 || p >= 1 {
-                        self.downloadProgress = p
-                    }
-                }
+                guard let self,
+                      self.progressGate.worthSending(p) else { return }
+                Task { @MainActor in self.downloadProgress = p }
             }
             await store.setActivePack(pack.id)
             UserDefaults.standard.set(true, forKey: "imageJustDownloaded")
@@ -464,7 +505,11 @@ final class VMController: ObservableObject {
         // into the same files from install + start.
         guard state == .stopped || state == .error
               || state == .waitingJIT,
-              !startInProgress, !imageBusy else { return }
+              !startInProgress, !imageBusy,
+              // A snapshot/restore clone of the disk is still
+              // running on diskQueue: booting QEMU on the same
+              // file mid-copy corrupts the copy (or the disk).
+              !diskBusy else { return }
         let continuingAfterJITWait = state == .waitingJIT
         jitWaitTimer?.invalidate()
         jitWaitTimer = nil
@@ -491,14 +536,11 @@ final class VMController: ObservableObject {
             append("Скачиваю \(await store.activePack.title) (aarch64)…\n")
             do {
                 try await store.downloadImages { [weak self] p in
-                    Task { @MainActor in
-                        guard let self else { return }
-                        // URLSession progress fires very often; only
-                        // republish on a visible (>=1%) change.
-                        if abs(p - self.downloadProgress) >= 0.01 || p >= 1 {
-                            self.downloadProgress = p
-                        }
-                    }
+                    // Gate before the main hop (see ProgressGate).
+                    guard let self,
+                          self.progressGate.worthSending(p)
+                    else { return }
+                    Task { @MainActor in self.downloadProgress = p }
                 }
                 UserDefaults.standard.set(true, forKey: "imageJustDownloaded")
             } catch {
@@ -785,6 +827,8 @@ final class VMController: ObservableObject {
                 self.vnc.connect(port: self.config.vncPort)
             }
         }
+        // Reconnect timing tolerates coalesced wakeups.
+        vncWatchdog?.tolerance = 1
     }
 
     /// Graceful shutdown: QMP system_powerdown, guest powers itself
@@ -1435,43 +1479,72 @@ final class VMController: ObservableObject {
     }
 
     private func makeGhostBackup() async {
-        let fm = FileManager.default
         let disk = await store.diskPath
-        guard fm.fileExists(atPath: disk.path) else {
+        guard FileManager.default.fileExists(atPath: disk.path)
+        else {
             append("[Ghost: диска ещё нет, откатывать нечего]\n")
             return
         }
-        try? fm.removeItem(at: ghostBackupURL)
-        do {
-            try cloneFile(from: disk, to: ghostBackupURL)
+        let backup = ghostBackupURL
+        // Clone (or the full-copy fallback) off main; start()
+        // awaits this, so the engine still never boots on a
+        // half-copied disk.
+        let error = await diskWork { () -> String? in
+            try? FileManager.default.removeItem(at: backup)
+            do {
+                try Self.cloneFile(from: disk, to: backup)
+                return nil
+            } catch {
+                return error.localizedDescription
+            }
+        }
+        if let error {
+            append("[Ghost: не удалось сохранить диск: \(error)]\n")
+        } else {
             ghostBackupReady = true
             append("[Ghost-сессия: диск сохранён, после выключения предложу откат]\n")
-        } catch {
-            append("[Ghost: не удалось сохранить диск: \(error.localizedDescription)]\n")
         }
     }
 
     func ghostRollback() async {
         guard state == .stopped, ghostBackupReady,
-              !startInProgress else { return }
-        let fm = FileManager.default
+              !startInProgress, !diskBusy else { return }
+        diskBusy = true
+        defer { diskBusy = false }
         let disk = await store.diskPath
-        do {
-            if fm.fileExists(atPath: disk.path) { try fm.removeItem(at: disk) }
-            try cloneFile(from: ghostBackupURL, to: disk)
-            append("[Ghost: изменения сессии откачены]\n")
-            ghostDiscard()
-        } catch {
+        let backup = ghostBackupURL
+        let error = await diskWork { () -> String? in
+            let fm = FileManager.default
+            do {
+                if fm.fileExists(atPath: disk.path) {
+                    try fm.removeItem(at: disk)
+                }
+                try Self.cloneFile(from: backup, to: disk)
+                return nil
+            } catch {
+                return error.localizedDescription
+            }
+        }
+        if let error {
             // Keep the backup (and the offer) on failure: the
             // disk may already be deleted above, so discarding
             // the only copy here would lose both.
-            append("[Ghost: ошибка отката: \(error.localizedDescription). Резервная копия сохранена.]\n")
+            append("[Ghost: ошибка отката: \(error). Резервная копия сохранена.]\n")
             ghostRollbackPending = true
+        } else {
+            append("[Ghost: изменения сессии откачены]\n")
+            ghostDiscard()
         }
     }
 
     func ghostDiscard() {
-        try? FileManager.default.removeItem(at: ghostBackupURL)
+        // Deleting a multi-GB backup synchronously on main
+        // hitched the UI; the serial disk queue also orders
+        // this removal before any later ghost clone.
+        let backup = ghostBackupURL
+        diskQueue.async {
+            try? FileManager.default.removeItem(at: backup)
+        }
         ghostBackupReady = false
         ghostRollbackPending = false
     }
@@ -1483,12 +1556,29 @@ final class VMController: ObservableObject {
         await makeSnapshot(named: nil, autoBackup: false)
     }
 
+    /// Acquires the diskBusy interlock; used by the manual
+    /// button and by auto-snapshot on start/stop (start runs
+    /// with startInProgress set, hence no such guard here —
+    /// diskBusy alone serializes against other disk work).
+    @discardableResult
+    private func makeSnapshot(named: String?,
+                              autoBackup: Bool) async -> Bool {
+        guard !diskBusy else { return false }
+        diskBusy = true
+        defer { diskBusy = false }
+        return await makeSnapshotLocked(named: named,
+                                        autoBackup: autoBackup)
+    }
+
     /// Snapshot slot: APFS clone + preview of the last guest frame
     /// (the VNC framebuffer survives disconnect) + metadata.
     /// Preview is a 320px JPEG, tens of KB — the slot list reads
     /// like a photo timeline instead of identical timestamps.
+    /// Caller must hold diskBusy (see makeSnapshot/restore/start
+    /// paths); the clone + fingerprint + preview themselves run
+    /// on diskQueue, never on main.
     @discardableResult
-    private func makeSnapshot(named: String?, autoBackup: Bool,
+    private func makeSnapshotLocked(named: String?, autoBackup: Bool,
                               protecting protectedID: UUID? = nil) async -> Bool {
         // .error included: after a failed start the disk copy is
         // still useful, and auto-snapshot before a retry from
@@ -1497,61 +1587,78 @@ final class VMController: ObservableObject {
             append("Снапшот делается только при остановленной VM.\n")
             return false
         }
-        let fm = FileManager.default
         let folder = await store.snapshotsFolder
         let disk = await store.diskPath
-        guard fm.fileExists(atPath: disk.path) else {
+        guard FileManager.default.fileExists(atPath: disk.path) else {
             append("Диска ещё нет — сначала запусти Alpine.\n")
             return false
         }
-        do {
-            try fm.createDirectory(at: folder, withIntermediateDirectories: true)
-            let stamp = Int(Date().timeIntervalSince1970)
-            let name = "snapshot-\(stamp)-\(UUID().uuidString.prefix(8)).img"
-            let slotURL = folder.appendingPathComponent(name)
-            try cloneFile(from: disk, to: slotURL)
-            let preview = saveSnapshotPreview(folder: folder, stamp: stamp)
+        let stamp = Int(Date().timeIntervalSince1970)
+        let name = "snapshot-\(stamp)-\(UUID().uuidString.prefix(8)).img"
+        let slotURL = folder.appendingPathComponent(name)
+        let vnc = self.vnc
+        // Everything heavy in one diskQueue pass: directory,
+        // clone (full-copy fallback = gigabytes), preview
+        // (framebuffer copy + thumbnail render + JPEG encode
+        // + write), size, sampled fingerprint (768 KB read).
+        let result = await diskWork {
+            () -> (preview: String?, bytes: Int64,
+                   fingerprint: UInt32?, error: String?) in
+            let fm = FileManager.default
+            do {
+                try fm.createDirectory(at: folder,
+                                       withIntermediateDirectories: true)
+                try Self.cloneFile(from: disk, to: slotURL)
+            } catch {
+                return (nil, 0, nil, error.localizedDescription)
+            }
+            let preview = Self.saveSnapshotPreview(
+                vnc: vnc, folder: folder, stamp: stamp)
             let bytes = (try? fm.attributesOfItem(atPath: disk.path)[.size]
                 as? NSNumber)?.int64Value ?? 0
             // Fingerprint the clone itself, not the source: a
             // silently truncated clone is caught at restore time.
             let fp = Self.sampledFingerprint(of: slotURL)
-            usage.recordAction()
-            snapshots.append(Snapshot(
-                name: named ?? "Снапшот \(snapshots.filter { !$0.autoBackup }.count + 1)",
-                date: Date(), fileName: name,
-                previewFileName: preview, diskBytes: bytes,
-                profileName: config.profileDisplayName,
-                autoBackup: autoBackup, fingerprint: fp))
-            if autoBackup { await pruneAutoBackups(protecting: protectedID) }
-            saveSnapshots()
-            append(autoBackup ? "Авто-бэкап перед откатом сохранён.\n"
-                              : "Снапшот сохранён.\n")
-            return true
-        } catch {
-            append("Ошибка снапшота: \(error.localizedDescription)\n")
+            return (preview, bytes, fp, nil)
+        }
+        if let error = result.error {
+            append("Ошибка снапшота: \(error)\n")
             return false
         }
+        usage.recordAction()
+        snapshots.append(Snapshot(
+            name: named ?? "Снапшот \(snapshots.filter { !$0.autoBackup }.count + 1)",
+            date: Date(), fileName: name,
+            previewFileName: result.preview, diskBytes: result.bytes,
+            profileName: config.profileDisplayName,
+            autoBackup: autoBackup, fingerprint: result.fingerprint))
+        if autoBackup { await pruneAutoBackups(protecting: protectedID) }
+        saveSnapshots()
+        append(autoBackup ? "Авто-бэкап перед откатом сохранён.\n"
+                          : "Снапшот сохранён.\n")
+        return true
     }
 
-    private func saveSnapshotPreview(folder: URL, stamp: Int) -> String? {
+    /// diskQueue only (nonisolated): makeImage copies the
+    /// framebuffer under the VNC lock, safe from any thread.
+    private nonisolated static func saveSnapshotPreview(
+        vnc: VNCClient, folder: URL, stamp: Int) -> String? {
         guard let cg = vnc.makeImage() else { return nil }
         let full = UIImage(cgImage: cg)
         let targetW: CGFloat = 320
-        guard full.size.width > targetW else {
-            let name = "preview-\(stamp)-\(UUID().uuidString.prefix(8)).jpg"
-            guard let data = full.jpegData(compressionQuality: 0.7),
-                  (try? data.write(to: folder.appendingPathComponent(name))) != nil
-            else { return nil }
-            return name
-        }
-        let scale = targetW / full.size.width
-        let size = CGSize(width: targetW, height: full.size.height * scale)
-        let thumb = UIGraphicsImageRenderer(size: size).image { _ in
-            full.draw(in: CGRect(origin: .zero, size: size))
-        }
         let name = "preview-\(stamp)-\(UUID().uuidString.prefix(8)).jpg"
-        guard let data = thumb.jpegData(compressionQuality: 0.7),
+        let image: UIImage
+        if full.size.width > targetW {
+            let scale = targetW / full.size.width
+            let size = CGSize(width: targetW,
+                              height: full.size.height * scale)
+            image = UIGraphicsImageRenderer(size: size).image { _ in
+                full.draw(in: CGRect(origin: .zero, size: size))
+            }
+        } else {
+            image = full
+        }
+        guard let data = image.jpegData(compressionQuality: 0.7),
               (try? data.write(to: folder.appendingPathComponent(name))) != nil
         else { return nil }
         return name
@@ -1568,7 +1675,7 @@ final class VMController: ObservableObject {
     /// current disk into an auto-backup slot, so a wrong restore
     /// is itself undoable. Classic VM apps restore destructively.
     func restoreSnapshot(_ snap: Snapshot) async {
-        guard state == .stopped, !startInProgress else {
+        guard state == .stopped, !startInProgress, !diskBusy else {
             append("Откат — только при остановленной VM.\n")
             return
         }
@@ -1576,29 +1683,34 @@ final class VMController: ObservableObject {
             append("Имя файла снапшота повреждено, откат отменён.\n")
             return
         }
-        let fm = FileManager.default
+        diskBusy = true
+        defer { diskBusy = false }
         let src = await store.snapshotsFolder.appendingPathComponent(snap.fileName)
         let disk = await store.diskPath
-        guard fm.fileExists(atPath: src.path) else {
+        guard FileManager.default.fileExists(atPath: src.path) else {
             append("Файл снапшота «\(snap.name)» не найден.\n")
             return
         }
         // Integrity gate BEFORE anything destructive: exact size
         // (when recorded) + sampled CRC32C fingerprint. A
         // truncated/corrupt slot must never replace a live disk.
-        let srcBytes = (try? fm.attributesOfItem(atPath: src.path)[.size]
-            as? NSNumber)?.int64Value ?? -1
-        if snap.diskBytes > 0 && srcBytes != snap.diskBytes {
-            append("Снапшот «\(snap.name)» повреждён: размер \(srcBytes) вместо \(snap.diskBytes). Откат отменён, текущий диск не тронут.\n")
+        // Reads run on diskQueue, not main.
+        let check = await diskWork { () -> (bytes: Int64, fp: UInt32?) in
+            let bytes = (try? FileManager.default
+                .attributesOfItem(atPath: src.path)[.size]
+                as? NSNumber)?.int64Value ?? -1
+            return (bytes, Self.sampledFingerprint(of: src))
+        }
+        if snap.diskBytes > 0 && check.bytes != snap.diskBytes {
+            append("Снапшот «\(snap.name)» повреждён: размер \(check.bytes) вместо \(snap.diskBytes). Откат отменён, текущий диск не тронут.\n")
             return
         }
-        if let expected = snap.fingerprint,
-           Self.sampledFingerprint(of: src) != expected {
+        if let expected = snap.fingerprint, check.fp != expected {
             append("Снапшот «\(snap.name)» не прошёл проверку целостности (CRC). Откат отменён, текущий диск не тронут.\n")
             return
         }
-        if fm.fileExists(atPath: disk.path) {
-            let ok = await makeSnapshot(
+        if FileManager.default.fileExists(atPath: disk.path) {
+            let ok = await makeSnapshotLocked(
                 named: "Перед откатом к «\(snap.name)»", autoBackup: true,
                 protecting: snap.id)
             guard ok else {
@@ -1612,17 +1724,25 @@ final class VMController: ObservableObject {
         // disk at all (only the auto-backup slot to dig out).
         let tmp = disk.deletingLastPathComponent()
             .appendingPathComponent(".restore-\(UUID().uuidString.prefix(8)).tmp")
-        do {
-            try cloneFile(from: src, to: tmp)
-            if fm.fileExists(atPath: disk.path) {
-                _ = try fm.replaceItemAt(disk, withItemAt: tmp)
-            } else {
-                try fm.moveItem(at: tmp, to: disk)
+        let error = await diskWork { () -> String? in
+            let fm = FileManager.default
+            do {
+                try Self.cloneFile(from: src, to: tmp)
+                if fm.fileExists(atPath: disk.path) {
+                    _ = try fm.replaceItemAt(disk, withItemAt: tmp)
+                } else {
+                    try fm.moveItem(at: tmp, to: disk)
+                }
+                return nil
+            } catch {
+                try? fm.removeItem(at: tmp)
+                return error.localizedDescription
             }
+        }
+        if let error {
+            append("Ошибка отката: \(error). Текущий диск не тронут.\n")
+        } else {
             append("Откачено к «\(snap.name)». Текущее состояние сохранено авто-бэкапом.\n")
-        } catch {
-            try? fm.removeItem(at: tmp)
-            append("Ошибка отката: \(error.localizedDescription). Текущий диск не тронут.\n")
         }
     }
 
@@ -1651,14 +1771,20 @@ final class VMController: ObservableObject {
             return
         }
         let folder = await store.snapshotsFolder
+        var urls: [URL] = []
         if Self.isPlainFileName(snap.fileName) {
-            try? FileManager.default.removeItem(
-                at: folder.appendingPathComponent(snap.fileName))
+            urls.append(folder.appendingPathComponent(snap.fileName))
         }
         if let preview = snap.previewFileName,
            Self.isPlainFileName(preview) {
-            try? FileManager.default.removeItem(
-                at: folder.appendingPathComponent(preview))
+            urls.append(folder.appendingPathComponent(preview))
+        }
+        // Multi-GB slot removal off main (serial disk queue
+        // keeps it ordered vs any clone of the same files).
+        await diskWork {
+            for url in urls {
+                try? FileManager.default.removeItem(at: url)
+            }
         }
         snapshots.removeAll { $0.id == snap.id }
         saveSnapshots()
@@ -1677,18 +1803,24 @@ final class VMController: ObservableObject {
             .sorted { $0.date > $1.date }
         guard autos.count > keep else { return }
         let folder = await store.snapshotsFolder
-        for old in autos.dropFirst(keep) {
+        let doomed = Array(autos.dropFirst(keep))
+        var urls: [URL] = []
+        for old in doomed {
             if Self.isPlainFileName(old.fileName) {
-                try? FileManager.default.removeItem(
-                    at: folder.appendingPathComponent(old.fileName))
+                urls.append(folder.appendingPathComponent(old.fileName))
             }
             if let preview = old.previewFileName,
                Self.isPlainFileName(preview) {
-                try? FileManager.default.removeItem(
-                    at: folder.appendingPathComponent(preview))
+                urls.append(folder.appendingPathComponent(preview))
             }
-            snapshots.removeAll { $0.id == old.id }
         }
+        await diskWork {
+            for url in urls {
+                try? FileManager.default.removeItem(at: url)
+            }
+        }
+        let doomedIDs = Set(doomed.map { $0.id })
+        snapshots.removeAll { doomedIDs.contains($0.id) }
     }
 
     // MARK: - Wide settings: own profile + export/import JSON
@@ -1842,7 +1974,17 @@ final class VMController: ObservableObject {
     private func noteGuestBootOutput(_ text: String) {
         guard state == .booting || state == .running,
               !bootMilestones.contains("login") else { return }
-        bootConsoleTail = String((bootConsoleTail + text).suffix(1024))
+        // Only the last ~1 KB can contain a marker split
+        // across chunks. The old (tail + text).suffix(1024)
+        // copied the whole serial chunk (up to 64 KB from
+        // Engine's batching) and grapheme-scanned it on main
+        // for every chunk of the boot flood. Markers are
+        // ASCII, so a byte tail decoded lossily is exact
+        // where it matters.
+        let tailBytes = Array(text.utf8.suffix(1024))
+        bootConsoleTail = String(
+            (bootConsoleTail + String(decoding: tailBytes,
+                                      as: UTF8.self)).suffix(1024))
         let tail = bootConsoleTail
         if tail.contains("udhcpc:") || tail.contains("OpenRC")
             || tail.contains("Welcome to Alpine")
@@ -1881,7 +2023,8 @@ final class VMController: ObservableObject {
     /// stays instant; catches truncation and gross corruption.
     /// Honest limit: damage outside the windows is not seen —
     /// this is a sanity gate, not a full-disk audit.
-    private static func sampledFingerprint(of url: URL) -> UInt32? {
+    private nonisolated static func sampledFingerprint(
+        of url: URL) -> UInt32? {
         guard let fh = try? FileHandle(forReadingFrom: url) else {
             return nil
         }
@@ -1913,7 +2056,8 @@ final class VMController: ObservableObject {
     /// APFS clone: snapshot/restore is copy-on-write, near-instant
     /// and takes no extra space until the disk diverges. Falls back
     /// to a plain copy on non-APFS volumes.
-    private func cloneFile(from src: URL, to dst: URL) throws {
+    private nonisolated static func cloneFile(
+        from src: URL, to dst: URL) throws {
         let rc = copyfile(src.path, dst.path, nil,
                           copyfile_flags_t(COPYFILE_CLONE | COPYFILE_ALL))
         if rc != 0 {
@@ -1955,20 +2099,29 @@ final class VMController: ObservableObject {
 @MainActor
 final class ConsoleStore: ObservableObject {
     @Published private(set) var text: String = ""
+    private var textUTF8 = 0
     private var pending: String = ""
     private var pendingUTF8 = 0
     private var flushScheduled = false
+
+    /// Last `bytes` UTF-8 bytes as a string. Byte-based on
+    /// purpose: String.suffix(n) counts grapheme clusters,
+    /// an O(n) Unicode scan of the whole flood buffer on
+    /// main per trim. A scalar split at the cut decodes to
+    /// one replacement char in a log view — acceptable.
+    private static func byteTail(_ s: String, _ bytes: Int) -> String {
+        String(decoding: s.utf8.suffix(bytes), as: UTF8.self)
+    }
 
     func append(_ chunk: String) {
         if pending.isEmpty { pending.reserveCapacity(8192) }
         pending += chunk
         pendingUTF8 += chunk.utf8.count
         // Amortized trim: cutting to 32k on every chunk past
-        // the cap copied 32 KB + rescanned utf8.count per
-        // 8 KB of guest flood (~8x copy work). Trim only at
-        // 2x the cap, back to the cap: O(1) amortized.
+        // the cap copied 32 KB per 8 KB of guest flood.
+        // Trim only at 2x the cap, back to the cap.
         if pendingUTF8 > 64_000 {
-            pending = String(pending.suffix(32_000))
+            pending = Self.byteTail(pending, 32_000)
             pendingUTF8 = pending.utf8.count
         }
         guard !flushScheduled else { return }
@@ -1983,19 +2136,22 @@ final class ConsoleStore: ObservableObject {
         pending = ""
         pendingUTF8 = 0
         text = ""
+        textUTF8 = 0
     }
 
     private func flush() {
         flushScheduled = false
         guard !pending.isEmpty else { return }
         text += pending
+        textUTF8 += pendingUTF8
         pending = ""
         pendingUTF8 = 0
-        // Same amortization: suffix copy only when history
-        // doubles past the kept window, not every 200 ms
-        // flush during a flood.
-        if text.count > 32_000 {
-            text = String(text.suffix(16_000))
+        // Same amortization: trim only when history doubles
+        // past the kept window, not every 200 ms flush
+        // during a flood. Byte counts, no grapheme scan.
+        if textUTF8 > 32_000 {
+            text = Self.byteTail(text, 16_000)
+            textUTF8 = text.utf8.count
         }
     }
 }

@@ -93,6 +93,15 @@ void core_blit(uint8_t *fb, int fb_w, int fb_h,
     if (!clip_rect(fb_w, fb_h, x, y, w, h, &cx, &cy, &cw, &rows, &ox, &oy))
         return;
     const uint8_t *s0 = src + ((size_t)oy * w + ox) * 4;
+    // Full-width rect (the common Raw frame: guest redraws the
+    // whole screen) is one contiguous block in both buffers:
+    // a single memcpy instead of `rows` row copies with a
+    // prefetch and call overhead each (720 calls at 720p).
+    if (cx == 0 && ox == 0 && cw == fb_w && w == fb_w) {
+        std::memcpy(fb + (size_t)cy * fb_w * 4, s0,
+                    (size_t)rows * fb_w * 4);
+        return;
+    }
     for (int r = 0; r < rows; ++r) {
         if (r + 1 < rows) prefetch_read(s0 + (size_t)(r + 1) * w * 4);
         copy_row(fb + ((size_t)(cy + r) * fb_w + cx) * 4,
@@ -116,6 +125,15 @@ void core_copy_rect(uint8_t *fb, int fb_w, int fb_h,
     sx = (int)gsx; sy = (int)gsy; dx = (int)gdx; dy = (int)gdy;
     const int row_bytes = (int)gw * 4;
     const int rows = (int)gh;
+    // Full-width vertical scroll (terminal/log output): source
+    // and destination are both contiguous, one memmove does
+    // the whole shift overlap-safely.
+    if (sx == 0 && dx == 0 && gw == fb_w) {
+        std::memmove(fb + (size_t)dy * fb_w * 4,
+                     fb + (size_t)sy * fb_w * 4,
+                     (size_t)rows * fb_w * 4);
+        return;
+    }
     // Overlap: copy away from the overlap direction.
     if (dy > sy) {
         for (int r = rows - 1; r >= 0; --r) {

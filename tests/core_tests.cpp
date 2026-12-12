@@ -159,6 +159,15 @@ void test_blit_clipping() {
     core_blit(fb, 4, 4, src, 0, 0, 0, 4);
     core_blit(fb, 4, 4, src, 0, 0, 4, -1);
     assert(std::memcmp(before, fb, sizeof fb) == 0);
+    // Full-width contiguous path: whole frame, then a band.
+    uint8_t fb2[4 * 4 * 4] = {};
+    core_blit(fb2, 4, 4, src, 0, 0, 4, 4);
+    assert(std::memcmp(fb2, src, sizeof fb2) == 0);
+    uint8_t band[4 * 2 * 4];
+    for (int i = 0; i < 8; ++i) band[i * 4] = (uint8_t)(100 + i);
+    core_blit(fb2, 4, 4, band, 0, 1, 4, 2);
+    assert(fb2[0] == 0 && fb2[16] == 100 && fb2[32] == 104);
+    assert(fb2[48] == 12);  // last row untouched
 }
 
 void test_copy_rect_clipping() {
@@ -246,6 +255,12 @@ void test_copy_rect_overlap() {
     assert(fb[8] == 0 && fb[12] == 1);         // row 1 = old row 0
     assert(fb[16] == 2 && fb[20] == 3);        // row 2 = old row 1
     assert(fb[24] == 4 && fb[28] == 5);        // row 3 = old row 2
+    // Full-width contiguous path: scroll up by one row.
+    uint8_t fb3[2 * 4 * 4] = {};
+    for (int i = 0; i < 8; ++i) fb3[i * 4] = (uint8_t)i;
+    core_copy_rect(fb3, 2, 4, 0, 1, 0, 0, 2, 3);
+    assert(fb3[0] == 2 && fb3[8] == 4 && fb3[16] == 6);
+    assert(fb3[24] == 6);  // last row keeps its old content
 }
 
 void test_audio_ring() {

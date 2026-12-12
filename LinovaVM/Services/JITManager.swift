@@ -103,7 +103,11 @@ enum JITManager {
     /// TCI framework actually present in the bundle (not just
     /// promised by the stamp): a cache/CI mixup must degrade
     /// to the JIT-wait screen, never to a dlopen crash.
-    static var tciEngineURL: URL? {
+    /// Cached once: the bundle cannot change under a running
+    /// process, but hasTCIEngine/canRunWithoutJIT are read on
+    /// start paths and UI evaluations — up to 3 fileExists
+    /// syscalls each time bought nothing.
+    static let tciEngineURL: URL? = {
         let rel = "qemu-tci-aarch64-softmmu.framework/"
             + "qemu-tci-aarch64-softmmu"
         var bases: [URL] = []
@@ -121,7 +125,7 @@ enum JITManager {
             }
         }
         return nil
-    }
+    }()
 
     static var hasTCIEngine: Bool {
         engineKind == "extract" || tciEngineURL != nil
@@ -137,8 +141,32 @@ enum JITManager {
         tunnelState.hasPrefix("10.7.")
     }
 
+    /// Display/pacing truth (VNC frame cap, governor, UI pills),
+    /// cached for 500 ms: VNCClient.minPublishInterval reads
+    /// this twice per presented frame, and the uncached probe
+    /// is a sysctl plus a getifaddrs walk allocating a String
+    /// per interface — 120 walks/s at 60 fps to answer a
+    /// question that changes when the user toggles a VPN.
+    /// The launch gate (isReadyNow) deliberately does NOT use
+    /// this cache: qemu_init must see the tunnel as it is at
+    /// that exact moment, never up to 500 ms stale.
+    private static let availableLock = NSLock()
+    private static var availableCache: (value: Bool, at: UInt64) =
+        (false, 0)
     static var isAvailable: Bool {
-        hasJITEngine && isDebuggerAttachedNow && hasLiveTunnel
+        let now = DispatchTime.now().uptimeNanoseconds
+        availableLock.lock()
+        let cached = availableCache
+        availableLock.unlock()
+        if cached.at != 0, now &- cached.at < 500_000_000 {
+            return cached.value
+        }
+        let value = hasJITEngine && isDebuggerAttachedNow
+            && hasLiveTunnel
+        availableLock.lock()
+        availableCache = (value, now)
+        availableLock.unlock()
+        return value
     }
 
     /// Host page size: the TCG code cache is page-aligned by QEMU;

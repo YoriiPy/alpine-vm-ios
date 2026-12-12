@@ -171,7 +171,12 @@ final class VNCClient: ObservableObject {
                 }
             }
         }
-        DispatchQueue.main.async { self.connected = false }
+        // Guarded publish: disconnect() runs on every connect()
+        // too, and an unguarded @Published write redraws every
+        // observer even when the value did not change.
+        DispatchQueue.main.async { [weak self] in
+            if self?.connected == true { self?.connected = false }
+        }
     }
 
     private func isCurrent(_ gen: Int) -> Bool {
@@ -273,35 +278,64 @@ final class VNCClient: ObservableObject {
     static let typeTextCap = 65_536
 
     /// iOS clipboard -> guest clipboard (RFB ClientCutText).
+    /// Only the pasteboard read stays on the caller (main);
+    /// building the up-to-1 MB message used to copy the whole
+    /// text twice on main (Array(utf8) + header concat) and
+    /// froze the UI on a big paste. Construction now runs on
+    /// sendQueue, in order with every other send() block.
     func sendClipboard() {
         guard clipboardEnabled,
               let text = UIPasteboard.general.string else { return }
-        let bytes = Array(text.utf8.prefix(Self.clipboardCap))
-        var msg: [UInt8] = [6, 0, 0, 0,
-                            UInt8((bytes.count >> 24) & 0xff),
-                            UInt8((bytes.count >> 16) & 0xff),
-                            UInt8((bytes.count >> 8) & 0xff),
-                            UInt8(bytes.count & 0xff)] + bytes
-        send(&msg)
+        fdLock.lock()
+        let socketFD = fd
+        fdLock.unlock()
+        guard socketFD >= 0 else { return }
+        sendQueue.async { [weak self] in
+            guard let self else { return }
+            let bytes = Array(text.utf8.prefix(Self.clipboardCap))
+            var msg: [UInt8] = [6, 0, 0, 0,
+                                UInt8((bytes.count >> 24) & 0xff),
+                                UInt8((bytes.count >> 16) & 0xff),
+                                UInt8((bytes.count >> 8) & 0xff),
+                                UInt8(bytes.count & 0xff)] + bytes
+            self.fdLock.lock()
+            let stillCurrent = self.fd == socketFD
+            self.fdLock.unlock()
+            if stillCurrent { self.send(&msg, to: socketFD) }
+        }
     }
 
     func typeText(_ text: String) {
         // One write for the whole string (C++ core builds the
-        // down+up pairs), not 2*N socket writes.
-        let keysyms: [UInt32] = text.unicodeScalars
-            .prefix(Self.typeTextCap).map {
-            $0.value < 0x100 ? $0.value : 0x0100_0000 + $0.value
-        }
-        guard !keysyms.isEmpty else { return }
-        var msg = [UInt8](repeating: 0, count: keysyms.count * 16)
-        let n = msg.withUnsafeMutableBufferPointer { out in
-            keysyms.withUnsafeBufferPointer { ks in
-                core_type_msgs(out.baseAddress, ks.baseAddress,
-                               Int32(keysyms.count))
+        // down+up pairs), not 2*N socket writes. Built on
+        // sendQueue: a 64k-char paste is a 1 MB message and
+        // 64k closure calls — that work has no business on
+        // the caller's (main) thread.
+        guard !text.isEmpty else { return }
+        fdLock.lock()
+        let socketFD = fd
+        fdLock.unlock()
+        guard socketFD >= 0 else { return }
+        sendQueue.async { [weak self] in
+            guard let self else { return }
+            let keysyms: [UInt32] = text.unicodeScalars
+                .prefix(Self.typeTextCap).map {
+                $0.value < 0x100 ? $0.value : 0x0100_0000 + $0.value
             }
+            guard !keysyms.isEmpty else { return }
+            var msg = [UInt8](repeating: 0, count: keysyms.count * 16)
+            let n = msg.withUnsafeMutableBufferPointer { out in
+                keysyms.withUnsafeBufferPointer { ks in
+                    core_type_msgs(out.baseAddress, ks.baseAddress,
+                                   Int32(keysyms.count))
+                }
+            }
+            msg.removeLast(msg.count - Int(n))
+            self.fdLock.lock()
+            let stillCurrent = self.fd == socketFD
+            self.fdLock.unlock()
+            if stillCurrent { self.send(&msg, to: socketFD) }
         }
-        msg.removeLast(msg.count - Int(n))
-        send(&msg)
     }
 
     // MARK: - Protocol
@@ -370,7 +404,11 @@ final class VNCClient: ObservableObject {
         shutdown(socketFD, Int32(SHUT_RDWR))
         close(socketFD)
         if wasCurrent {
-            DispatchQueue.main.async { self.connected = false }
+            DispatchQueue.main.async { [weak self] in
+                if self?.connected == true {
+                    self?.connected = false
+                }
+            }
         }
     }
 
@@ -443,24 +481,26 @@ final class VNCClient: ObservableObject {
 
     private func messageLoop(_ socketFD: Int32) {
         while true {
-            guard let header = recvExact(socketFD, 1) else { return }
-            switch header[0] {
+            guard recvSmall(socketFD, 1) else { return }
+            switch smallBuf[0] {
             case 0: // FramebufferUpdate
                 // Transfer sample starts at the header: idle time
                 // waiting for the guest to dirty a rect is not
                 // transfer time and must not inflate the EMA.
                 let recvStartNs = core_now_ns()
-                guard let rest = recvExact(socketFD, 3) else { return }
-                let rects = Int(rest[1]) << 8 | Int(rest[2])
+                guard recvSmall(socketFD, 3) else { return }
+                let rects = Int(smallBuf[1]) << 8 | Int(smallBuf[2])
                 for _ in 0..<rects {
-                    guard let r = recvExact(socketFD, 12) else { return }
-                    let x = Int(r[0]) << 8 | Int(r[1])
-                    let y = Int(r[2]) << 8 | Int(r[3])
-                    let w = Int(r[4]) << 8 | Int(r[5])
-                    let h = Int(r[6]) << 8 | Int(r[7])
+                    guard recvSmall(socketFD, 12) else { return }
+                    let x = Int(smallBuf[0]) << 8 | Int(smallBuf[1])
+                    let y = Int(smallBuf[2]) << 8 | Int(smallBuf[3])
+                    let w = Int(smallBuf[4]) << 8 | Int(smallBuf[5])
+                    let h = Int(smallBuf[6]) << 8 | Int(smallBuf[7])
                     let encoding = Int32(bitPattern:
-                        UInt32(r[8]) << 24 | UInt32(r[9]) << 16
-                        | UInt32(r[10]) << 8 | UInt32(r[11]))
+                        UInt32(smallBuf[8]) << 24
+                        | UInt32(smallBuf[9]) << 16
+                        | UInt32(smallBuf[10]) << 8
+                        | UInt32(smallBuf[11]))
                     if encoding == -223 {
                         // DesktopSize: rect w/h is the new size, no data.
                         guard Self.validSize(w, h) else {
@@ -483,9 +523,9 @@ final class VNCClient: ObservableObject {
                     if encoding == 1 {
                         // CopyRect: 4-byte source position, then a
                         // local framebuffer copy. No pixel transfer.
-                        guard let src = recvExact(socketFD, 4) else { return }
-                        let sx = Int(src[0]) << 8 | Int(src[1])
-                        let sy = Int(src[2]) << 8 | Int(src[3])
+                        guard recvSmall(socketFD, 4) else { return }
+                        let sx = Int(smallBuf[0]) << 8 | Int(smallBuf[1])
+                        let sy = Int(smallBuf[2]) << 8 | Int(smallBuf[3])
                         copyRect(sx: sx, sy: sy, dx: x, dy: y, w: w, h: h)
                         continue
                     }
@@ -538,15 +578,17 @@ final class VNCClient: ObservableObject {
                 }
                 requestUpdate(socketFD, incremental: true)
             case 1: // SetColourMapEntries — skip
-                guard let rest = recvExact(socketFD, 5) else { return }
-                let count = Int(rest[3]) << 8 | Int(rest[4])
-                guard recvExact(socketFD, count * 6) != nil else { return }
+                guard recvSmall(socketFD, 5) else { return }
+                let count = Int(smallBuf[3]) << 8 | Int(smallBuf[4])
+                // Discard in chunks: recvExact allocated up to
+                // 384 KB for bytes nobody ever reads.
+                guard discardExact(socketFD, count * 6) else { return }
             case 2: // Bell — ignore
                 break
             case 3: // ServerCutText — guest clipboard -> iOS clipboard
-                guard let rest = recvExact(socketFD, 7) else { return }
-                let len = Int(rest[3]) << 24 | Int(rest[4]) << 16
-                        | Int(rest[5]) << 8 | Int(rest[6])
+                guard recvSmall(socketFD, 7) else { return }
+                let len = Int(smallBuf[3]) << 24 | Int(smallBuf[4]) << 16
+                        | Int(smallBuf[5]) << 8 | Int(smallBuf[6])
                 if len > 1_048_576 {
                     // Clipboard bomb guard: consume in chunks,
                     // never allocate the claimed length.
@@ -740,7 +782,22 @@ final class VNCClient: ObservableObject {
         return ok
     }
 
+    /// Screenshot without touching the caller's thread: the
+    /// framebuffer copy (up to ~16 MB at the size cap) plus
+    /// CGImage construction run on a background queue, the
+    /// result lands on main. DisplayView.saveScreenshot still
+    /// calls the synchronous makeImage() + CIFilter render on
+    /// main — switching it to this is a one-line Views change.
+    func makeImageAsync(_ completion: @escaping (CGImage?) -> Void) {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let image = self?.makeImage()
+            DispatchQueue.main.async { completion(image) }
+        }
+    }
+
     /// CGImage only on demand (screenshot), never per frame.
+    /// Thread-safe (pixel copy under lock); callers on main
+    /// should prefer makeImageAsync.
     func makeImage() -> CGImage? {
         lock.lock()
         let w = width, h = height
@@ -816,6 +873,30 @@ final class VNCClient: ObservableObject {
     private var inBuf = [UInt8](repeating: 0, count: 65_536)
     private var inPos = 0
     private var inLen = 0
+    /// Reused protocol-header buffer (message-loop thread
+    /// only): recvExact allocated a fresh [UInt8] for every
+    /// 1/3/4/12-byte header — hundreds of allocations per
+    /// text frame. Callers read the fields out of smallBuf
+    /// before the next recvSmall overwrites them.
+    private var smallBuf = [UInt8](repeating: 0, count: 64)
+
+    private func recvSmall(_ socketFD: Int32, _ count: Int) -> Bool {
+        guard count > 0, count <= smallBuf.count else { return false }
+        recvLock.lock()
+        defer { recvLock.unlock() }
+        while inLen - inPos < count {
+            guard refillRecvBuffer(socketFD) else { return false }
+        }
+        smallBuf.withUnsafeMutableBufferPointer { dst in
+            inBuf.withUnsafeBufferPointer { src in
+                memcpy(dst.baseAddress!, src.baseAddress! + inPos,
+                       count)
+            }
+        }
+        inPos += count
+        if inPos == inLen { inPos = 0; inLen = 0 }
+        return true
+    }
 
     private func resetRecvBuffer() {
         recvLock.lock()
