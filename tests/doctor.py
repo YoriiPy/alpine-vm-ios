@@ -524,6 +524,7 @@ def contract_results(texts):
         and "embedded-alpine-manifest.json" in fetch
         and "fetch-embedded-alpine.sh" in ci
         and "embedded-modloop-virt" in ci
+        and "cp LinovaVM/Resources/embedded-vmlinuz-virt" in ci
         and "if fromNetwork" in vm,
         "trio in IPA, seed from guest bundle, no pause after seed")
     # 14 physical gamepad wave 1: discovery keys declared,

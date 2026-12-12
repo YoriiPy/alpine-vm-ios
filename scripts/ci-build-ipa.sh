@@ -185,6 +185,10 @@ if [ "$ACTUAL_KIND" = "dual" ]; then
   test -f "$APP/Frameworks/qemu-tci-aarch64-softmmu.framework/qemu-tci-aarch64-softmmu" || { echo "ERROR: dual stamp but TCI engine missing from app bundle"; ls "$APP/Frameworks"; exit 1; }
   echo "Dual engine packaged: JIT + TCI (no-JIT launches work)"
 fi
+# Extensionless trio is skipped by the XcodeGen resource
+# scan (manifest .json copied, trio not, CI #68):
+# copy explicitly into the bundle root pre-signing.
+cp LinovaVM/Resources/embedded-vmlinuz-virt LinovaVM/Resources/embedded-initramfs-virt LinovaVM/Resources/embedded-modloop-virt LinovaVM/Resources/embedded-alpine-manifest.json "$APP/"
 for f in embedded-vmlinuz-virt embedded-initramfs-virt embedded-modloop-virt embedded-alpine-manifest.json; do
   test -f "$APP/$f" || { echo "ERROR: embedded Alpine $f missing from app bundle"; ls "$APP"; exit 1; }
 done

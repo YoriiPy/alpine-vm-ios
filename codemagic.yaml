@@ -150,6 +150,9 @@ definitions:
         APP=build/Build/Products/Release-iphoneos/LinovaVM.app
         test -d "$APP" || { echo "ERROR: LinovaVM.app not produced"; find build -maxdepth 4; exit 1; }
         test -d "$APP/Frameworks/qemu-aarch64-softmmu.framework" || { echo "ERROR: QEMU engine missing from app bundle"; ls "$APP"; exit 1; }
+        # Extensionless trio skipped by XcodeGen scan (CI #68):
+        cp LinovaVM/Resources/embedded-vmlinuz-virt LinovaVM/Resources/embedded-initramfs-virt LinovaVM/Resources/embedded-modloop-virt LinovaVM/Resources/embedded-alpine-manifest.json "$APP/"
+        for f in embedded-vmlinuz-virt embedded-initramfs-virt embedded-modloop-virt embedded-alpine-manifest.json; do test -f "$APP/$f" || { echo "ERROR: embedded Alpine $f missing from app bundle"; ls "$APP"; exit 1; }; done
         plutil -p "$APP/Info.plist" | head -30 || true
         # Ad-hoc sign with entitlements (Xcode built unsigned):
         # otherwise the IPA carries no entitlements for
