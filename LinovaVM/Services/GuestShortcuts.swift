@@ -16,6 +16,10 @@ struct GuestShortcut: Codable, Identifiable, Equatable {
     var profile: Profile?
     /// 0 = leave the governor/user FPS limit alone.
     var fpsLimit: Int = 0
+    /// Gamepad skin (PadSkin id) this shortcut brings with it;
+    /// nil leaves the current skin alone. Optional so shortcuts
+    /// saved by older builds still decode.
+    var skinId: String? = nil
 
     var isValid: Bool {
         !name.trimmingCharacters(in: .whitespaces).isEmpty
@@ -34,6 +38,9 @@ struct GuestShortcut: Codable, Identifiable, Equatable {
             .trimmingCharacters(in: .whitespaces)
         command = String(command.prefix(200))
         fpsLimit = min(max(fpsLimit, 0), 240)
+        if let id = skinId, !PadSkin.builtins.contains(where: { $0.id == id }) {
+            skinId = nil
+        }
     }
 
     static let builtins: [GuestShortcut] = [
@@ -46,6 +53,6 @@ struct GuestShortcut: Codable, Identifiable, Equatable {
         GuestShortcut(name: "Школа", command: "mousepad",
                       profile: .school, fpsLimit: 30),
         GuestShortcut(name: "Игры", command: "retroarch",
-                      profile: .games, fpsLimit: 0),
+                      profile: .games, fpsLimit: 0, skinId: "wasd"),
     ]
 }

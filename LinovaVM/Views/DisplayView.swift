@@ -36,7 +36,9 @@ struct DisplayView: View {
     @State private var resizeTask: Task<Void, Never>?
     @State private var lastSize = CGSize.zero
     @State private var gamepadMode = false
-    @State private var pressedGameKeys: Set<UInt32> = []
+    /// Selected gamepad skin (PadSkin.builtins id). Also written
+    /// by GuestShortcut launch, so a game shortcut brings its pad.
+    @AppStorage("padSkinId") private var padSkinId = "wasd"
     @State private var paused = false
     /// Pointer bookkeeping in a plain box, NOT @State: writing
     /// @State 60x/s during a drag rebuilt the whole DisplayView
@@ -59,6 +61,15 @@ struct DisplayView: View {
             ZStack {
                 Color.black
                 screenLayer(geo)
+                if gamepadMode && vnc.connected && !paused {
+                    // Identity includes skin and foreground state:
+                    // switching either recreates the overlay and
+                    // its onDisappear releases every held key.
+                    PadOverlayView(skin: PadSkin.builtin(id: padSkinId),
+                                   vnc: vnc,
+                                   noteInput: { vm.noteInput() })
+                        .id(padSkinId + (scenePhase == .active ? "-fg" : "-bg"))
+                }
                 if vnc.connected {
                     BootProgressBadge(vm: vm)
                 }
@@ -184,9 +195,6 @@ struct DisplayView: View {
             }
         }
         Spacer()
-        if gamepadMode && vnc.connected {
-            gamepadOverlay
-        }
         // Key row only over a live guest screen: during loading
         // it overlapped the status text and did nothing.
         if vnc.connected && (!fullscreen || chromeVisible) {
@@ -356,10 +364,17 @@ struct DisplayView: View {
                 keyboardFocused.toggle()
                 showQuickMenu = false
             }
-            Button(gamepadMode ? "Выключить сенсорный геймпад" : "🎮 Сенсорный геймпад WASD") {
+            Button(gamepadMode ? "Выключить сенсорный геймпад" : "🎮 Сенсорный геймпад") {
                 gamepadMode.toggle()
-                if !gamepadMode { releaseGameKeys() }
                 showQuickMenu = false
+            }
+            Menu("🎮 Скин геймпада: \(PadSkin.builtin(id: padSkinId).name)") {
+                ForEach(PadSkin.builtins) { skin in
+                    Button(skin.name) {
+                        padSkinId = skin.id
+                        gamepadMode = true
+                    }
+                }
             }
             Button(fullscreen ? "⛶ Выйти из полноэкранного" : "⛶ Полноэкранный без рамок") {
                 fullscreen.toggle()
@@ -416,69 +431,6 @@ struct DisplayView: View {
         } else {
             UIImageWriteToSavedPhotosAlbum(UIImage(cgImage: image), nil, nil, nil)
         }
-    }
-
-    /// Touch gamepad skin (Delta/RetroArch-style): press-and-hold
-    /// WASD + arrows/Space/E over the guest screen. Keys are real
-    /// VNC key down/up events, so native Linux games see a normal
-    /// keyboard. Multitouch works because each button owns its
-    /// gesture; releasing the finger always sends key-up.
-    private var gamepadOverlay: some View {
-        HStack(alignment: .bottom) {
-            VStack(spacing: 6) {
-                gamepadButton("W", 0x77)
-                HStack(spacing: 6) {
-                    gamepadButton("A", 0x61)
-                    gamepadButton("S", 0x73)
-                    gamepadButton("D", 0x64)
-                }
-            }
-            Spacer()
-            VStack(spacing: 6) {
-                gamepadButton("↑", 0xff52)
-                HStack(spacing: 6) {
-                    gamepadButton("←", 0xff51)
-                    gamepadButton("↓", 0xff54)
-                    gamepadButton("→", 0xff53)
-                }
-                HStack(spacing: 6) {
-                    gamepadButton("E", 0x65)
-                    gamepadButton("␣", 0x20)
-                }
-            }
-        }
-        .padding(.horizontal, 10)
-        .padding(.bottom, 4)
-    }
-
-    private func gamepadButton(_ label: String, _ keysym: UInt32) -> some View {
-        Text(label)
-            .font(.headline.monospaced())
-            .frame(width: 52, height: 52)
-            .background(pressedGameKeys.contains(keysym)
-                        ? Color.blue.opacity(0.55)
-                        : Color.black.opacity(0.35))
-            .foregroundStyle(.white)
-            .clipShape(Circle())
-            .gesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { _ in
-                        if pressedGameKeys.insert(keysym).inserted {
-                            vnc.key(keysym, down: true)
-                            vm.noteInput()
-                        }
-                    }
-                    .onEnded { _ in
-                        if pressedGameKeys.remove(keysym) != nil {
-                            vnc.key(keysym, down: false)
-                        }
-                    }
-            )
-    }
-
-    private func releaseGameKeys() {
-        for keysym in pressedGameKeys { vnc.key(keysym, down: false) }
-        pressedGameKeys.removeAll()
     }
 
     private var keyRow: some View {

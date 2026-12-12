@@ -1060,6 +1060,10 @@ final class VMController: ObservableObject {
         if sc.fpsLimit > 0 {
             config.fpsLimit = sc.fpsLimit
         }
+        if let skinId = sc.skinId {
+            // DisplayView reads this via @AppStorage("padSkinId").
+            UserDefaults.standard.set(skinId, forKey: "padSkinId")
+        }
         usage.recordAction()
         append("[Ярлык «\(sc.name)»]\n")
         send("DISPLAY=:0 nohup " + sc.command + " >/dev/null 2>&1 &")
