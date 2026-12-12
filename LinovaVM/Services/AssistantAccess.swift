@@ -1,0 +1,504 @@
+import Foundation
+
+/// 🔓 Full-access layer for the local AI assistant.
+///
+/// The assistant can read every letter the app owns — the whole
+/// config as JSON, console, stability journal, crash report,
+/// snapshots, shortcuts, image packs and every file in the app
+/// container — and can do everything the buttons can do:
+/// change any setting, drive the guest over serial, QMP
+/// pause/resume/stop, snapshots, presets, shortcuts, images.
+/// Honest limits: iOS sandbox (only this app's container, never
+/// other apps or the system) and dangerous actions (guest shell
+/// commands, restore/delete/reset/force-stop) always return
+/// through the chat confirmation bar first. Nothing leaves the
+/// device: no cloud, no network calls from here.
+@MainActor
+enum AssistantAccess {
+
+    // MARK: - Command detection / danger classification
+
+    private static let markers = [
+        "все настройки", "всю конфигурацию", "конфиг", "журнал",
+        "консоль", "лог", "файлы приложения", "список файлов",
+        "прочитай файл", "удали файл", "свободное место",
+        "поставь ядра", "поставь память", "поставь диск",
+        "поставь fps", "поставь фпс", "включи звук", "выключи звук",
+        "включи сеть", "выключи сеть", "разрешение ",
+        "выполни в госте", "команда в гость", "гость: ",
+        "ctrl+c", "контрол ц", "принудительно останови",
+        "сброс образа", "сбрось образ", "список снапшотов",
+        "восстанови снапшот", "удали снапшот", "заблокируй снапшот",
+        "переименуй снапшот", "пресет", "установи пресет",
+        "ярлыки", "запусти ярлык", "удали ярлык", "добавь ярлык",
+        "образы", "установи образ", "активируй образ",
+        "удали образ", "проверь образ", "первая установка",
+        "спасение", "капсула сессии", "экспорт конфига",
+        "сохрани свой профиль", "удали свой профиль",
+        "полный доступ", "что ты можешь всё", "все команды",
+    ]
+
+    static func isCommand(_ normalized: String) -> Bool {
+        markers.contains { normalized.contains($0) }
+            || settingToggle(normalized) != nil
+    }
+
+    /// Dangerous = can lose guest work or data. The chat shows
+    /// the confirmation bar; perform() re-checks nothing — the
+    /// view only calls it after the user taps «Выполнить».
+    static func dangerTitle(_ normalized: String) -> String? {
+        if normalized.contains("выполни в госте")
+            || normalized.contains("команда в гость")
+            || normalized.hasPrefix("гость:") {
+            return "Команда в госте"
+        }
+        if normalized.contains("восстанови снапшот") {
+            return "Восстановить снапшот"
+        }
+        if normalized.contains("удали снапшот") { return "Удалить снапшот" }
+        if normalized.contains("удали файл") { return "Удалить файл" }
+        if normalized.contains("удали образ") { return "Удалить образ" }
+        if normalized.contains("удали ярлык") { return "Удалить ярлык" }
+        if normalized.contains("удали свой профиль") {
+            return "Удалить свой профиль"
+        }
+        if normalized.contains("сброс образа")
+            || normalized.contains("сбрось образ") {
+            return "Сбросить образ"
+        }
+        if normalized.contains("принудительно останови") {
+            return "Принудительная остановка"
+        }
+        return nil
+    }
+
+    // MARK: - Execute
+
+    static func perform(_ raw: String, vm: VMController) async -> String {
+        let text = raw.lowercased()
+            .replacingOccurrences(of: "ё", with: "е")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // ---- Read everything, every letter ----
+        if text.contains("полный доступ") || text.contains("все команды") {
+            return help
+        }
+        if text.contains("все настройки") || text.contains("конфиг")
+            || text.contains("экспорт конфига") {
+            return configJSON(vm.config)
+        }
+        if text.contains("журнал") {
+            return tail(Stability.journalText(), lines: 60,
+                        empty: "Журнал пуст.")
+        }
+        if text.contains("консоль") || text.contains("лог") {
+            return tail(vm.consoleStore.text, lines: 60,
+                        empty: "Консоль пуста.")
+        }
+        if text.contains("свободное место") {
+            let gb = Double(Stability.freeBytes()) / 1_073_741_824
+            return String(format: "Свободно %.1f ГБ.", gb)
+        }
+        if text.contains("список файлов") || text.contains("файлы приложения") {
+            return fileList()
+        }
+        if text.contains("прочитай файл") {
+            return readFile(named: after("прочитай файл", in: raw))
+        }
+        if text.contains("удали файл") {
+            return deleteFile(named: after("удали файл", in: raw))
+        }
+
+        // ---- Guest over serial / QMP ----
+        if text.contains("выполни в госте") || text.contains("команда в гость")
+            || text.hasPrefix("гость:") {
+            let cmd = guestCommand(from: raw)
+            guard vm.state == .running else { return "Linux не работает." }
+            guard !cmd.isEmpty else { return "Пустая команда." }
+            vm.send(cmd)
+            return "Отправила в гость: \(cmd)\nОтвет смотри в консоли: спроси «консоль»."
+        }
+        if text.contains("ctrl+c") || text.contains("контрол ц") {
+            vm.sendControlC()
+            return "Ctrl+C отправлен в гость."
+        }
+        if text.contains("принудительно останови") {
+            vm.forceStop()
+            return "Принудительно останавливаю Linux."
+        }
+        if text.contains("первая установка") {
+            vm.runFirstSetup()
+            return "Первая установка запущена в госте."
+        }
+        if text.contains("спасение") {
+            await vm.rescue()
+            return "Спасение выполнено по состоянию VM."
+        }
+        if text.contains("капсула сессии") {
+            return vm.sessionCapsule() != nil
+                ? "Капсула сессии создана."
+                : "Не удалось создать капсулу."
+        }
+
+        // ---- Settings: numbers ----
+        if let n = number(in: text) {
+            var cfg = vm.config
+            if text.contains("ядр") {
+                cfg.cpuCores = n
+                cfg.sanitize()
+                vm.config = cfg
+                return "Ядра: \(vm.config.cpuCores). Применится при запуске."
+            }
+            if text.contains("память") || text.contains("ram") {
+                cfg.memoryMB = n
+                cfg.sanitize()
+                vm.config = cfg
+                return "Память: \(vm.config.memoryMB) МБ. Применится при запуске."
+            }
+            if text.contains("диск") {
+                cfg.diskGB = n
+                cfg.sanitize()
+                vm.config = cfg
+                return "Диск: \(vm.config.diskGB) ГБ."
+            }
+            if text.contains("fps") || text.contains("фпс") {
+                cfg.fpsLimit = n
+                cfg.sanitize()
+                vm.config = cfg
+                return "FPS: \(vm.config.fpsLimit == 0 ? "авто" : "\(vm.config.fpsLimit)")."
+            }
+            if text.contains("кэш") || text.contains("кеш")
+                || text.contains("tb-size") {
+                cfg.jitCacheMB = n
+                cfg.sanitize()
+                vm.config = cfg
+                return "Кэш кода: \(vm.config.jitCacheMB) МБ."
+            }
+        }
+        if text.contains("разрешение") {
+            let presets: [(String, ResolutionPreset)] = [
+                ("1920", .r1920), ("1280", .r1280), ("1152", .r1152),
+                ("960", .r960), ("854", .r854), ("640", .r640),
+                ("авто", .auto),
+            ]
+            if let hit = presets.first(where: { text.contains($0.0) }) {
+                vm.config.resolution = hit.1
+                return "Разрешение: \(hit.1.rawValue)."
+            }
+            return "Разрешение сейчас: \(vm.config.resolution.rawValue). Скажи, например, «разрешение 960»."
+        }
+        if let toggle = settingToggle(text) {
+            toggle.apply(&vm.config)
+            return "\(toggle.name): \(toggle.value(vm.config) ? "вкл" : "выкл")."
+        }
+        if text.contains("сохрани свой профиль") {
+            vm.saveCurrentAsCustomProfile(name: vm.config.customProfileName)
+            return "Свой профиль сохранён."
+        }
+        if text.contains("удали свой профиль") {
+            vm.deleteCustomProfile()
+            return "Свой профиль удалён."
+        }
+
+        // ---- Snapshots ----
+        if text.contains("список снапшотов") {
+            guard !vm.snapshots.isEmpty else { return "Снапшотов нет." }
+            return vm.snapshots.enumerated().map { i, s in
+                "\(i + 1). \(s.name)\(s.locked ? " 🔒" : "") · \(s.diskBytes / 1_048_576) МБ"
+            }.joined(separator: "\n")
+        }
+        if let snap = snapshot(in: text, vm: vm) {
+            if text.contains("восстанови") {
+                await vm.restoreSnapshot(snap)
+                return "Снапшот «\(snap.name)» восстановлен."
+            }
+            if text.contains("удали") {
+                await vm.deleteSnapshot(snap)
+                return "Снапшот «\(snap.name)» удалён."
+            }
+            if text.contains("заблокируй") || text.contains("замок") {
+                vm.toggleSnapshotLock(snap)
+                return "Замок снапшота «\(snap.name)» переключён."
+            }
+            if text.contains("переименуй") {
+                let name = after("в", in: raw)
+                guard !name.isEmpty else { return "Скажи: «переименуй снапшот 1 в имя»." }
+                vm.renameSnapshot(snap, to: name)
+                return "Снапшот переименован в «\(name)»."
+            }
+        }
+
+        // ---- Presets / shortcuts ----
+        if text.contains("пресет") {
+            let map: [(String, Preset)] = [
+                ("xfce", .xfce), ("рабочий стол", .xfce),
+                ("python", .python), ("питон", .python),
+                ("компилятор", .devTools), ("git", .devTools),
+                ("vs code", .codeServer), ("код сервер", .codeServer),
+                ("ssh", .ssh), ("офис", .office), ("pdf", .office),
+                ("медиа", .media), ("3d", .games3D), ("игр", .games),
+            ]
+            guard let hit = map.first(where: { text.contains($0.0) }) else {
+                return "Пресеты: " + Preset.allCases
+                    .map(\.rawValue).joined(separator: ", ") + "."
+            }
+            guard vm.state == .running else {
+                return "Пресет ставится в работающем Linux. Сначала запусти VM."
+            }
+            vm.installPreset(hit.1)
+            return "Устанавливаю пресет «\(hit.1.rawValue)» в госте."
+        }
+        if text.contains("ярлык") {
+            if text.contains("добавь") {
+                // «добавь ярлык Имя = команда»
+                let body = after("добавь ярлык", in: raw)
+                let parts = body.split(separator: "=", maxSplits: 1)
+                guard parts.count == 2 else {
+                    return "Скажи: «добавь ярлык Терминал = xfce4-terminal»."
+                }
+                vm.addShortcut(name: String(parts[0])
+                    .trimmingCharacters(in: .whitespaces),
+                               command: String(parts[1])
+                    .trimmingCharacters(in: .whitespaces))
+                return "Ярлык добавлен."
+            }
+            let all = GuestShortcut.builtins + vm.guestShortcuts
+            if text.contains("удали") || text.contains("запусти") {
+                guard let hit = all.first(where: {
+                    text.contains($0.name.lowercased())
+                }) else { return "Такого ярлыка нет. Спроси «ярлыки»." }
+                if text.contains("удали") {
+                    vm.deleteShortcut(hit)
+                    return "Ярлык «\(hit.name)» удалён."
+                }
+                vm.launchShortcut(hit)
+                return "Запускаю ярлык «\(hit.name)»."
+            }
+            return "Ярлыки: " + all.map(\.name).joined(separator: ", ") + "."
+        }
+
+        // ---- Image packs ----
+        if text.contains("образ") {
+            let packs = ImageStore.catalog
+            if text.contains("проверь") {
+                await vm.verifyActiveImage()
+                return vm.imageStatus.isEmpty
+                    ? "Проверка образа завершена." : vm.imageStatus
+            }
+            if let pack = packs.first(where: {
+                text.contains($0.id) || text.contains($0.channel)
+                    || text.contains($0.title.lowercased())
+            }) {
+                if text.contains("удали") {
+                    await vm.deleteImagePack(pack)
+                    return "Образ «\(pack.title)» удалён."
+                }
+                if text.contains("активируй") {
+                    await vm.activateImagePack(pack)
+                    return "Активный образ: \(pack.title)."
+                }
+                await vm.installImagePack(pack)
+                return vm.imageStatus.isEmpty
+                    ? "Образ «\(pack.title)» готов." : vm.imageStatus
+            }
+            if text.contains("сброс") || text.contains("сбрось") {
+                await vm.resetImage()
+                return "Образ сброшен, скачается заново при запуске."
+            }
+            return packs.map {
+                "\($0.title) (\($0.channel))\(vm.activeImagePackID == $0.id ? " · активный" : "")"
+            }.joined(separator: "\n")
+        }
+
+        return "Не поняла. Спроси «все команды»."
+    }
+
+    static let help = """
+    Полный доступ: читаю всё и делаю всё, что умеют кнопки.
+    Читать: «все настройки», «консоль», «журнал», «список файлов», «прочитай файл имя», «список снапшотов», «ярлыки», «образы», «свободное место».
+    Настройки: «поставь ядра 4», «поставь память 1024», «поставь fps 30», «разрешение 960», «включи звук», «выключи сеть» и любой тоггл настроек.
+    Гость: «выполни в госте: apk add htop», «ctrl+c», «первая установка», «пресет Python», «запусти ярлык Терминал».
+    Опасное подтверждаю: команда в госте, восстановить/удалить снапшот, удалить файл/образ/ярлык, сброс образа, принудительная остановка.
+    """
+
+    // MARK: - Settings toggles (every switch in Settings)
+
+    struct Toggle {
+        let name: String
+        let keys: [String]
+        let apply: (inout VMConfig) -> Void
+        let value: (VMConfig) -> Bool
+    }
+
+    private static func settingToggle(_ text: String) -> Toggle? {
+        let on = text.contains("включи") || text.contains("включить")
+        let off = text.contains("выключи") || text.contains("выключить")
+            || text.contains("отключи")
+        guard on != off else { return nil }
+        let v = on
+        let table: [Toggle] = [
+            Toggle(name: "Звук", keys: ["звук"],
+                   apply: { $0.soundEnabled = v },
+                   value: { $0.soundEnabled }),
+            Toggle(name: "Сеть", keys: ["сеть"],
+                   apply: { $0.enableNetwork = v },
+                   value: { $0.enableNetwork }),
+            Toggle(name: "Графика", keys: ["графику", "графика"],
+                   apply: { $0.enableGraphics = v },
+                   value: { $0.enableGraphics }),
+            Toggle(name: "Общая папка", keys: ["общую папку", "общая папка"],
+                   apply: { $0.enableSharedFolder = v },
+                   value: { $0.enableSharedFolder }),
+            Toggle(name: "SSH", keys: ["ssh", "ссш"],
+                   apply: { $0.sshForwarding = v },
+                   value: { $0.sshForwarding }),
+            Toggle(name: "Буфер обмена", keys: ["буфер"],
+                   apply: { $0.clipboardSync = v },
+                   value: { $0.clipboardSync }),
+            Toggle(name: "Призрак", keys: ["призрак", "ghost"],
+                   apply: { $0.ghostMode = v },
+                   value: { $0.ghostMode }),
+            Toggle(name: "Безопасный режим", keys: ["безопасный режим"],
+                   apply: { $0.safeMode = v },
+                   value: { $0.safeMode }),
+            Toggle(name: "Динамическое разрешение",
+                   keys: ["динамическое разрешение"],
+                   apply: { $0.dynamicResolution = v },
+                   value: { $0.dynamicResolution }),
+            Toggle(name: "Целочисленное масштабирование",
+                   keys: ["целочисленн", "integer"],
+                   apply: { $0.integerScaling = v },
+                   value: { $0.integerScaling }),
+            Toggle(name: "Автопауза", keys: ["автопауз"],
+                   apply: { $0.autoPauseEnabled = v },
+                   value: { $0.autoPauseEnabled }),
+            Toggle(name: "Экономия при простое", keys: ["простое", "idle"],
+                   apply: { $0.idleSaverEnabled = v },
+                   value: { $0.idleSaverEnabled }),
+            Toggle(name: "Полный экран", keys: ["полный экран", "fullscreen"],
+                   apply: { $0.fullscreenDefault = v },
+                   value: { $0.fullscreenDefault }),
+            Toggle(name: "Всегда без JIT", keys: ["всегда без jit"],
+                   apply: { $0.allowNoJITLaunch = v },
+                   value: { $0.allowNoJITLaunch }),
+            Toggle(name: "Авто-режим", keys: ["авто-режим", "авторежим"],
+                   apply: { $0.autoModeEnabled = v },
+                   value: { $0.autoModeEnabled }),
+        ]
+        return table.first { t in t.keys.contains { text.contains($0) } }
+    }
+
+    // MARK: - Helpers
+
+    private static func configJSON(_ config: VMConfig) -> String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        guard let data = try? encoder.encode(config),
+              let text = String(data: data, encoding: .utf8) else {
+            return "Конфиг не читается."
+        }
+        return text
+    }
+
+    private static func tail(_ text: String, lines: Int,
+                             empty: String) -> String {
+        let all = text.split(separator: "\n", omittingEmptySubsequences: false)
+        guard !all.isEmpty, !text.isEmpty else { return empty }
+        return all.suffix(lines).joined(separator: "\n")
+    }
+
+    private static func number(in text: String) -> Int? {
+        text.split(whereSeparator: { !$0.isNumber })
+            .compactMap { Int($0) }.first
+    }
+
+    private static func after(_ marker: String, in raw: String) -> String {
+        guard let range = raw.lowercased().range(of: marker) else { return "" }
+        return String(raw[range.upperBound...])
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func guestCommand(from raw: String) -> String {
+        for marker in ["выполни в госте:", "выполни в госте",
+                       "команда в гость:", "команда в гость", "гость:"] {
+            let rest = after(marker, in: raw)
+            if !rest.isEmpty { return rest }
+        }
+        return ""
+    }
+
+    private static func snapshot(in text: String,
+                                 vm: VMController) -> Snapshot? {
+        if let n = number(in: text), vm.snapshots.indices.contains(n - 1) {
+            return vm.snapshots[n - 1]
+        }
+        return vm.snapshots.first {
+            text.contains($0.name.lowercased())
+        }
+    }
+
+    // MARK: - App container files (sandbox: own container only)
+
+    private static var documents: URL {
+        FileManager.default.urls(for: .documentDirectory,
+                                 in: .userDomainMask)[0]
+    }
+
+    private static func fileList() -> String {
+        let fm = FileManager.default
+        guard let walker = fm.enumerator(
+            at: documents,
+            includingPropertiesForKeys: [.fileSizeKey],
+            options: [.skipsHiddenFiles]) else {
+            return "Файлов нет."
+        }
+        var lines: [String] = []
+        for case let url as URL in walker {
+            let size = (try? url.resourceValues(forKeys: [.fileSizeKey])
+                .fileSize) ?? 0
+            let rel = url.path.replacingOccurrences(
+                of: documents.path + "/", with: "")
+            lines.append("\(rel) · \(size / 1024) КБ")
+            if lines.count >= 200 { break }
+        }
+        return lines.isEmpty ? "Файлов нет." : lines.joined(separator: "\n")
+    }
+
+    /// Resolve a user-named file strictly inside Documents:
+    /// no `..`, no absolute paths, no escaping the container.
+    private static func resolve(_ name: String) -> URL? {
+        let clean = name.trimmingCharacters(in: .whitespaces)
+        guard !clean.isEmpty, !clean.contains(".."),
+              !clean.hasPrefix("/") else { return nil }
+        let url = documents.appendingPathComponent(clean)
+            .standardizedFileURL
+        guard url.path.hasPrefix(documents.standardizedFileURL.path)
+        else { return nil }
+        return url
+    }
+
+    private static func readFile(named name: String) -> String {
+        guard let url = resolve(name),
+              let data = try? Data(contentsOf: url) else {
+            return "Файл не найден: \(name)"
+        }
+        let capped = data.prefix(65_536)
+        guard let text = String(data: capped, encoding: .utf8) else {
+            return "\(name): бинарный файл, \(data.count) байт."
+        }
+        return text + (data.count > capped.count
+            ? "\n…обрезано, всего \(data.count) байт." : "")
+    }
+
+    private static func deleteFile(named name: String) -> String {
+        guard let url = resolve(name) else {
+            return "Файл не найден: \(name)"
+        }
+        do {
+            try FileManager.default.removeItem(at: url)
+            return "Файл удалён: \(name)"
+        } catch {
+            return "Не удалось удалить: \(error.localizedDescription)"
+        }
+    }
+}

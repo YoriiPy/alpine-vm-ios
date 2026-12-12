@@ -42,6 +42,10 @@ enum LocalAssistant {
         case autoMode(Bool)
         case diagnostics
         case copyDiagnostics
+        /// 🔓 Full access (AssistantAccess): any setting, file,
+        /// journal letter, guest command, snapshot, preset,
+        /// shortcut or image pack, by chat command.
+        case fullAccess(String)
     }
 
     struct Reply: Equatable {
@@ -66,6 +70,18 @@ enum LocalAssistant {
         if asksHow, contains(text, ["перезапуск", "запуск", "выключ",
                                     "снапшот", "профил", "пауз"]) {
             return Reply(text: "Можно просто попросить меня здесь: «перезапусти VM», «сделай снапшот», «поставь профиль Игры». Остановку и перезапуск я сначала подтвержу.")
+        }
+
+        // 🔓 Full access first: «выключи звук» is a setting,
+        // not a VM stop; dangerous commands confirm first.
+        if AssistantAccess.isCommand(text) {
+            if let title = AssistantAccess.dangerTitle(text) {
+                return Reply(text: "Выполню: \(title.lowercased()). Подтверди.",
+                             action: .fullAccess(raw),
+                             needsConfirmation: true,
+                             confirmationTitle: title)
+            }
+            return Reply(text: "Делаю.", action: .fullAccess(raw))
         }
 
         if contains(text, ["скопируй диагностик", "копировать диагностик",
@@ -201,7 +217,7 @@ enum LocalAssistant {
         }
         if contains(text, ["что ты умеешь", "помощь", "команды",
                            "что можно попросить"]) {
-            return Reply(text: "Могу: показать статус, объяснить тормоза, сделать диагностику, запустить, поставить на паузу, перезапустить VM, сделать снапшот, сменить профиль и включить авто-режим. Я локальная модель LinovaVM, без облака.")
+            return Reply(text: "У меня полный доступ: читаю все настройки, консоль, журнал и файлы, меняю любую настройку, выполняю команды в госте, управляю снапшотами, пресетами, ярлыками и образами. Спроси «все команды». Опасное подтверждаю. Я локальная модель LinovaVM, без облака.")
         }
         if contains(text, ["привет", "здравствуй", "хай"]) {
             return Reply(text: "Привет. Сейчас: \(stateText(c)). Спроси «статус» или попроси что-нибудь сделать.")

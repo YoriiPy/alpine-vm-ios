@@ -277,6 +277,8 @@ struct AssistantChatView: View {
                 text += "\nГлавное: \(factor.label)."
             }
             appendResult(text)
+        case .fullAccess(let command):
+            appendResult(await AssistantAccess.perform(command, vm: vm))
         case .copyDiagnostics:
             UIPasteboard.general.string =
                 LocalAssistant.diagnostics(context)
