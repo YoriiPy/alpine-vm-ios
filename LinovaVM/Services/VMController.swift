@@ -229,7 +229,7 @@ final class VMController: ObservableObject {
             }
             let reason = stage.hasPrefix("qemu_init")
                 ? JITManager.crashExplanation(stage: stage)
-                : "Приложение завершилось при работающей Alpine (стадия: \(stage)). При проблемах включи безопасный режим в настройках."
+                : "Приложение завершилось (\(stage))."
             lastError = reason
             bootStatus = reason
             state = .error
@@ -254,7 +254,7 @@ final class VMController: ObservableObject {
                 self?.resetThermalLadder()
                 self?.jitPausedForTunnel = false
                 self?.manualPaused = false
-                self?.append("\n[Alpine выключилась. Чтобы запустить снова, перезапусти приложение — QEMU запускается один раз на процесс.]\n")
+                self?.append("\n[Alpine выключилась.]\n")
                 self?.vnc.disconnect()
                 self?.usage.sessionStopped()
                 self?.state = .stopped
@@ -334,14 +334,14 @@ final class VMController: ObservableObject {
             // brk. The app stays open, JIT shows as off.
             jitPausedForTunnel = true
             engine.pause()
-            bootStatus = "LocalDevVPN отключён — JIT выключен, гость на паузе. Включи LocalDevVPN обратно, запуск продолжится сам."
-            append("\n[⚡ LocalDevVPN отключён: JIT выключен, гость поставлен на паузу, приложение не вылетело. Включи LocalDevVPN + StikDebug обратно — продолжу сам.]\n")
+            bootStatus = "JIT выключен, гость на паузе."
+            append("\n[JIT выключен, пауза.]\n")
         } else if live, jitPausedForTunnel {
             jitPausedForTunnel = false
             if !autoPaused, !manualPaused {
                 engine.resume()
                 bootStatus = "JIT снова включён — гость продолжил работу."
-                append("\n[⚡ JIT снова включён: гость продолжил работу без перезапуска.]\n")
+                append("\n[JIT включён.]\n")
             }
         }
     }
@@ -403,7 +403,7 @@ final class VMController: ObservableObject {
             return
         }
         if pack.id == activeImagePackID {
-            imageStatus = "Активный образ удалить нельзя — сначала выбери другой"
+            imageStatus = "Активный образ не удалить."
             return
         }
         try? await store.deletePack(pack.id)
@@ -470,7 +470,7 @@ final class VMController: ObservableObject {
                 }
                 UserDefaults.standard.set(true, forKey: "imageJustDownloaded")
             } catch {
-                lastError = "Ошибка загрузки образа: \(error.localizedDescription). Проверь интернет и нажми Запуск ещё раз."
+                lastError = "Ошибка загрузки: \(error.localizedDescription)."
                 bootStatus = lastError
                 append("Ошибка загрузки: \(error.localizedDescription)\n")
                 state = .error
@@ -513,7 +513,7 @@ final class VMController: ObservableObject {
             lastError = ""
             jitWaitManualOnly = true
             jitWaitCountdown = 15
-            bootStatus = "Образ скачан. Пауза 15 с: если качал через другой VPN — выключи его и включи LocalDevVPN + StikDebug (legacy.js) для запуска с JIT. Ничего не трогать — после паузы сам запущусь без JIT на медленном TCI."
+            bootStatus = "Пауза 15 с."
             append("Пауза 15 с после загрузки образа (\(JITManager.diagnosticText)).\n")
             Stability.journalNow("post-download pause \(JITManager.diagnosticText)")
             state = .waitingJIT
@@ -528,7 +528,7 @@ final class VMController: ObservableObject {
             lastError = ""
             jitWaitManualOnly = false
             jitWaitCountdown = 0
-            bootStatus = "Образ готов. В этой сборке нет TCI-движка: включи LocalDevVPN и StikDebug (legacy.js), затем нажми «Продолжить»."
+            bootStatus = "Нет TCI. Нужен JIT."
             append("[Без JIT] \(JITManager.noJITExplanation)\n")
             state = .waitingJIT
             startJITWaitPoll()
@@ -558,10 +558,10 @@ final class VMController: ObservableObject {
         state = .booting
         bootStatus = mode == .jit
             ? "Запуск движка QEMU с JIT…"
-            : "Запуск без JIT (TCI-интерпретатор) — Linux загрузится, но медленно, первый кадр может занять несколько минут…"
+            : "Запуск без JIT…"
         append(mode == .jit
             ? "Загрузка Alpine Linux с JIT…\n"
-            : "Загрузка Alpine Linux без JIT (TCI, медленно). Для полной скорости включи LocalDevVPN + StikDebug и перезапусти приложение с JIT.\n")
+            : "Alpine без JIT.\n")
         let paths = Engine.Paths(
             kernel: await store.kernelPath,
             initrd: await store.initrdPath,
@@ -643,7 +643,7 @@ final class VMController: ObservableObject {
                 slow.displayOverrideHeight = 480
             }
             plan = (config: slow,
-                    reason: "без JIT (TCI, максимум): \(slow.effectiveCores) ядра, \(slow.memoryMB) МБ, tb-size 64 МБ, до 854×480, программная графика, кап 20 FPS — в разы медленнее JIT")
+                    reason: "TCI: \(slow.effectiveCores) ядра, \(slow.memoryMB) МБ")
         }
         append("[JIT/тепло: \(plan.reason)]\n")
         // Preflight the *planned* config: checking the full
@@ -716,7 +716,7 @@ final class VMController: ObservableObject {
                     // No dead-tunnel qemu_init, no infinite wait.
                     self.append(JITManager.isReadyNow
                         ? "Пауза 15 с окончена, JIT живой — запускаю с JIT.\n"
-                        : "Пауза 15 с окончена, JIT нет — запускаю без JIT на TCI (медленно).\n")
+                        : "Запуск без JIT.\n")
                     await self.start()
                     return
                 }
@@ -742,7 +742,7 @@ final class VMController: ObservableObject {
                 self.vncReconnects += 1
                 let elapsed: Int = Int(Date().timeIntervalSince(self.bootStartedAt ?? Date()))
                 if elapsed > 90 {
-                    self.bootStatus = "Кадра нет уже \(elapsed) с. Без JIT первый запуск долгий; если консоль под экраном пуста ещё 2–3 минуты — перезапусти приложение и включи JIT именно для LinovaVM (в LiveContainer — в настройках LinovaVM внутри LiveContainer)."
+                    self.bootStatus = "Кадра нет \(elapsed) с."
                 } else {
                     self.bootStatus = "Жду первый кадр экрана (VNC), попытка \(self.vncReconnects)…"
                 }
@@ -794,7 +794,7 @@ final class VMController: ObservableObject {
     /// One-tap first setup: persistent XFCE desktop (see SetupScript).
     func runFirstSetup() {
         guard state == .running else { return }
-        append("\n[Первая установка: XFCE + сохранение на диск. Это займёт несколько минут.]\n")
+        append("\n[Первая установка XFCE.]\n")
         for line in SetupScript.lines {
             send(line)
         }

@@ -75,11 +75,11 @@ final class Engine {
         var errorDescription: String? {
             switch self {
             case .alreadyRan:
-                return "QEMU уже запускался в этом процессе. Закрой и снова открой приложение, чтобы запустить Linux ещё раз (ограничение движка, как в UTM)."
+                return "Перезапусти приложение."
             case .jitNotLive:
-                return "JIT не живой (нет отладчика или туннеля LocalDevVPN), а TCI-движка в этой сборке нет — запуск остановлен, чтобы приложение не вылетело в qemu_init. Включи LocalDevVPN + StikDebug (legacy.js) и запусти ещё раз."
+                return "Нет JIT и нет TCI."
             case .tciLoadFailed(let why):
-                return "TCI-движок без JIT не загрузился: \(why). Включи JIT (LocalDevVPN + StikDebug legacy.js) и запусти с JIT, либо переустанови приложение."
+                return "TCI не загрузился: \(why)."
             }
         }
     }
@@ -273,7 +273,7 @@ final class Engine {
                 UserDefaults.standard.removeObject(forKey: "vmLaunchStage")
                 UserDefaults.standard.synchronize()
                 Stability.journalNow("qemu_init blocked: debugger/tunnel gate")
-                self?.onError?("JIT отвалился между выбором движка и стартом — запуск остановлен, чтобы приложение не вылетело. Нажми «Запуск» ещё раз: с живым JIT пойдёт JIT-движок, без него сам запустится медленный TCI. \(JITManager.diagnosticText)")
+                self?.onError?("JIT отвалился. Запуск ещё раз.")
                 cArgs.forEach { free($0) }
                 cEnv.forEach { free($0) }
                 self?.running = false
@@ -284,7 +284,7 @@ final class Engine {
             guard let fnInit = self?.fnInit,
                   let fnMainLoop = self?.fnMainLoop,
                   let fnCleanup = self?.fnCleanup else {
-                self?.onError?("Движок не разрешён (внутренняя ошибка выбора JIT/TCI). Перезапусти приложение.")
+                self?.onError?("Ошибка движка.")
                 cArgs.forEach { free($0) }
                 cEnv.forEach { free($0) }
                 self?.running = false
@@ -306,7 +306,7 @@ final class Engine {
                 fnMainLoop()
                 fnCleanup()
             } else {
-                self?.onError?("Движок QEMU не запустился (код \(rc)). Проверь настройки VM и перезапусти приложение.")
+                self?.onError?("QEMU не запустился (код \(rc)).")
             }
             self?.guestAudio.stop()
             cArgs.forEach { free($0) }
@@ -597,7 +597,7 @@ final class Engine {
     private func connectQMP(path: String) {
         guard let fd = connectUnixSocket(path: path) else {
             Stability.journal("qmp connect failed")
-            onOutput?("\n[Предупреждение: QMP не подключился — пауза/выключение могут не работать]\n")
+            onOutput?("\n[QMP нет]\n")
             return
         }
         qmpFD = fd
@@ -635,7 +635,7 @@ final class Engine {
     private func connectSerial(path: String) {
         guard let fd = connectUnixSocket(path: path) else {
             Stability.journal("serial connect failed")
-            onOutput?("\n[Предупреждение: серийная консоль не подключилась — команды в гость не дойдут]\n")
+            onOutput?("\n[Консоли нет]\n")
             return
         }
         socketFD = fd

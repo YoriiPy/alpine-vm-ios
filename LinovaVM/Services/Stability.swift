@@ -72,16 +72,16 @@ enum Stability {
     static func preflight(config: VMConfig, disk: URL) -> String? {
         let free = freeBytes()
         if free < 500 * 1024 * 1024 {
-            return "Мало свободного места: \(free / 1024 / 1024) МБ. Освободи хотя бы 500 МБ — диск и снапшоты не должны переполнить iPhone."
+            return "Мало места: \(free / 1024 / 1024) МБ."
         }
         if let attrs = try? FileManager.default.attributesOfItem(atPath: disk.path),
            let size = attrs[.size] as? Int64, size > 0, size % 512 != 0 {
             journal("disk odd size \(size)")
-            return "Файл диска повреждён (размер \(size) байт). Откатись на снапшот или включи безопасный режим и проверь диск из гостя."
+            return "Диск повреждён."
         }
         let availableMB = Int(os_proc_available_memory() / 1024 / 1024)
         if availableMB > 0 && config.memoryMB + config.effectiveTBSizeMB > availableMB {
-            return "Памяти может не хватить: гостю \(config.memoryMB) МБ + JIT-кэш \(config.effectiveTBSizeMB) МБ, доступно около \(availableMB) МБ. Уменьши память профиля или включи безопасный режим."
+            return "Мало памяти."
         }
         return nil
     }

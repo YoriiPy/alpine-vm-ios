@@ -59,12 +59,12 @@ final class GuestAudio {
         flagLock.lock(); stopFlag = false; flagLock.unlock()
         unlink(fifoPath)
         guard mkfifo(fifoPath, 0o600) == 0 else {
-            onStatus?("Звук: не удалось создать FIFO (\(String(cString: strerror(errno)))) — гость запустится без звука")
+            onStatus?("Без звука.")
             return false
         }
         guard let ring = core_audio_create(
             Self.ringCapacityFrames, Self.targetFloorFrames) else {
-            onStatus?("Звук: не удалось создать аудиокольцо — гость запустится без звука")
+            onStatus?("Без звука.")
             return false
         }
         self.ring = ring
@@ -74,7 +74,7 @@ final class GuestAudio {
             sampleRate: Double(Self.sampleRate),
             channels: AVAudioChannelCount(Self.channels),
             interleaved: false) else {
-            onStatus?("Звук: формат 48 кГц стерео недоступен — гость запустится без звука")
+            onStatus?("Без звука.")
             core_audio_destroy(ring)
             self.ring = nil
             return false

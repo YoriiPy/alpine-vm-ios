@@ -200,12 +200,12 @@ struct SettingsView: View {
                    isOn: $vm.config.integerScaling)
             Toggle("⛶ Полноэкранный режим по умолчанию",
                    isOn: $vm.config.fullscreenDefault)
-            Text("Экран Linux на весь дисплей без рамок и чёрных полос: разрешение гостя подстраивается под пропорции iPhone, тулбар и статус-бар скрыты. Свайп от верхнего края возвращает кнопки и Quick Menu, выход — там же. Включается и кнопкой в Quick Menu.")
+            Text("Весь экран.")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
             Toggle("Аппаратная графика гостя (эксперимент)", isOn: hardwareGraphics)
             if vm.config.graphicsMode == .hardwareExperimental {
-                Text("Эксперимент: нужна сборка движка с GPU (CI engine=gpu, VirGL/Venus → Metal). На обычном движке Linux не запустится — верни «Программная». Проверка в госте: glxinfo -B, vulkaninfo --summary.")
+                Text("Эксперимент.")
                     .font(.footnote)
                     .foregroundStyle(.orange)
             }
@@ -287,7 +287,7 @@ struct SettingsView: View {
         Section(header: SectionTitle(text: "Звук, мышь и буфер обмена", icon: "speaker.wave.3.fill", color: .pink)) {
             Toggle("Звук гостя (48 кГц стерео)", isOn: $vm.config.soundEnabled)
             if vm.config.soundEnabled {
-                Text("virtio-sound → lossless PCM 48 кГц → динамик iPhone, задержка ~45–70 мс (адаптивный буфер 25–80 мс). В госте нужны alsa-utils или PipeWire (пресет «Медиа и картинки» ставит всё). Применяется при следующем запуске Linux.")
+                Text("48 кГц.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
@@ -336,7 +336,7 @@ struct SettingsView: View {
         Section(header: SectionTitle(text: "Стабильность", icon: "shield.fill", color: .green)) {
             Toggle("Безопасный режим запуска", isOn: $vm.config.safeMode)
             Toggle("Всегда без JIT (TCI, медленно)", isOn: $vm.config.allowNoJITLaunch)
-            Text("По умолчанию движок выбирается сам: JIT включён — полная скорость, JIT выключен — Linux всё равно запустится на медленном TCI-интерпретаторе (холодный телефон: 3 ядра, 1024 МБ, tb-size 64 МБ, до 854×480, 20 FPS). Тоггл выше заставляет всегда идти без JIT. Безопасный режим: 1 ядро, 512 МБ, программная графика.")
+            Text("JIT — быстро. Без JIT — TCI.")
                 .font(.footnote).foregroundStyle(.secondary)
             Button("Экспорт журнала аварий") {
                 shareText = Stability.journalText()
@@ -404,7 +404,7 @@ struct SettingsView: View {
             Text(JITManager.statusText)
                 .font(.footnote)
                 .foregroundStyle(vm.jitLive ? .green : .orange)
-            Text("Два движка в одном приложении: с JIT — полная скорость, без JIT — TCI-интерпретатор, Linux запускается сам, но в разы медленнее (загрузка — минуты). Для JIT на iOS 26/27: StikDebug + legacy.js (universal.js тоже поддерживается), LocalDevVPN включён; в LiveContainer — Launch with JIT в настройках LinovaVM, Run из LiveContainer. JIT для самого LiveContainer вручную не включай.")
+            Text("JIT / TCI.")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
         }
@@ -490,7 +490,7 @@ struct SettingsView: View {
             }
         }
         Section {
-            Text("Движок — QEMU только для ARM64-гостя, поэтому приложение в разы легче универсальных VM-приложений. Настройки применяются при следующем запуске Linux; QEMU запускается один раз на процесс, для повторного запуска перезапусти приложение.")
+            Text("QEMU ARM64.")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
         }
@@ -848,7 +848,7 @@ private struct ProfilesSection: View {
             }
             .listRowInsets(EdgeInsets())
             .listRowBackground(Color.clear)
-            Text("Один тап ставит все детальные настройки ниже. Тронешь любую из них — профиль сам станет «Своя», название не врёт. Аппаратная графика и звук профилями никогда не включаются.")
+            Text("Один тап.")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
         }

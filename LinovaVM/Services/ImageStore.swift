@@ -352,13 +352,13 @@ enum ImageStoreError: LocalizedError {
         case .tooSmall(let name):
             return "Файл \(name) скачался обрезанным, попробуй ещё раз"
         case .hashMismatch(let name):
-            return "SHA-256 файла \(name) не совпал — образ повреждён, перекачай его"
+            return "Образ повреждён: \(name)."
         case .notInstalled:
             return "Образ не установлен"
         case .httpStatus(let code):
             return "Сервер образов ответил HTTP \(code), попробуй ещё раз"
         case .network(let name, let detail):
-            return "Не скачался \(name): \(detail). Если включён LocalDevVPN — он нужен для JIT, но может ломать загрузку: выключи его (или включи обычный VPN), скачай образ кнопкой Запуск, затем включи LocalDevVPN и запусти LinovaVM через LiveContainer с legacy.js."
+            return "Не скачался \(name): \(detail)."
         }
     }
 }

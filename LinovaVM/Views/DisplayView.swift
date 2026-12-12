@@ -650,13 +650,13 @@ struct LoadingOverlayView: View {
                         .padding(14)
                         .liquidGlassTinted(.green, cornerRadius: 999)
                     Text(vm.jitWaitCountdown > 0
-                         ? "Пауза после загрузки: \(vm.jitWaitCountdown) с. Включи LocalDevVPN + StikDebug (legacy.js) для запуска с JIT — или ничего не трогай, после паузы сам запущусь без JIT на медленном TCI."
-                         : "Образ готов. Включи LocalDevVPN и JIT — или запусти без JIT на медленном TCI.")
+                         ? "Пауза: \(vm.jitWaitCountdown) с."
+                         : "Образ готов.")
                         .font(.footnote)
                         .foregroundStyle(.primary)
                         .multilineTextAlignment(.center)
                         .padding(.horizontal)
-                    Text("P_TRACED: \(vm.jitAttachedNow ? "да" : "нет") · туннель: \(vm.tunnelLive) · движок: \(JITManager.engineKind) · скрипт приложению не виден, нужен legacy.js")
+                    Text("JIT: \(vm.jitAttachedNow ? "да" : "нет") · \(JITManager.engineKind)")
                         .font(.caption2.monospaced())
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)

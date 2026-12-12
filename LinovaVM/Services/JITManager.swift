@@ -185,7 +185,7 @@ enum JITManager {
     /// download crash: gate saw a debugger, qemu_init died.
     static var diagnosticText: String {
         let v = ProcessInfo.processInfo.operatingSystemVersion
-        return "движок \(engineKind), P_TRACED=\(isDebuggerAttachedNow ? "да" : "нет"), CS_DEBUGGED=\(isDebuggerAttached ? "да" : "нет"), туннель LocalDevVPN=\(tunnelState), LiveContainer=\(isLiveContainer ? "да" : "нет"), iOS \(v.majorVersion).\(v.minorVersion), скрипт приложению не виден (legacy.js предпочтителен, universal.js движок теперь тоже понимает)"
+        return "движок \(engineKind), P_TRACED=\(isDebuggerAttachedNow ? "да" : "нет"), CS_DEBUGGED=\(isDebuggerAttached ? "да" : "нет"), туннель LocalDevVPN=\(tunnelState), LiveContainer=\(isLiveContainer ? "да" : "нет"), iOS \(v.majorVersion).\(v.minorVersion), скрипт не виден"
     }
 
     /// Precise crash reason from the persisted launch stage,
@@ -205,18 +205,15 @@ enum JITManager {
         let tunnel = field("tunnel") ?? "не записан"
         let facts = "движок \(field("engine") ?? "?"), P_TRACED=\(traced ?? "?"), CS_DEBUGGED=\(field("csDebugged") ?? "?"), туннель=\(tunnel), \(tb), ядер \(field("cores") ?? "?"), RAM \(field("ramMB") ?? "?") МБ, попытка \(field("attempt") ?? "1")"
         if traced == "true" {
-            let tunnelHint = tunnel == "none"
-                ? "Туннеля LocalDevVPN в момент старта НЕ было (нет utun) — он был выключен, brk отвечать было некому."
-                : "Туннель был (\(tunnel)): движок говорит legacy brk #0x69 и сам переходит на universal brk #0xf00d, если universal.js отклонил первый, поэтому дело вероятнее не в выборе скрипта, а в том, что скрипт не запустился/не дожил до нажатия «Продолжить» (Silent Audio и Always Run Scripts в StikDebug, скрипт выбран в LiveContainer, Use LiveContainer Bundle ID включён)."
-            return "Вылет внутри qemu_init, хотя отладчик БЫЛ подключён (\(facts)). \(tunnelHint) Имя скрипта приложению не видно. Следующий запуск сам пойдёт по лестнице восстановления (ступень \(min(3, Int(field("attempt") ?? "1") ?? 1)) из 3: tb-size и устройства урезаются сильнее с каждым вылетом, профиль не трогается). Проверь: другой VPN выключен, LocalDevVPN включён, в LiveContainer для LinovaVM Launch with JIT + legacy.js (или universal.js) + Use LiveContainer Bundle ID, в StikDebug Silent Audio и Always Run Scripts, затем сразу «Запуск» без долгой паузы."
+            return "Вылет в qemu_init (\(facts))."
         }
         if field("mode") == "tci" {
-            return "Вылет внутри qemu_init на TCI-движке без JIT (\(facts)): интерпретатору отладчик не нужен, дело не в StikDebug. Следующий запуск сам урежет план ещё сильнее; если повторяется — включи JIT (LocalDevVPN + StikDebug legacy.js) для запуска на JIT-движке."
+            return "Вылет в qemu_init, TCI (\(facts))."
         }
         if traced == "false" {
-            return "Вылет внутри qemu_init без отладчика (\(facts)): StikDebug отвалился между проверкой JIT и стартом движка. Включи LocalDevVPN + StikDebug (legacy.js) и нажми «Запуск»."
+            return "Вылет в qemu_init без JIT (\(facts))."
         }
-        return "Вылет при запуске движка (\(facts); стадия: \(stage)). Проверь LocalDevVPN + StikDebug legacy.js (не universal.js)."
+        return "Вылет движка (\(facts))."
     }
 
     /// Debugger AND tunnel both live right now: the only state
@@ -241,23 +238,23 @@ enum JITManager {
 
     static var noJITExplanation: String {
         canRunWithoutJIT
-            ? "Без JIT запускается второй движок — интерпретатор TCI: Linux работает, но в разы медленнее, загрузка может занять несколько минут. Включи JIT (LocalDevVPN + StikDebug legacy.js) для полной скорости."
-            : "В этой сборке нет TCI-движка, а JIT-движок без отладчика на iOS 26/27 не запустится. Не включай JIT вручную для LiveContainer в StikDebug — в LiveContainer открой настройки LinovaVM, Launch with JIT + legacy.js (universal.js тоже поддерживается), Use LiveContainer Bundle ID, затем Run LinovaVM из LiveContainer. LocalDevVPN включён, другой VPN выключен."
+            ? "Без JIT — медленный TCI."
+            : "Нет TCI-движка. Нужен JIT."
     }
 
     static var statusText: String {
         if engineKind == "extract" {
-            return "В этой сборке только TCI-движок UTM SE без JIT (план Б): Linux работает медленно, скрипты не помогут. Нужна двухдвижковая сборка."
+            return "Только TCI, без JIT."
         }
         if !hasJITEngine {
-            return "Вид движка не определён (CI не поставил штамп): JIT не обещаем. Нужна двухдвижковая сборка."
+            return "Движок не определён."
         }
         if isAvailable {
-            return "Отладчик подключён сейчас — запуск пойдёт на JIT-движке с полной скоростью (legacy.js предпочтителен, universal.js тоже поддерживается). Без JIT тот же запуск сам уйдёт на медленный TCI-движок."
+            return "JIT включён."
         }
         if isLiveContainer {
-            return "JIT выключен — Linux запустится на медленном TCI-движке без StikDebug; для полной скорости нужен JIT. LiveContainer-порядок для JIT: одного Launch with JIT мало, нужен скрипт. LiveContainer: Settings → JIT → enabler StikDebug; долгое нажатие LinovaVM → Settings → Launch with JIT вкл → JIT Launch Script → Select → legacy.js из On My iPhone → StikDebug → scripts (НЕ universal.js: движок QEMU UTM говорит на legacy-протоколе). В StikDebug включи Silent Audio и Always Run Scripts, LocalDevVPN подключён, затем Run LinovaVM из LiveContainer, включи Use LiveContainer Bundle ID в настройках гостя, StikDebug и LocalDevVPN не закрывай до загрузки гостя (скрипт ждёт нажатия «Запуск» VM). JIT для самого LiveContainer заранее не включай."
+            return "JIT выключен — TCI."
         }
-        return "JIT выключен — Linux запустится на медленном TCI-движке; для полной скорости запусти через StikDebug с назначенным legacy.js (не universal.js), LocalDevVPN включён. SideStore Enable JIT на TXM не работает."
+        return "JIT выключен — TCI."
     }
 }
