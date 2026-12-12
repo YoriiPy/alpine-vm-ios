@@ -26,6 +26,9 @@ struct SettingsView: View {
     @State private var shortcutCommand = ""
     @State private var shareURL: URL?
     @State private var shareText: String?
+    @State private var showSkinImporter = false
+    @State private var skinStatus = ""
+    @State private var skinRefresh = 0
 
     private func presetReceipt(_ r: PresetReceipt) -> String {
         let minutes: Int = JITManager.isAvailable ? r.minutesJIT : r.minutesNoJIT
@@ -616,6 +619,101 @@ struct SettingsView: View {
             Button("Отмена", role: .cancel) { pendingRestore = nil }
         }
     }
+
+    /// Custom gamepad skins: duplicate a builtin, import/export
+    /// JSON, delete. The drag editor is still queued — JSON is
+    /// the honest editing path today, and skins travel between
+    /// devices as one small file.
+    @ViewBuilder private var section17: some View {
+        Section(header: SectionTitle(text: "Скины геймпада",
+                                     icon: "gamecontroller.fill",
+                                     color: .indigo)) {
+            ForEach(PadSkinStore.all) { skin in
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(skin.name)
+                        Text("\(skin.elements.count) кнопок"
+                             + (skin.id.hasPrefix("custom-")
+                                ? " · свой" : " · встроенный"))
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Menu {
+                        Button("Сделать копию") {
+                            if PadSkinStore.add(skin) != nil {
+                                skinStatus = "Копия «\(skin.name)» добавлена"
+                            } else {
+                                skinStatus = "Лимит своих скинов: \(PadSkinStore.maxCustom)"
+                            }
+                            skinRefresh += 1
+                        }
+                        Button("Экспорт JSON") {
+                            exportSkin(skin)
+                        }
+                        if skin.id.hasPrefix("custom-") {
+                            Button("Удалить", role: .destructive) {
+                                PadSkinStore.delete(id: skin.id)
+                                skinStatus = "Скин «\(skin.name)» удалён"
+                                skinRefresh += 1
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                    }
+                }
+            }
+            Button("Импорт скина из JSON") { showSkinImporter = true }
+                .id(skinRefresh)
+            if !skinStatus.isEmpty {
+                Text(skinStatus).font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+            Text("Свой скин выбирается в Quick Menu на экране Linux. Файл скина — обычный JSON: позиции кнопок, клавиши, hold/turbo.")
+                .font(.footnote).foregroundStyle(.secondary)
+        }
+    }
+    private func exportSkin(_ skin: PadSkin) {
+        guard let data = PadSkinStore.exportJSON(skin) else {
+            skinStatus = "Не удалось собрать файл скина"
+            return
+        }
+        let safe = skin.name.unicodeScalars.filter {
+            CharacterSet.alphanumerics.contains($0) || $0 == "-"
+        }
+        let name = "LinovaVM-skin-"
+            + (safe.isEmpty ? skin.id : String(String.UnicodeScalarView(safe)))
+            + ".json"
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent(name)
+        do {
+            try data.write(to: url, options: .atomic)
+            shareURL = url
+        } catch {
+            skinStatus = "Не удалось записать файл скина"
+        }
+    }
+    private func handleSkinImport(_ result: Result<URL, Error>) {
+        switch result {
+        case .success(let url):
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer {
+                if scoped { url.stopAccessingSecurityScopedResource() }
+            }
+            let data = (try? FileHandle(forReadingFrom: url))
+                .flatMap { try? $0.read(
+                    upToCount: PadSkinStore.maxImportBytes + 1) }
+            if let data,
+               let skin = PadSkinStore.importJSON(data) {
+                skinStatus = "Импортирован скин «\(skin.name)»"
+            } else {
+                skinStatus = "Не удалось импортировать: не файл скина LinovaVM или лимит своих скинов"
+            }
+            skinRefresh += 1
+        case .failure(let error):
+            skinStatus = "Импорт отменён: \(error.localizedDescription)"
+        }
+    }
     @ViewBuilder private var groupA: some View {
         section0
         section1
@@ -640,6 +738,7 @@ struct SettingsView: View {
         section14
         section15
         section16
+        section17
     }
     @ViewBuilder private var interfaceSection: some View {
         Section(header: SectionTitle(text: "Интерфейс",
@@ -793,6 +892,10 @@ struct SettingsView: View {
     private func withImporterReset<V: View>(_ v: V) -> some View {
         v.fileImporter(isPresented: $showImporter, allowedContentTypes: [.json]) { result in
                 handleImport(result)
+            }
+            .fileImporter(isPresented: $showSkinImporter,
+                          allowedContentTypes: [.json]) { result in
+                handleSkinImport(result)
             }
             .sheet(isPresented: shareURLPresented) { shareURLSheet }
             .sheet(isPresented: shareTextPresented) { shareTextSheet }

@@ -46,7 +46,7 @@ struct GuestShortcut: Codable, Identifiable, Equatable {
             }))
         command = String(command.prefix(200))
         fpsLimit = min(max(fpsLimit, 0), 240)
-        if let id = skinId, !PadSkin.builtins.contains(where: { $0.id == id }) {
+        if let id = skinId, !PadSkinStore.exists(id: id) {
             skinId = nil
         }
     }

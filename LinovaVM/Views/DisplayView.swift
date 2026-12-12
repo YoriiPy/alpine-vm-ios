@@ -73,7 +73,7 @@ struct DisplayView: View {
                     // Identity includes skin and foreground state:
                     // switching either recreates the overlay and
                     // its onDisappear releases every held key.
-                    PadOverlayView(skin: PadSkin.builtin(id: padSkinId),
+                    PadOverlayView(skin: PadSkinStore.resolve(id: padSkinId),
                                    vnc: vnc,
                                    noteInput: { vm.noteInput() })
                         .id(padSkinId + (scenePhase == .active ? "-fg" : "-bg"))
@@ -416,8 +416,8 @@ struct DisplayView: View {
                 }
                 showQuickMenu = false
             }
-            Menu("🎮 Скин геймпада: \(PadSkin.builtin(id: padSkinId).name)") {
-                ForEach(PadSkin.builtins) { skin in
+            Menu("🎮 Скин геймпада: \(PadSkinStore.resolve(id: padSkinId).name)") {
+                ForEach(PadSkinStore.all) { skin in
                     Button(skin.name) {
                         padSkinId = skin.id
                         gamepadMode = true

@@ -37,7 +37,7 @@ struct PadElement: Codable, Identifiable, Equatable {
         y = min(max(y, 0.05), 0.95)
         scale = min(max(scale, 0.6), 1.6)
         label = String(label.prefix(4))
-        bindings = Array(bindings.prefix(4)).filter { $0 != 0 }
+        bindings = Array(bindings.prefix(4)).filter { $0 != 0 && $0 < 0x0200_0000 }
         turboHz = min(max(turboHz, 5), 30)
     }
 
@@ -53,7 +53,19 @@ struct PadSkin: Codable, Identifiable, Equatable {
 
     mutating func sanitize() {
         opacity = min(max(opacity, 0.2), 1)
-        name = String(name.prefix(40))
+        name = String(name.trimmingCharacters(in: .whitespaces)
+            .prefix(40))
+        if name.isEmpty { name = "Свой скин" }
+        // Element ids key the overlay's held-key refcounts:
+        // duplicates from an imported file would merge two
+        // buttons into one latch. Make them unique in place.
+        var seen = Set<String>()
+        for i in elements.indices {
+            if elements[i].id.isEmpty || seen.contains(elements[i].id) {
+                elements[i].id = "el\(i)"
+            }
+            seen.insert(elements[i].id)
+        }
         elements = elements.prefix(24).map { el in
             var e = el
             e.sanitize()
@@ -128,4 +140,81 @@ struct PadSkin: Codable, Identifiable, Equatable {
             el("del", 0.50, 0.70, "Del", [0xffff]),
         ]),
     ]
+}
+
+/// Custom skins: user copies and imported JSON profiles, kept
+/// in UserDefaults as one small array (a skin is ~1 KB; the cap
+/// below keeps the whole store under ~20 KB). Imported files
+/// are untrusted input: size-capped by the caller, decoded,
+/// sanitized, and re-id'd under the "custom-" prefix so an
+/// import can never shadow a builtin or another custom skin.
+/// Builtins stay immutable — "duplicate" is how you edit one,
+/// the drag editor is still queued.
+enum PadSkinStore {
+    private static let key = "customPadSkins"
+    static let maxCustom = 16
+    /// Import byte cap: 24 elements of JSON fit far below this.
+    static let maxImportBytes = 262_144
+
+    static var custom: [PadSkin] {
+        guard let data = UserDefaults.standard.data(forKey: key),
+              let skins = try? JSONDecoder().decode(
+                  [PadSkin].self, from: data) else { return [] }
+        return skins.filter { $0.isValid }
+    }
+
+    static var all: [PadSkin] { PadSkin.builtins + custom }
+
+    /// Any id (builtin, custom, stale from a deleted skin or an
+    /// old shortcut) resolves to a real skin; never crashes.
+    static func resolve(id: String) -> PadSkin {
+        all.first { $0.id == id } ?? PadSkin.builtins[0]
+    }
+
+    static func exists(id: String) -> Bool {
+        all.contains { $0.id == id }
+    }
+
+    private static func save(_ skins: [PadSkin]) {
+        if let data = try? JSONEncoder().encode(
+            Array(skins.prefix(maxCustom))) {
+            UserDefaults.standard.set(data, forKey: key)
+        }
+    }
+
+    /// Add a skin as a new custom copy with a fresh id.
+    /// Returns the stored skin, or nil when full/invalid.
+    @discardableResult
+    static func add(_ skin: PadSkin) -> PadSkin? {
+        var skins = custom
+        guard skins.count < maxCustom else { return nil }
+        var copy = skin
+        copy.sanitize()
+        guard copy.isValid else { return nil }
+        copy.id = "custom-" + UUID().uuidString.prefix(8).lowercased()
+        skins.append(copy)
+        save(skins)
+        return copy
+    }
+
+    /// Import one skin from JSON data (the export format is a
+    /// single PadSkin object). Nil on any mismatch — the caller
+    /// shows one honest error, never a half-imported skin.
+    static func importJSON(_ data: Data) -> PadSkin? {
+        guard data.count <= maxImportBytes,
+              let skin = try? JSONDecoder().decode(
+                  PadSkin.self, from: data) else { return nil }
+        return add(skin)
+    }
+
+    /// Pretty JSON for sharing; re-importable as-is.
+    static func exportJSON(_ skin: PadSkin) -> Data? {
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        return try? enc.encode(skin)
+    }
+
+    static func delete(id: String) {
+        save(custom.filter { $0.id != id })
+    }
 }
