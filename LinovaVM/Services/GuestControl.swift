@@ -15,7 +15,9 @@ import Foundation
 @MainActor
 enum GuestControl {
 
-    static let markers = [
+    // Pure text classification: nonisolated so the synchronous
+    // LocalAssistant.reply can call it off the main actor.
+    nonisolated static let markers = [
         "логи гостя", "лог гостя", "dmesg", "ядро лог",
         "системный лог", "лог загрузки", "службы гостя",
         "процессы гостя", "память гостя", "диск гостя",
@@ -28,11 +30,11 @@ enum GuestControl {
         "состояние linux", "состояние гостя",
     ]
 
-    static func isCommand(_ normalized: String) -> Bool {
+    nonisolated static func isCommand(_ normalized: String) -> Bool {
         markers.contains { normalized.contains($0) }
     }
 
-    static func dangerTitle(_ normalized: String) -> String? {
+    nonisolated static func dangerTitle(_ normalized: String) -> String? {
         if normalized.contains("перезагрузи linux")
             || normalized.contains("перезагрузи гостя") {
             return "Перезагрузить Linux"

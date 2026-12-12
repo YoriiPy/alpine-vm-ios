@@ -18,7 +18,9 @@ enum AssistantAccess {
 
     // MARK: - Command detection / danger classification
 
-    private static let markers = [
+    // Pure text classification: nonisolated so the synchronous
+    // LocalAssistant.reply can call it off the main actor.
+    nonisolated private static let markers = [
         "все настройки", "всю конфигурацию", "конфиг", "журнал",
         "консоль", "лог", "файлы приложения", "список файлов",
         "прочитай файл", "удали файл", "свободное место",
@@ -38,7 +40,7 @@ enum AssistantAccess {
         "полный доступ", "что ты можешь всё", "все команды",
     ]
 
-    static func isCommand(_ normalized: String) -> Bool {
+    nonisolated static func isCommand(_ normalized: String) -> Bool {
         markers.contains { normalized.contains($0) }
             || GuestControl.isCommand(normalized)
             || settingToggle(normalized) != nil
@@ -47,7 +49,7 @@ enum AssistantAccess {
     /// Dangerous = can lose guest work or data. The chat shows
     /// the confirmation bar; perform() re-checks nothing — the
     /// view only calls it after the user taps «Выполнить».
-    static func dangerTitle(_ normalized: String) -> String? {
+    nonisolated static func dangerTitle(_ normalized: String) -> String? {
         if let guest = GuestControl.dangerTitle(normalized) {
             return guest
         }
@@ -352,9 +354,21 @@ enum AssistantAccess {
         let keys: [String]
         let apply: (inout VMConfig) -> Void
         let value: (VMConfig) -> Bool
+
+        // Nested in a @MainActor enum, so the memberwise init
+        // would be main-actor-isolated; explicit nonisolated
+        // init lets isCommand build toggles off the main actor.
+        nonisolated init(name: String, keys: [String],
+                         apply: @escaping (inout VMConfig) -> Void,
+                         value: @escaping (VMConfig) -> Bool) {
+            self.name = name
+            self.keys = keys
+            self.apply = apply
+            self.value = value
+        }
     }
 
-    private static func settingToggle(_ text: String) -> Toggle? {
+    nonisolated private static func settingToggle(_ text: String) -> Toggle? {
         let on = text.contains("включи") || text.contains("включить")
         let off = text.contains("выключи") || text.contains("выключить")
             || text.contains("отключи")
