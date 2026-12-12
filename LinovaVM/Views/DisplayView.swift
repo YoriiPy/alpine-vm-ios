@@ -567,6 +567,9 @@ struct LoadingOverlayView: View {
     @ObservedObject var vm: VMController
     @ObservedObject var console: ConsoleStore
     @State private var showJITHelp = false
+    /// Technical lines (engine kind, console tail) stay
+    /// under the hood unless advanced UI is on.
+    @AppStorage("advancedUI") private var advancedUI = false
 
     private var isDownloading: Bool { vm.state == .downloading }
     private var isBooting: Bool {
@@ -587,7 +590,9 @@ struct LoadingOverlayView: View {
             return vm.lastError
         }
         if vm.state == .stopped {
-            return "Alpine остановлена. Нажми «Запуск»."
+            return advancedUI
+                ? "Alpine остановлена. Нажми «Запуск»."
+                : "Linux готов. Нажми «Запуск Linux»."
         }
         if !vm.bootStatus.isEmpty { return vm.bootStatus }
         return "Графический Linux загружается…"
@@ -656,15 +661,19 @@ struct LoadingOverlayView: View {
                         .foregroundStyle(.primary)
                         .multilineTextAlignment(.center)
                         .padding(.horizontal)
-                    Text("JIT: \(vm.jitAttachedNow ? "да" : "нет") · \(JITManager.engineKind)")
-                        .font(.caption2.monospaced())
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal)
+                    if advancedUI {
+                        Text("JIT: \(vm.jitAttachedNow ? "да" : "нет") · \(JITManager.engineKind)")
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal)
+                    }
                     Button {
                         Task { await vm.start() }
                     } label: {
-                        Label(vm.jitLive ? "JIT включён — продолжить" : "Продолжить",
+                        Label(advancedUI && vm.jitLive
+                              ? "JIT включён — продолжить"
+                              : "Продолжить",
                               systemImage: "bolt.fill")
                             .font(.headline)
                     }
@@ -672,7 +681,9 @@ struct LoadingOverlayView: View {
                     Button {
                         Task { await vm.startWithoutJIT() }
                     } label: {
-                        Label("Без JIT — медленно, но запустится",
+                        Label(advancedUI
+                              ? "Без JIT — медленно, но запустится"
+                              : "Медленно, но запустится",
                               systemImage: "tortoise.fill")
                             .font(.headline)
                     }
@@ -687,13 +698,15 @@ struct LoadingOverlayView: View {
                                    alignment: .leading)
                             .padding(.top, 4)
                     } label: {
-                        Text("JIT не подключён — как включить")
+                        Text(advancedUI
+                             ? "JIT не подключён — как включить"
+                             : "Быстрый режим — как включить")
                             .font(.footnote.weight(.semibold))
                             .foregroundStyle(.orange)
                     }
                     .padding(.horizontal)
                 }
-                if !consoleTail.isEmpty {
+                if advancedUI && !consoleTail.isEmpty {
                     Text(consoleTail)
                         .font(.caption2.monospaced())
                         .foregroundStyle(.secondary)

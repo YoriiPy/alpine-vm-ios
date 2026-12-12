@@ -10,9 +10,14 @@ struct ContentView: View {
     @State private var showInbox = false
     @State private var showLessons = false
     @State private var showMedia = false
+    @State private var showAssistant = false
     @State private var focusMode = false
     @State private var fullscreen = false
     @AppStorage("onboardingShown") private var onboardingShown = false
+    /// Simple screen by default: one button, plain words.
+    /// Terminal, shell commands and CPU/RAM live under the
+    /// hood, behind Settings -> "Для продвинутых".
+    @AppStorage("advancedUI") private var advancedUI = false
     @State private var showOnboarding = false
     @FocusState private var inputFocused: Bool
 
@@ -30,7 +35,21 @@ struct ContentView: View {
             .persistentSystemOverlays(fullscreen ? .hidden : .automatic)
             .defersSystemGestures(on: fullscreen ? .top : [])
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar { toolbarItems }
+            .toolbar {
+                if advancedUI {
+                    toolbarItems
+                } else if !focusMode && !fullscreen {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button {
+                            showSettings = true
+                        } label: {
+                            Image(systemName: "gearshape")
+                        }
+                        .tint(.indigo)
+                        .accessibilityLabel("Настройки")
+                    }
+                }
+            }
             .sheet(isPresented: $showOnboarding) {
                 OnboardingView(shown: $showOnboarding)
                     .environmentObject(vm)
@@ -56,6 +75,10 @@ struct ContentView: View {
             .sheet(isPresented: $showMedia) {
                 MediaLibraryView()
             }
+            .sheet(isPresented: $showAssistant) {
+                AssistantChatView()
+                    .environmentObject(vm)
+            }
             .alert("Ghost-сессия завершена", isPresented: $vm.ghostRollbackPending) {
                 Button("Откатить изменения", role: .destructive) {
                     Task { await vm.ghostRollback() }
@@ -75,26 +98,139 @@ struct ContentView: View {
     @ViewBuilder private var mainColumn: some View {
 VStack(spacing: 0) {
     if !focusMode && !fullscreen {
-        statusBar
-        TipView(QuickMenuTip())
-            .padding(.horizontal, 8)
+        if advancedUI {
+            statusBar
+            TipView(QuickMenuTip())
+                .padding(.horizontal, 8)
+        } else {
+            simpleStatusBar
+        }
     }
     DisplayView(vm: vm, vnc: vm.vnc, focusMode: $focusMode,
                 fullscreen: $fullscreen)
         .frame(maxHeight: .infinity)
         .ignoresSafeArea(fullscreen ? .all : [], edges: .all)
     if !focusMode && !fullscreen {
-        TerminalView(store: vm.consoleStore)
-            .frame(height: 140)
-        if vm.state == .downloading {
-            ProgressView(value: vm.downloadProgress)
-                .tint(.blue)
-                .padding(.horizontal)
+        if advancedUI {
+            TerminalView(store: vm.consoleStore)
+                .frame(height: 140)
+            if vm.state == .downloading {
+                ProgressView(value: vm.downloadProgress)
+                    .tint(.blue)
+                    .padding(.horizontal)
+            }
+            quickCommands
+            inputBar
+        } else {
+            simpleBottomBar
         }
-        quickCommands
-        inputBar
     }
 }
+    }
+
+    // MARK: - Simple screen (default): plain words, one
+    // main button, four tiles. No JIT/TCI/CPU/RAM, no
+    // terminal, no shell commands — all under the hood.
+
+    private var simpleStatusText: String {
+        let pct: Int = min(100, max(0, Int(
+            (vm.state == .downloading
+             ? vm.downloadProgress : vm.bootProgress) * 100)))
+        switch vm.state {
+        case .stopped: return "Готово к работе"
+        case .error: return "Ошибка"
+        case .waitingJIT: return "Почти готово"
+        case .downloading: return "Скачивание · \(pct)%"
+        case .booting: return "Запуск Linux · \(pct)%"
+        case .running:
+            return vm.bootProgress < 1
+                ? "Запуск Linux · \(pct)%"
+                : "Linux работает"
+        }
+    }
+    private var fastMode: Bool {
+        vm.engineMode == .jit || vm.jitLive
+    }
+    private var simpleStatusBar: some View {
+        HStack(spacing: 10) {
+            StatusDot(color: statusColor,
+                      pulsing: vm.state == .running
+                          || vm.state == .booting
+                          || vm.state == .downloading)
+            Text(simpleStatusText)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.primary)
+                .contentTransition(.numericText())
+            Spacer()
+            if vm.state == .running || vm.state == .waitingJIT {
+                StatusPill(text: fastMode ? "⚡ Быстро" : "🐢 Медленно",
+                           color: fastMode ? .green : .orange)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+    }
+
+    @ViewBuilder private var simplePrimaryButton: some View {
+        switch vm.state {
+        case .stopped, .error:
+            Button {
+                Task { await vm.start() }
+            } label: {
+                Label("Запуск Linux", systemImage: "play.fill")
+                    .font(.headline)
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(AccentPillButtonStyle(color: .green))
+        case .running:
+            Button {
+                vm.stop()
+            } label: {
+                Label("Остановить", systemImage: "stop.fill")
+                    .font(.headline)
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(AccentPillButtonStyle(color: .red))
+        case .downloading, .booting:
+            Button {} label: {
+                HStack(spacing: 10) {
+                    ProgressView().tint(.white)
+                    Text(simpleStatusText).font(.headline)
+                }
+                .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(AccentPillButtonStyle(color: .blue))
+            .disabled(true)
+        case .waitingJIT:
+            // The card on screen already has Continue / Slow.
+            EmptyView()
+        }
+    }
+
+    private var simpleBottomBar: some View {
+        VStack(spacing: 12) {
+            simplePrimaryButton
+            HStack(spacing: 10) {
+                ActionTile(title: "Файлы",
+                           icon: "tray.and.arrow.down",
+                           color: .blue) { showInbox = true }
+                ActionTile(title: "Уроки",
+                           icon: "graduationcap.fill",
+                           color: .purple) { showLessons = true }
+                ActionTile(title: "Медиа",
+                           icon: "film.stack.fill",
+                           color: .pink) { showMedia = true }
+                ActionTile(title: "Настройки",
+                           icon: "gearshape.fill",
+                           color: .indigo) { showSettings = true }
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 12)
+        .padding(.bottom, 10)
+        .liquidGlass(cornerRadius: 28)
+        .padding(.horizontal, 10)
+        .padding(.bottom, 8)
     }
     @ToolbarContentBuilder private var toolbarItems: some ToolbarContent {
     ToolbarItem(placement: .topBarLeading) {
@@ -197,6 +333,16 @@ VStack(spacing: 0) {
             Text(statusText)
                 .font(.footnote)
                 .foregroundStyle(.primary)
+                .lineLimit(1)
+            Button {
+                showAssistant = true
+            } label: {
+                Label("ИИ", systemImage: "sparkles")
+                    .font(.footnote.weight(.bold))
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.purple)
+            .accessibilityLabel("Спросить ИИ-помощника")
             Spacer()
             if vm.state == .waitingJIT || vm.state == .running {
                 StatusPill(text: vm.state == .running
@@ -208,6 +354,8 @@ VStack(spacing: 0) {
             Text("\(vm.config.profileDisplayName) · \(vm.config.cpuCores) CPU · \(vm.config.memoryMB) МБ")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
         }
         .padding(.horizontal)
         .padding(.vertical, 6)

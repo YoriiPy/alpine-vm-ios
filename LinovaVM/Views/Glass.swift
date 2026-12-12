@@ -209,3 +209,52 @@ struct FunProgressBar: View {
         .animation(.easeInOut(duration: 0.4), value: value)
     }
 }
+
+/// Simple-mode action tile: icon over a plain word, tinted
+/// glass, one tap. The main screen shows four of these and
+/// nothing technical; everything else lives under the hood.
+struct ActionTile: View {
+    let title: String
+    let icon: String
+    let color: Color
+    let action: () -> Void
+    var body: some View {
+        Button(action: action) {
+            VStack(spacing: 5) {
+                Image(systemName: icon)
+                    .font(.title3.weight(.semibold))
+                    .foregroundStyle(color)
+                Text(title)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 10)
+            .liquidGlassTinted(color, cornerRadius: 18)
+        }
+        .buttonStyle(FunPressStyle())
+    }
+}
+
+/// Living status dot: soft pulse while Linux is starting or
+/// running, still when stopped. One animation, no timers.
+struct StatusDot: View {
+    let color: Color
+    let pulsing: Bool
+    @State private var glow = false
+    var body: some View {
+        Circle()
+            .fill(color)
+            .frame(width: 11, height: 11)
+            .shadow(color: color.opacity(glow ? 0.95 : 0.35),
+                    radius: glow ? 9 : 3)
+            .scaleEffect(glow ? 1.18 : 1)
+            .animation(pulsing
+                ? .easeInOut(duration: 1.1).repeatForever(
+                    autoreverses: true)
+                : .default, value: glow)
+            .onAppear { glow = pulsing }
+            .onChange(of: pulsing) { _, now in glow = now }
+    }
+}

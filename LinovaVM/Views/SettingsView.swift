@@ -3,6 +3,8 @@ import UniformTypeIdentifiers
 
 struct SettingsView: View {
     @EnvironmentObject var vm: VMController
+    /// Simple screen by default; this opens the hood.
+    @AppStorage("advancedUI") private var advancedUI = false
     @Environment(\.dismiss) var dismiss
     @State private var confirmReset = false
     @State private var pendingPreset: Preset?
@@ -608,8 +610,21 @@ struct SettingsView: View {
         section15
         section16
     }
+    @ViewBuilder private var interfaceSection: some View {
+        Section(header: SectionTitle(text: "Интерфейс",
+                                     icon: "sparkles",
+                                     color: .green)) {
+            Toggle("Для продвинутых", isOn: $advancedUI)
+            Text(advancedUI
+                 ? "Терминал, команды и технические детали видны."
+                 : "Простой экран. Всё техническое — под капотом.")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        }
+    }
     @ViewBuilder private var formContent: some View {
         Form {
+            interfaceSection
             groupA
             groupB
             groupC
