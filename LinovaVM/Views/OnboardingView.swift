@@ -5,6 +5,11 @@ import SwiftUI
 struct OnboardingView: View {
     @EnvironmentObject var vm: VMController
     @Binding var shown: Bool
+    @Environment(\.scenePhase) private var scenePhase
+    /// Cached JIT probe: body ran isAvailable/statusText
+    /// (sysctl + getifaddrs each) three times per redraw.
+    @State private var jitAvailable = false
+    @State private var jitStatusText = ""
 
     var body: some View {
         NavigationStack {
@@ -43,11 +48,11 @@ struct OnboardingView: View {
 
                     VStack(alignment: .leading, spacing: 8) {
                         Text("Скорость").font(.headline)
-                        Label(JITManager.statusText,
-                              systemImage: JITManager.isAvailable
+                        Label(jitStatusText,
+                              systemImage: jitAvailable
                                 ? "bolt.fill" : "tortoise.fill")
                             .font(.footnote)
-                            .foregroundStyle(JITManager.isAvailable ? .green : .orange)
+                            .foregroundStyle(jitAvailable ? .green : .orange)
                         Text("JIT включается через SideStore/AltStore или StikDebug. Без него Linux работает, но медленнее.")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
@@ -75,6 +80,18 @@ struct OnboardingView: View {
             }
             .navigationTitle("Добро пожаловать")
             .navigationBarTitleDisplayMode(.inline)
+            .onAppear { refreshJIT() }
+            .onChange(of: scenePhase) { _, phase in
+                // User may enable JIT in StikDebug and return.
+                if phase == .active { refreshJIT() }
+            }
         }
+    }
+}
+
+extension OnboardingView {
+    fileprivate func refreshJIT() {
+        jitAvailable = JITManager.isAvailable
+        jitStatusText = JITManager.statusText
     }
 }

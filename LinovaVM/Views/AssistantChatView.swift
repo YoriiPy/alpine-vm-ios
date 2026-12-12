@@ -169,7 +169,10 @@ struct AssistantChatView: View {
                 .lineLimit(1...4)
                 .textFieldStyle(.roundedBorder)
                 .focused($inputFocused)
-                .disabled(busy)
+                // Also disabled while a confirmation is pending:
+                // the field looked alive, but send() silently
+                // dropped the typed text in that state.
+                .disabled(busy || pending != nil)
                 .onSubmit { send(input) }
                 .onChange(of: input) { _, new in
                     if new.count > 8_000 {

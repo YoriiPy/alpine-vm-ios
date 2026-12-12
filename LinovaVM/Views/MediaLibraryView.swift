@@ -31,6 +31,11 @@ final class MediaStore: ObservableObject {
     }
 
     @Published private(set) var items: [Item] = []
+    @Published private(set) var isLoading = false
+    /// Scan generation: overlapping reloads (open + delete +
+    /// import) used to publish out of order, resurrecting a
+    /// just-deleted file as a tappable dead row.
+    private var scanGeneration = 0
     private let positionsKey = "mediaPositions"
     private(set) var positions: [String: Double] = [:]
 
@@ -54,14 +59,21 @@ final class MediaStore: ObservableObject {
     func reload() {
         // Scan off the main actor: recursive enumerator over
         // Media+Inbox froze the UI on open (and ran twice:
-        // init + onAppear). Publish only the result.
+        // init + onAppear). Publish only the result, and only
+        // from the newest scan.
         let folders = [mediaFolder, inboxFolder]
+        scanGeneration += 1
+        let generation = scanGeneration
+        isLoading = true
         Task.detached(priority: .utility) { [weak self] in
             let found = Self.scan(folders: folders)
             await MainActor.run {
-                self?.items = found.map {
+                guard let self,
+                      self.scanGeneration == generation else { return }
+                self.items = found.map {
                     Item(url: $0.url, size: $0.size, isVideo: $0.isVideo)
                 }
+                self.isLoading = false
             }
         }
     }
@@ -221,6 +233,10 @@ final class MediaPlayerModel: ObservableObject {
                 self.timeObserver = nil
             }
             player.pause()
+            // Release the .playback session, or other apps
+            // stay ducked/paused after our player is gone.
+            try? AVAudioSession.sharedInstance().setActive(
+                false, options: .notifyOthersOnDeactivation)
         }
         player = nil
         current = nil
@@ -263,6 +279,16 @@ struct MediaLibraryView: View {
             Group {
                 if let player = model.player, let current = model.current {
                     playerPane(player: player, current: current)
+                } else if store.items.isEmpty && store.isLoading {
+                    // First scan is async: "Пока пусто" used to
+                    // flash (and stick in the user's mind) even
+                    // with a full library.
+                    VStack(spacing: 12) {
+                        ProgressView()
+                        Text("Сканирую медиатеку…")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
                 } else if store.items.isEmpty {
                     emptyState
                 } else {
@@ -294,6 +320,12 @@ struct MediaLibraryView: View {
                 }
             }
             .onAppear { store.reload() }
+            .onDisappear {
+                // Swipe-dismiss bypassed the Done button: the
+                // resume position was never saved and playback
+                // state was left to deallocation timing.
+                model.stop(save: true)
+            }
         }
     }
 
@@ -421,16 +453,23 @@ private struct MediaRow: View {
     private func loadMeta() async {
         // Row views are reused for other items: never keep the
         // previous file's thumbnail/duration (or block its load).
+        // .task(id:) cancels this on reuse, but a cancelled
+        // await still returns a value — without the checks a
+        // slow thumbnail for the old file landed on the new
+        // row and stuck there (its own load saw thumbnail set).
         thumbnail = nil
         durationText = ""
+        let wantedID = item.id
         let asset = AVURLAsset(url: item.url)
         if let duration = try? await asset.load(.duration),
-           duration.seconds.isFinite, duration.seconds > 0 {
+           duration.seconds.isFinite, duration.seconds > 0,
+           !Task.isCancelled, item.id == wantedID {
             durationText = timeText(duration.seconds)
         }
-        guard item.isVideo, thumbnail == nil else { return }
+        guard item.isVideo, thumbnail == nil,
+              !Task.isCancelled else { return }
         let url = item.url
-        thumbnail = await Task.detached(priority: .utility) {
+        let loaded = await Task.detached(priority: .utility) {
             let generator = AVAssetImageGenerator(asset: AVURLAsset(url: url))
             generator.appliesPreferredTrackTransform = true
             generator.maximumSize = CGSize(width: 216, height: 132)
@@ -439,5 +478,7 @@ private struct MediaRow: View {
             else { return nil }
             return UIImage(cgImage: cg)
         }.value
+        guard !Task.isCancelled, item.id == wantedID else { return }
+        thumbnail = loaded
     }
 }

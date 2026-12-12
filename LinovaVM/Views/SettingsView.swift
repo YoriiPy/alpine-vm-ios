@@ -29,10 +29,22 @@ struct SettingsView: View {
     @State private var showSkinImporter = false
     @State private var skinStatus = ""
     @State private var skinRefresh = 0
+    /// Cached body inputs: this Form re-evaluates on every
+    /// VMController publish (download/boot progress), and
+    /// body used to run JIT probes (sysctl + getifaddrs),
+    /// the governor recommendation and a UserDefaults JSON
+    /// decode of pad skins on each one — visible as scroll
+    /// stutter while Linux downloads/boots behind Settings.
+    /// Refreshed on appear / foreground / skin edits.
+    @State private var jitAvailable = false
+    @State private var jitStatusText = ""
+    @State private var recommendedText = ""
+    @State private var padSkins: [PadSkin] = []
+    @Environment(\.scenePhase) private var scenePhase
 
     private func presetReceipt(_ r: PresetReceipt) -> String {
-        let minutes: Int = JITManager.isAvailable ? r.minutesJIT : r.minutesNoJIT
-        let jit: String = JITManager.isAvailable ? "с JIT" : "без JIT"
+        let minutes: Int = jitAvailable ? r.minutesJIT : r.minutesNoJIT
+        let jit: String = jitAvailable ? "с JIT" : "без JIT"
         return "Пакеты: " + r.packages + "\nРазмер: ≈" + String(r.sizeMB) + " МБ\nВремя: ≈" + String(minutes) + " мин " + jit + " (оценка)\nПеред установкой делается контрольная точка."
     }
 
@@ -262,10 +274,11 @@ struct SettingsView: View {
                  ? "FPS подстраивается под JIT, нагрев и батарею"
                  : vm.governorText)
                 .font(.footnote)
-            let rec = DeviceGovernor.recommendedProfile()
-            Text("Рекомендуемый профиль: \(rec.profile.rawValue) — \(rec.reason)")
-                .font(.footnote)
-                .foregroundStyle(.secondary)
+            if !recommendedText.isEmpty {
+                Text(recommendedText)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
         }
     }
     @ViewBuilder private var section7: some View {
@@ -440,7 +453,7 @@ struct SettingsView: View {
             StatusPill(text: vm.jitLive
                            ? "⚡ JIT включён" : "JIT не подключён",
                        color: vm.jitLive ? .green : .orange)
-            Text(JITManager.statusText)
+            Text(jitStatusText)
                 .font(.footnote)
                 .foregroundStyle(vm.jitLive ? .green : .orange)
             Text("JIT / TCI.")
@@ -628,7 +641,7 @@ struct SettingsView: View {
         Section(header: SectionTitle(text: "Скины геймпада",
                                      icon: "gamecontroller.fill",
                                      color: .indigo)) {
-            ForEach(PadSkinStore.all) { skin in
+            ForEach(padSkins) { skin in
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(skin.name)
@@ -768,6 +781,15 @@ struct SettingsView: View {
                 if readiness == nil {
                     readiness = VMReadiness.current(config: vm.config)
                 }
+                refreshCachedInputs()
+            }
+            .onChange(of: scenePhase) { _, phase in
+                // JIT may have been enabled in StikDebug while
+                // Settings was open behind another app.
+                if phase == .active { refreshCachedInputs() }
+            }
+            .onChange(of: skinRefresh) { _, _ in
+                padSkins = PadSkinStore.all
             }
             .task { await vm.refreshImageState() }
             .toolbar {
@@ -775,6 +797,14 @@ struct SettingsView: View {
                     Button("Готово") { dismiss() }
                 }
             }
+    }
+    private func refreshCachedInputs() {
+        jitAvailable = JITManager.isAvailable
+        jitStatusText = JITManager.statusText
+        let rec = DeviceGovernor.recommendedProfile()
+        recommendedText = "Рекомендуемый профиль: "
+            + rec.profile.rawValue + " — " + rec.reason
+        padSkins = PadSkinStore.all
     }
     private var presetTitle: String {
         pendingPreset.map { "Установить «\($0.rawValue)»?" } ?? ""
@@ -935,12 +965,24 @@ private struct SnapshotPreview: View {
         .clipShape(RoundedRectangle(cornerRadius: 6))
         .task(id: snap.id) {
             image = nil
-            if let url = await vm.snapshotPreviewURL(snap),
-               let handle = try? FileHandle(forReadingFrom: url),
-               let data = try? handle.read(upToCount: 4_000_001),
-               data.count <= 4_000_000 {
-                image = UIImage(data: data)
-            }
+            guard let url = await vm.snapshotPreviewURL(snap),
+                  !Task.isCancelled else { return }
+            // Read + decode off the main actor: up to 4 MB per
+            // row on the main thread froze Settings scrolling,
+            // and a reused row could receive the previous
+            // snapshot's preview after cancellation.
+            let loaded = await Task.detached(priority: .utility) {
+                guard let handle = try? FileHandle(forReadingFrom: url),
+                      let data = try? handle.read(upToCount: 4_000_001),
+                      data.count <= 4_000_000,
+                      let img = UIImage(data: data) else {
+                    return nil as UIImage?
+                }
+                // Force decode here, not on first render.
+                return img.preparingForDisplay() ?? img
+            }.value
+            guard !Task.isCancelled else { return }
+            image = loaded
         }
     }
 }

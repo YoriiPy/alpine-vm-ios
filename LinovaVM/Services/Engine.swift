@@ -311,6 +311,17 @@ final class Engine {
             let rc = fnInit(Int32(args.count), &cArgs, &cEnv)
             Stability.journalNow("qemu_init rc=\(rc)")
             if rc == 0 {
+                // Teach the outcome forecast the good news too:
+                // until now only crashes recorded an outcome,
+                // so the AI learned a prior of pure failure.
+                // Exactly once per launch: this thread runs
+                // once, and hasRun (never reset after rc=0)
+                // makes the engine one-shot per process. A
+                // later kill sees stage="running", which
+                // recordCrash does not count as a launch
+                // outcome — no double count either way.
+                CrashDoctor.recordLaunchOutcome(stage: stage,
+                                                success: true)
                 UserDefaults.standard.set("running", forKey: "vmLaunchStage")
                 // Engine proven: leave auto safe mode.
                 UserDefaults.standard.set(0, forKey: "qemuInitCrashCount")

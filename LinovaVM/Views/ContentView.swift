@@ -157,10 +157,13 @@ VStack(spacing: 0) {
     }
     private var simpleStatusBar: some View {
         HStack(spacing: 10) {
+            // Pulse only while something is in flight: a
+            // repeat-forever animation during the whole
+            // running session is pure GPU/battery cost.
             StatusDot(color: statusColor,
-                      pulsing: vm.state == .running
-                          || vm.state == .booting
-                          || vm.state == .downloading)
+                      pulsing: vm.state == .booting
+                          || vm.state == .downloading
+                          || vm.state == .waitingJIT)
             Text(simpleStatusText)
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(.primary)
@@ -263,50 +266,60 @@ VStack(spacing: 0) {
         }
     }
     ToolbarItem(placement: .topBarTrailing) {
-        HStack {
+        // Icon-only: six text labels plus Start overflowed a
+        // portrait toolbar and clipped the last buttons out
+        // of reach. VoiceOver still gets the full names.
+        HStack(spacing: 14) {
             Button {
                 vm.stop()
             } label: {
-                Label("Стоп", systemImage: "stop.fill")
+                Image(systemName: "stop.fill")
             }
             .tint(.red)
             .disabled(vm.state != .running)
+            .accessibilityLabel("Стоп")
             Button {
                 showGuestFiles = true
             } label: {
-                Label("Linux", systemImage: "folder.fill")
+                Image(systemName: "folder.fill")
             }
             .tint(.green)
+            .accessibilityLabel("Файлы Linux")
             Button {
                 showInbox = true
             } label: {
-                Label("Инбокс", systemImage: "tray.and.arrow.down")
+                Image(systemName: "tray.and.arrow.down")
             }
             .tint(.blue)
+            .accessibilityLabel("Инбокс")
             Button {
                 showLessons = true
             } label: {
-                Label("Уроки", systemImage: "graduationcap")
+                Image(systemName: "graduationcap")
             }
             .tint(.purple)
+            .accessibilityLabel("Уроки")
             Button {
                 showMedia = true
             } label: {
-                Label("Медиа", systemImage: "film.stack")
+                Image(systemName: "film.stack")
             }
             .tint(.pink)
+            .accessibilityLabel("Медиа")
             Button {
                 showPalette = true
             } label: {
-                Label("Команды", systemImage: "magnifyingglass")
+                Image(systemName: "magnifyingglass")
             }
             .tint(.teal)
+            .accessibilityLabel("Команды")
             Button {
                 showSettings = true
             } label: {
-                Label("Настройки", systemImage: "gearshape")
+                Image(systemName: "gearshape")
             }
             .tint(.indigo)
+            .accessibilityLabel("Настройки")
         }
     }
     }
@@ -411,6 +424,7 @@ VStack(spacing: 0) {
                 .font(.footnote.monospaced())
                 .buttonStyle(.bordered)
                 .tint(.orange)
+                .disabled(vm.state != .running)
             TextField("Команда…", text: $input)
                 .font(.system(.body, design: .monospaced))
                 .autocorrectionDisabled()
@@ -420,12 +434,17 @@ VStack(spacing: 0) {
             Button("⏎", action: send)
                 .buttonStyle(.borderedProminent)
                 .tint(.green)
+                .disabled(vm.state != .running)
+                .accessibilityLabel("Отправить команду")
         }
         .padding(8)
         .liquidGlass(cornerRadius: 0)
     }
 
     private func send() {
+        // Keep the typed line while Linux is stopped instead
+        // of clearing it into a send() that drops it.
+        guard vm.state == .running else { return }
         let line = input
         input = ""
         vm.send(line)
@@ -446,12 +465,25 @@ struct TerminalView: View {
     private final class ScrollBox { var last = Date.distantPast }
     @State private var scrollBox = ScrollBox()
 
+    /// Layout cost grows with the whole 16k history on every
+    /// 200 ms flush, for a 140 pt window. Show the tail only;
+    /// the store keeps the full buffer.
+    private var displayText: String {
+        if store.text.isEmpty {
+            return "Alpine Linux, готовый к работе.\nНажми «Запуск» — ядро и initramfs скачаются сами.\n"
+        }
+        if store.text.count <= 6_000 { return store.text }
+        let tail = String(store.text.suffix(6_000))
+        if let nl = tail.firstIndex(of: "\n") {
+            return String(tail[tail.index(after: nl)...])
+        }
+        return tail
+    }
+
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                Text(store.text.isEmpty
-                     ? "Alpine Linux, готовый к работе.\nНажми «Запуск» — ядро и initramfs скачаются сами.\n"
-                     : store.text)
+                Text(displayText)
                     .font(.system(.footnote, design: .monospaced))
                     .foregroundStyle(.primary)
                     .frame(maxWidth: .infinity, alignment: .leading)
