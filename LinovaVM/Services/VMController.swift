@@ -62,6 +62,11 @@ final class VMController: ObservableObject {
     /// Explicit user override of the AI JIT circuit breaker.
     private var forceJITNextLaunch = false
     private var jitLostAutoRetried = false
+    /// Breaker tripped: pause for an explicit user choice
+    /// (Продолжить = retry JIT, Без JIT = TCI) instead of
+    /// auto-switching to TCI in the same launch flow — in
+    /// 1.5.27 that TCI died in qemu_init too (Grok report).
+    private var breakerPaused = false
 
     func startWithoutJIT() async {
         jitLostAutoRetried = false
@@ -596,6 +601,12 @@ final class VMController: ObservableObject {
             return
         }
         let continuingAfterJITWait = state == .waitingJIT
+        if continuingAfterJITWait, breakerPaused {
+            // Continue tap after a breaker pause is the
+            // explicit JIT retry; Без JIT sets forceTCI.
+            if !forceTCINextLaunch { forceJITNextLaunch = true }
+            breakerPaused = false
+        }
         jitWaitTimer?.invalidate()
         jitWaitTimer = nil
         startInProgress = true
@@ -727,9 +738,18 @@ final class VMController: ObservableObject {
         if mode == .jit, !forceJITNextLaunch,
            JITManager.canRunWithoutJIT,
            let breaker = CrashDoctor.jitCircuitBreakerReason() {
-            mode = .tci
+            // No auto-TCI in the same flow: pause, user picks
+            // Продолжить (JIT retry) or Без JIT (TCI).
+            breakerPaused = true
+            jitWaitManualOnly = true
+            jitWaitCountdown = 0
+            bootStatus = "Пауза: проверь legacy.js."
             append("[\(breaker)]\n")
-            Stability.journalNow("jit circuit breaker -> TCI")
+            append("[Пауза. Продолжить — ещё раз с JIT, Без JIT — медленный TCI.]\n")
+            Stability.journalNow("jit circuit breaker -> pause (no auto TCI)")
+            state = .waitingJIT
+            startJITWaitPoll()
+            return
         }
         if mode == .jit {
             bootStatus = "Проверка стабильности JIT…"
@@ -925,6 +945,9 @@ final class VMController: ObservableObject {
                         : "Запуск без JIT.\n")
                     await self.start()
                     return
+                }
+                if self.breakerPaused {
+                    return // explicit user choice only
                 }
                 if JITManager.isReadyNow {
                     self.append("JIT подключён — продолжаю запуск с JIT.\n")

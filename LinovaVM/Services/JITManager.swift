@@ -57,10 +57,37 @@ enum JITManager {
     /// address on a utun means its tunnel is up. Returns the
     /// address, "other-utun" (foreign VPN — never counts as
     /// ready JIT), or "none" (LocalDevVPN off).
+    /// Tunnel freshness (Grok root-cause report 2026-12-12):
+    /// after LocalDevVPN off -> foreign VPN -> LocalDevVPN on,
+    /// the 10.7.* utun can exist while StikDebug's debugserver
+    /// path through it is not yet answering. P_TRACED + prefix
+    /// alone waved that half-alive state into qemu_init.
+    /// Track continuous identity: same 10.7.* address seen
+    /// without interruption; any change resets the clock.
+    private static let tunnelLock = NSLock()
+    private static var tunnelIdentity = ""
+    private static var tunnelSince: UInt64 = 0
+    static var tunnelAgeSeconds: Double {
+        _ = tunnelState // refresh identity/clock
+        tunnelLock.lock(); defer { tunnelLock.unlock() }
+        guard tunnelIdentity.hasPrefix("10.7."), tunnelSince > 0
+        else { return 0 }
+        return Double(DispatchTime.now().uptimeNanoseconds
+            &- tunnelSince) / 1_000_000_000
+    }
+    private static func noteTunnel(_ state: String) -> String {
+        tunnelLock.lock(); defer { tunnelLock.unlock() }
+        if state != tunnelIdentity {
+            tunnelIdentity = state
+            tunnelSince = DispatchTime.now().uptimeNanoseconds
+        }
+        return state
+    }
+
     static var tunnelState: String {
         var head: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&head) == 0, let first = head else {
-            return "unknown"
+            return noteTunnel("unknown")
         }
         defer { freeifaddrs(head) }
         var sawUtun = false
@@ -81,9 +108,9 @@ enum JITManager {
             inet_ntop(AF_INET, &sin.sin_addr, &buf,
                       socklen_t(buf.count))
             let ip = String(cString: buf)
-            if ip.hasPrefix("10.7.") { return ip }
+            if ip.hasPrefix("10.7.") { return noteTunnel(ip) }
         }
-        return sawUtun ? "other-utun" : "none"
+        return noteTunnel(sawUtun ? "other-utun" : "none")
     }
 
     /// Consecutive qemu_init crashes (reset on first success):
@@ -337,6 +364,15 @@ enum JITManager {
     /// still re-checks at the last moment.
     static func readyStable(samples: Int = 6,
                             intervalMs: UInt64 = 200) async -> Bool {
+        // Freshness: a tunnel that rose <2.5 s ago (VPN swap
+        // back to LocalDevVPN) is waited out, not trusted:
+        // debugserver reachability lags utun creation.
+        let deadline = DispatchTime.now().uptimeNanoseconds
+            + 5_000_000_000
+        while isReadyNow, tunnelAgeSeconds < 2.5,
+              DispatchTime.now().uptimeNanoseconds < deadline {
+            try? await Task.sleep(nanoseconds: 200_000_000)
+        }
         for i in 0..<max(1, samples) {
             if !isReadyNow { return false }
             if i + 1 < samples {
@@ -344,7 +380,7 @@ enum JITManager {
                     nanoseconds: intervalMs * 1_000_000)
             }
         }
-        return isReadyNow
+        return isReadyNow && tunnelAgeSeconds >= 2.5
     }
 
     /// Can this build honestly run without JIT? Dual/extract

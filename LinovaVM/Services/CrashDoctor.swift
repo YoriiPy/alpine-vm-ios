@@ -350,8 +350,8 @@ enum CrashDoctor {
             + "\(JITManager.qemuInitCrashCount) раз подряд, "
             + "прогноз чистого старта ≈\(pct)% — скрипт "
             + "StikDebug, похоже, не обрабатывает brk. "
-            + "Запускаю без JIT (TCI), чтобы не вылетало; "
-            + "проверь legacy.js, через 30 мин JIT попробуется снова"
+            + "Пауза вместо авто-TCI; проверь legacy.js, "
+            + "через 30 мин JIT попробуется снова"
     }
 
     /// Rank shares, not calibrated probabilities. An explicit

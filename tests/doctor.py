@@ -293,6 +293,19 @@ def contract_results(texts):
         and "qemu-tci-aarch64-softmmu" in resolve
         and "twinBase" in resolve,
         "RTLD_NOW+FIRST, dladdr all symbols, one image base")
+    add("tunnel-freshness",
+        "tunnelAgeSeconds" in jit and "noteTunnel" in jit
+        and "tunnelAgeSeconds >= 2.5" in jit
+        and "tunnelFresh" in eng and "tunnelAge=" in eng,
+        "half-alive tunnel after VPN swap must not enter qemu_init")
+    add("breaker-pause-no-auto-tci",
+        "breakerPaused" in vm
+        and "jit circuit breaker -> pause" in vm
+        and "jit circuit breaker -> TCI" not in vm,
+        "breaker pauses for user choice, no auto TCI same flow")
+    add("engine-image-journal",
+        eng.count("engine image mode=") >= 2,
+        "dladdr image journaled for JIT and TCI")
     add("qmp-pending", "pendingQMP" in eng
         and "qmp_capabilities" in eng,
         "pause/stop during qemu_init queued, not dropped")

@@ -140,6 +140,19 @@ final class Engine {
         // dlopens the interpreter twin; any failure is a clean
         // on-screen error, never a qemu_init crash.
         if mode == .jit || JITManager.engineKind == "extract" {
+            // Journal which image qemu_init really lives in:
+            // a death report must name the binary, not guess.
+            var info = Dl_info()
+            let sym = unsafeBitCast(
+                qemu_init as @convention(c) (Int32,
+                    UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?,
+                    UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?)
+                    -> Int32,
+                to: UnsafeRawPointer.self)
+            if dladdr(sym, &info) != 0, let f = info.dli_fname {
+                Stability.journalNow(
+                    "engine image mode=\(mode.rawValue) qemu_init=\(String(cString: f)) base=\(String(describing: info.dli_fbase))")
+            }
             fnInit = { qemu_init($0, $1, $2) }
             fnMainLoop = { qemu_main_loop() }
             fnCleanup = { qemu_cleanup() }
@@ -212,6 +225,8 @@ final class Engine {
             }
             twinBase = fbase
         }
+        Stability.journalNow(
+            "engine image mode=tci qemu_init/qemu_main_loop/qemu_cleanup one image base=\(String(describing: twinBase)) path=\(url.path)")
         fnInit = unsafeBitCast(i, to: QemuInit.self)
         fnMainLoop = unsafeBitCast(m, to: QemuVoid.self)
         fnCleanup = unsafeBitCast(c, to: QemuVoid.self)
@@ -456,7 +471,7 @@ final class Engine {
             let appBuild = JITManager.guestInfo?["CFBundleVersion"] as? String ?? "?"
             let availMB = Int(os_proc_available_memory() / 1024 / 1024)
             let ios = ProcessInfo.processInfo.operatingSystemVersion
-            let stage = "qemu_init engine=\(JITManager.engineKind) mode=\(mode.rawValue) pTraced=\(JITManager.isDebuggerAttachedNow) csDebugged=\(JITManager.isDebuggerAttached) tunnel=\(JITManager.tunnelState) attempt=\(JITManager.qemuInitCrashCount + 1) liveContainer=\(JITManager.isLiveContainer) accel=\(Self.accelArg(config, mode: mode)) sound=\(config.soundEnabled) gpu=\(config.graphicsMode.machineCode) cores=\(config.effectiveCores) ramMB=\(config.memoryMB) ladder=\(Stability.crashLadderLevel(crashCount: JITManager.qemuInitCrashCount)) cpu=\(config.cpuModelOverride ?? "max") minimal=\(config.minimalDevices) availMB=\(availMB) ios=\(ios.majorVersion).\(ios.minorVersion) app=\(appVer).\(appBuild)"
+            let stage = "qemu_init engine=\(JITManager.engineKind) mode=\(mode.rawValue) pTraced=\(JITManager.isDebuggerAttachedNow) csDebugged=\(JITManager.isDebuggerAttached) tunnel=\(JITManager.tunnelState) attempt=\(JITManager.qemuInitCrashCount + 1) liveContainer=\(JITManager.isLiveContainer) accel=\(Self.accelArg(config, mode: mode)) sound=\(config.soundEnabled) gpu=\(config.graphicsMode.machineCode) cores=\(config.effectiveCores) ramMB=\(config.memoryMB) ladder=\(Stability.crashLadderLevel(crashCount: JITManager.qemuInitCrashCount)) cpu=\(config.cpuModelOverride ?? "max") minimal=\(config.minimalDevices) availMB=\(availMB) tunnelAge=\(Int(JITManager.tunnelAgeSeconds)) ios=\(ios.majorVersion).\(ios.minorVersion) app=\(appVer).\(appBuild)"
             UserDefaults.standard.set(stage, forKey: "vmLaunchStage")
             UserDefaults.standard.set(stage, forKey: "lastLaunchStage")
             UserDefaults.standard.set(mode.rawValue, forKey: "lastLaunchMode")
@@ -484,13 +499,19 @@ final class Engine {
             // TCI generates no executable code: no debugger,
             // no tunnel, no gate — it just runs, slowly.
             let tunnelDead = !JITManager.hasLiveTunnel
+            // Freshness re-check at the last moment: tunnel
+            // swapped back <2 s ago = debugserver may not
+            // answer the brk yet (Grok root-cause report).
+            let tunnelAge = JITManager.tunnelAgeSeconds
+            let tunnelFresh = tunnelAge < 2.0
             if mode == .jit, #available(iOS 26.0, *),
                JITManager.engineKind != "extract",
-               !JITManager.isDebuggerAttachedNow || tunnelDead {
+               !JITManager.isDebuggerAttachedNow || tunnelDead
+                || tunnelFresh {
                 UserDefaults.standard.set(false, forKey: "vmWasRunning")
                 UserDefaults.standard.removeObject(forKey: "vmLaunchStage")
                 UserDefaults.standard.synchronize()
-                Stability.journalNow("qemu_init blocked: debugger/tunnel gate")
+                Stability.journalNow("qemu_init blocked: debugger/tunnel gate tunnelAge=\(String(format: "%.1f", tunnelAge))s")
                 self?.guestAudio.stop()
                 cArgs.forEach { free($0) }
                 cEnv.forEach { free($0) }
