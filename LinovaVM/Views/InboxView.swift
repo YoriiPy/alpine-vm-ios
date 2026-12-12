@@ -9,6 +9,7 @@ struct InboxView: View {
     @StateObject private var inbox = InboxStore()
     @State private var showImporter = false
     @State private var showHistory = false
+    @State private var showGuestFiles = false
     @State private var notice = ""
 
     var body: some View {
@@ -45,6 +46,14 @@ struct InboxView: View {
                     Text(notice).font(.footnote).foregroundStyle(.secondary)
                 }
                 Section {
+                    Button {
+                        showGuestFiles = true
+                    } label: {
+                        Label("📂 Открыть файлы Linux",
+                              systemImage: "folder.fill")
+                            .fontWeight(.semibold)
+                    }
+                    .tint(.green)
                     Text("История файлов: каждая версия до 10 МБ сохраняется автоматически (до 20 на файл), удаление и откат обратимы — кнопка часов сверху.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
@@ -78,6 +87,9 @@ struct InboxView: View {
             .onAppear { inbox.reload() }
             .sheet(isPresented: $showHistory) {
                 LocalHistoryView(inbox: inbox)
+            }
+            .sheet(isPresented: $showGuestFiles) {
+                GuestFilesView().environmentObject(vm)
             }
         }
     }

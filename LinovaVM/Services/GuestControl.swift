@@ -28,6 +28,7 @@ enum GuestControl {
         "обнови пакеты", "обнови систему гостя",
         "открой в госте", "запусти в госте",
         "состояние linux", "состояние гостя",
+        "файлы linux", "файлы гостя",
     ]
 
     nonisolated static func isCommand(_ normalized: String) -> Bool {
@@ -61,15 +62,19 @@ enum GuestControl {
     }
 
     /// Run one guest command, capture its real output.
+    /// maxLines/pollMs: file listing and chunked download
+    /// need more lines and faster polling than chat logs.
     static func run(_ command: String, vm: VMController,
-                    timeout: TimeInterval = 20) async -> String {
+                    timeout: TimeInterval = 20,
+                    maxLines: Int = 60,
+                    pollMs: UInt64 = 400) async -> String {
         guard vm.state == .running else { return "Linux не работает." }
         let tag = "LINOVA\(Int(Date().timeIntervalSince1970) % 100000)"
         let start = vm.consoleStore.text.count
         vm.send("echo \(tag)-BEGIN; \(command); echo \(tag)-END-$?")
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
-            try? await Task.sleep(nanoseconds: 400_000_000)
+            try? await Task.sleep(nanoseconds: pollMs * 1_000_000)
             let text = vm.consoleStore.text
             // Console history is trimmed to a suffix, so
             // `start` can point past the end after a flood —
@@ -85,7 +90,7 @@ enum GuestControl {
                 let lines = body.split(separator: "\n")
                     .map(String.init)
                     .filter { !$0.contains(tag) }
-                let out = lines.suffix(60).joined(separator: "\n")
+                let out = lines.suffix(maxLines).joined(separator: "\n")
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 return out.isEmpty ? "Гость ответил пусто." : out
             }
@@ -147,6 +152,22 @@ enum GuestControl {
                 vm: vm)
         }
 
+        if text.contains("файлы linux")
+            || text.contains("файлы гостя") {
+            let result = await GuestFiles.list("/root", vm: vm)
+            if let error = result.error { return error }
+            if result.entries.isEmpty {
+                return "📂 /root пустая. Кнопка «Linux» на "
+                    + "главном экране откроет все папки."
+            }
+            let lines = result.entries.prefix(40).map {
+                ($0.isDirectory ? "📁 " : "📄 ") + $0.name
+                    + ($0.isDirectory ? "" : " · \($0.sizeText)")
+            }
+            return "📂 /root:\n" + lines.joined(separator: "\n")
+                + "\nКнопка «Linux» — все папки и загрузка с iPhone."
+        }
+
         // ---- Guest control ----
         if text.contains("перезагрузи linux")
             || text.contains("перезагрузи гостя") {
@@ -206,7 +227,7 @@ enum GuestControl {
     static let help = """
     Linux и логи: «состояние linux», «логи гостя», «dmesg», \
     «ошибки гостя», «службы гостя», «процессы гостя», \
-    «память гостя», «диск гостя», «сеть гостя», «пакеты гостя». \
+    «память гостя», «диск гостя», «сеть гостя», «пакеты гостя», «файлы linux». \
     Управление: «перезагрузи linux», «выключи linux», \
     «убей процесс firefox», «запусти службу sshd», \
     «останови службу sshd», «установи пакет htop», \

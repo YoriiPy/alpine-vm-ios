@@ -8,6 +8,7 @@ struct ContentView: View {
     @State private var showSettings = false
     @State private var showPalette = false
     @State private var showInbox = false
+    @State private var showGuestFiles = false
     @State private var showLessons = false
     @State private var showMedia = false
     @State private var showAssistant = false
@@ -68,6 +69,9 @@ struct ContentView: View {
             }
             .sheet(isPresented: $showInbox) {
                 InboxView().environmentObject(vm)
+            }
+            .sheet(isPresented: $showGuestFiles) {
+                GuestFilesView().environmentObject(vm)
             }
             .sheet(isPresented: $showLessons) {
                 LessonsView().environmentObject(vm)
@@ -210,7 +214,12 @@ VStack(spacing: 0) {
     private var simpleBottomBar: some View {
         VStack(spacing: 12) {
             simplePrimaryButton
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
+                // Straight into the guest filesystem: browse
+                // Linux folders, drop iPhone files into them.
+                ActionTile(title: "Linux",
+                           icon: "folder.fill",
+                           color: .green) { showGuestFiles = true }
                 ActionTile(title: "Файлы",
                            icon: "tray.and.arrow.down",
                            color: .blue) { showInbox = true }
@@ -262,6 +271,12 @@ VStack(spacing: 0) {
             }
             .tint(.red)
             .disabled(vm.state != .running)
+            Button {
+                showGuestFiles = true
+            } label: {
+                Label("Linux", systemImage: "folder.fill")
+            }
+            .tint(.green)
             Button {
                 showInbox = true
             } label: {
