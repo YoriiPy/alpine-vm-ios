@@ -220,9 +220,9 @@ VStack(spacing: 0) {
                 ActionTile(title: "Медиа",
                            icon: "film.stack.fill",
                            color: .pink) { showMedia = true }
-                ActionTile(title: "Настройки",
-                           icon: "gearshape.fill",
-                           color: .indigo) { showSettings = true }
+                ActionTile(title: "ИИ",
+                           icon: "sparkles",
+                           color: .purple) { showAssistant = true }
             }
         }
         .padding(.horizontal, 16)

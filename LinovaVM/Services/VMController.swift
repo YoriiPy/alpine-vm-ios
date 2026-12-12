@@ -804,6 +804,55 @@ final class VMController: ObservableObject {
         append("\n[Продолжаем]\n")
     }
 
+    /// Assistant-friendly VM restart. iOS cannot restart the
+    /// app process itself, so this restarts Linux: graceful
+    /// stop, wait for the real exit state, then the normal
+    /// start path (JIT/TCI choice and all gates included).
+    @discardableResult
+    func restartVM() async -> Bool {
+        if state == .stopped || state == .error
+            || state == .waitingJIT {
+            await start()
+            return state == .running || state == .booting
+                || state == .downloading || state == .waitingJIT
+        }
+        guard state == .running, await stopAndWait() else {
+            return false
+        }
+        await start()
+        return state == .running || state == .booting
+            || state == .downloading || state == .waitingJIT
+    }
+
+    /// Snapshot while running, without lying about the disk:
+    /// stop the guest, clone the stopped disk, start again.
+    /// The caller confirms first because unsaved guest work
+    /// can be lost in the stop.
+    @discardableResult
+    func snapshotAndRestart() async -> Bool {
+        guard state == .running, await stopAndWait() else {
+            return false
+        }
+        let before = snapshots.count
+        await makeSnapshot()
+        let made = snapshots.count > before
+        await start()
+        guard made else { return false }
+        return state == .running || state == .booting
+            || state == .downloading || state == .waitingJIT
+    }
+
+    private func stopAndWait() async -> Bool {
+        stop()
+        // stop() force-stops after 15 s if ACPI is ignored;
+        // wait a little longer for onExit to flip the state.
+        for _ in 0..<100 {
+            if state == .stopped || state == .error { return true }
+            try? await Task.sleep(nanoseconds: 250_000_000)
+        }
+        return state == .stopped || state == .error
+    }
+
     /// One-tap first setup: persistent XFCE desktop (see SetupScript).
     func runFirstSetup() {
         guard state == .running else { return }
