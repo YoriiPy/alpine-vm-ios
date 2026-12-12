@@ -118,6 +118,18 @@ for fw in sorted(present):
 print("All frameworks arm64-only (LiveContainer-safe)")
 PYEOF
 
+if [ "$ENGINE" = "gpu" ]; then
+  # A gpu IPA without the virglrenderer/Vulkan closure is a
+  # software IPA with a lying toggle: fail here, not on device.
+  ls -d Frameworks/virglrenderer*.framework >/dev/null 2>&1 || {
+    echo "ERROR: gpu engine missing virglrenderer framework"; ls Frameworks; exit 1; }
+  ls -d Frameworks/vulkan*.framework >/dev/null 2>&1 || {
+    echo "ERROR: gpu engine missing vulkan framework"; ls Frameworks; exit 1; }
+  strings Frameworks/qemu-aarch64-softmmu.framework/qemu-aarch64-softmmu | grep -q "virtio-gpu-gl" || {
+    echo "ERROR: gpu engine binary has no virtio-gpu-gl device"; exit 1; }
+  echo "GPU engine verified: virglrenderer + vulkan + virtio-gpu-gl"
+fi
+
 echo "== Sync project.yml framework list =="
 python3 - <<'PYEOF'
 import pathlib, re

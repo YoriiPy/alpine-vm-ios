@@ -53,9 +53,18 @@ struct SettingsView: View {
         return "Пакеты: " + r.packages + "\nРазмер: ≈" + String(r.sizeMB) + " МБ\nВремя: ≈" + String(minutes) + " мин " + jit + " (оценка)\nПеред установкой делается контрольная точка."
     }
 
+    /// GPU toggle is honest about the packaged engine: only an
+    /// engine=gpu IPA carries virglrenderer, so on dual/source/
+    /// extract builds the toggle is disabled instead of letting
+    /// the user arm a mode Engine must silently downgrade.
+    /// First hardware step is VirGL (stable stage); Venus is a
+    /// separate picker choice, never the default.
     private var hardwareGraphics: Binding<Bool> {
-        Binding(get: { vm.config.graphicsMode == .hardwareExperimental },
-                set: { vm.config.graphicsMode = $0 ? .hardwareExperimental : .software })
+        Binding(get: { vm.config.graphicsMode.isHardware },
+                set: { vm.config.graphicsMode = $0 ? .virgl : .software })
+    }
+    private var gpuEnginePackaged: Bool {
+        JITManager.engineKind == "gpu"
     }
     private var networkMode: Binding<Int> {
         Binding(get: {
@@ -230,11 +239,32 @@ struct SettingsView: View {
             Text("Весь экран.")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
-            Toggle("Аппаратная графика гостя (эксперимент)", isOn: hardwareGraphics)
-            if vm.config.graphicsMode == .hardwareExperimental {
-                Text("Эксперимент.")
+            Toggle("🎮 Аппаратная графика гостя (эксперимент)", isOn: hardwareGraphics)
+                .disabled(!gpuEnginePackaged)
+            Text("Рендерер: \(vm.config.graphicsMode.rendererTitle) · движок IPA: \(JITManager.engineKind)")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+            if !gpuEnginePackaged {
+                Text("Требуется отдельная сборка с GPU-движком (CI engine=gpu: virglrenderer + ANGLE + MoltenVK). В этой сборке аппаратная графика недоступна, гость честно запустится на программном рендере.")
                     .font(.footnote)
                     .foregroundStyle(.orange)
+            } else if vm.config.graphicsMode.isHardware {
+                Picker("Аппаратный рендерер", selection: $vm.config.graphicsMode) {
+                    Text("VirGL OpenGL — стабильнее").tag(GraphicsMode.virgl)
+                    Text("VirGL + Venus Vulkan — эксперимент").tag(GraphicsMode.venus)
+                }
+                Text(vm.config.graphicsMode == .venus
+                     ? "Venus добавляет Vulkan-capset поверх MoltenVK. Если гость не стартует или vulkaninfo показывает Lavapipe — вернись на VirGL."
+                     : "VirGL: OpenGL гостя через ANGLE в Metal. Проверка в госте после пресета «Лёгкое 3D»: alpine-gpu-check")
+                    .font(.footnote)
+                    .foregroundStyle(.orange)
+                Button("🎮 Профиль «Игры GPU»: 960×540, динамическое разрешение") {
+                    let mode = vm.config.graphicsMode
+                    vm.config.apply(.games)
+                    vm.config.graphicsMode = mode
+                    vm.config.resolution = .r960
+                    vm.config.dynamicResolution = true
+                }
             }
             Text("Сейчас: \(vm.config.displayWidth)×\(vm.config.displayHeight). Динамическое разрешение — потолок выбранное, вниз по лестнице при просадке FPS и обратно при запасе, в любом профиле. Рендер — Metal.")
                 .font(.footnote)

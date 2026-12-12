@@ -1,12 +1,19 @@
 # Аппаратная графика гостя (GPU spike)
 
-Статус: **эксперимент, по умолчанию выключен.** Тоггл «Аппаратная
-графика гостя» в настройках; программный путь (llvmpipe/Lavapipe)
-остаётся стандартным и единственным в минимальной сборке.
-Включение требует отдельной сборки движка `engine=gpu` в CI
-(scripts/build-engine-gpu.sh). На обычном движке QEMU откажет
-устройству virtio-gpu-gl-pci и гость не запустится — UI об этом
-честно предупреждает.
+Статус: **эксперимент, по умолчанию выключен.** Тоггл «🎮
+Аппаратная графика гостя» в настройках активен только в IPA с
+движком `engine=gpu` (scripts/build-engine-gpu.sh); на
+dual/source/extract сборке он заблокирован с объяснением, а
+сохранённый аппаратный режим Engine честно понижает до
+программного до qemu_init — гость не умирает ради тоггла.
+Два подрежима: **VirGL** (первый, стабильнее, `venus=false`) и
+**VirGL + Venus** (эксперимент, `venus=true`). Старое сохранённое
+значение «Аппаратная (эксперимент)» мигрирует в Venus, потому
+что прежний Engine всегда передавал `venus=true`. В настройках
+видны текущий рендерер и движок IPA, кнопка «Игры GPU» ставит
+профиль Игры + 960×540 + динамическое разрешение, не трогая
+выбранный рендерер. GPU-сборка не содержит TCI-близнеца:
+без JIT такой IPA не запустится, это цена эксперимента.
 
 ## Архитектура: три пути
 
@@ -82,16 +89,21 @@ macOS 26+/Metal 4 и без iOS — для iPhone пока MoltenVK.
 1. CI: Actions → Build IPA → engine=gpu (дольше, IPA больше:
    virglrenderer+epoxy+ANGLE+MoltenVK+vulkan loader).
 2. Установить IPA, в настройках включить тоггл аппаратной графики.
-3. В госте пресет «Лёгкое 3D», проверка:
-   `alpine-gpu3d glxinfo -B | grep -i renderer`,
-   `vulkaninfo --summary | grep -i deviceName`.
+3. В госте пресет «Лёгкое 3D», проверка одной командой:
+   `alpine-gpu-check` (OpenGL renderer + Vulkan deviceName).
+   Лаунчеры: `alpine-gpu3d <игра>` VirGL OpenGL,
+   `alpine-venus3d <игра>` Venus/Zink Vulkan,
+   `alpine-game3d <игра>` программный llvmpipe.
    VirGL/Venus в строках = ускорение живо; llvmpipe/Lavapipe =
-   фолбэк, смотреть журнал аварий и лог QEMU.
+   фолбэк, смотреть журнал аварий и stderr QEMU в отчёте.
 4. Замер: measuredFPS HUD + температура за 10 минут игры,
    сравнить с программным путём на том же разрешении.
 
 ## Очередь spike
 1. Сборка engine=gpu в CI, размер IPA, линковка @rpath.
+   CI теперь падает, если в gpu-сборке нет virglrenderer/
+   vulkan фреймворков или строки virtio-gpu-gl в бинарнике
+   QEMU — программный IPA под видом GPU не уедет.
 2. Scanout без VNC-readback: IOSurface из QEMU/ANGLE напрямую
    в MetalDisplayView (как CocoaSpice у UTM).
 3. ANGLE Vulkan backend поверх MoltenVK vs Metal backend: GLES

@@ -70,11 +70,53 @@ enum Profile: String, CaseIterable, Codable {
 /// refuse the virtio-gpu-gl device and the guest will not start.
 enum GraphicsMode: String, CaseIterable, Codable {
     case software = "Программная"
-    case hardwareExperimental = "Аппаратная (эксперимент)"
+    /// Stable first hardware step (Grok GPU plan stage 2):
+    /// guest OpenGL through VirGL/ANGLE, no Venus capset.
+    case virgl = "Аппаратная VirGL (эксперимент)"
+    /// Advanced step (stage 4): VirGL plus the Venus Vulkan
+    /// capset. More capable, more ways for MoltenVK external
+    /// memory to refuse on iOS — opt-in, never the default
+    /// hardware choice.
+    case venus = "Аппаратная VirGL + Venus (эксперимент)"
+
+    /// Pre-split saved configs stored one hardware case and
+    /// Engine always passed venus=true for it, so the honest
+    /// migration of that raw value is .venus, not software.
+    static var hardwareExperimental: GraphicsMode { .venus }
+
+    init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer()
+            .decode(String.self)
+        switch raw {
+        case GraphicsMode.software.rawValue, "software":
+            self = .software
+        case GraphicsMode.virgl.rawValue, "virgl":
+            self = .virgl
+        case GraphicsMode.venus.rawValue, "venus",
+             "Аппаратная (эксперимент)":
+            self = .venus
+        default:
+            self = .software
+        }
+    }
+
+    var isHardware: Bool { self != .software }
+    var venusEnabled: Bool { self == .venus }
     /// Stable marker code: rawValue is UI text with spaces and
     /// must never enter the space-separated launch marker.
     var machineCode: String {
-        self == .hardwareExperimental ? "virgl" : "software"
+        switch self {
+        case .software: return "software"
+        case .virgl: return "virgl"
+        case .venus: return "venus"
+        }
+    }
+    var rendererTitle: String {
+        switch self {
+        case .software: return "llvmpipe / Lavapipe (CPU)"
+        case .virgl: return "VirGL → ANGLE → Metal"
+        case .venus: return "VirGL + Venus → MoltenVK → Metal"
+        }
     }
 }
 
@@ -617,7 +659,12 @@ enum Preset: String, CaseIterable {
             // software renderer, 4 llvmpipe threads and no vsync.
             // No Box64/FEX/Wine: Alpine aarch64 has no such packages
             // and Box64 does not support musl hosts (see docs/BOOST.md).
-            return "apk add mesa-dri-gallium mesa-vulkan-swrast mesa-vulkan-virtio mesa-utils vulkan-tools minetest supertuxkart && printf '%s\\n' '#!/bin/sh' 'export LIBGL_ALWAYS_SOFTWARE=1' 'export GALLIUM_DRIVER=llvmpipe' 'export LP_NUM_THREADS=4' 'export vblank_mode=0' 'exec \"$@\"' > /usr/local/bin/alpine-game3d && printf '%s\n' '#!/bin/sh' 'unset LIBGL_ALWAYS_SOFTWARE' 'export GALLIUM_DRIVER=virgl' 'export vblank_mode=0' 'exec \"$@\"' > /usr/local/bin/alpine-gpu3d && chmod +x /usr/local/bin/alpine-game3d /usr/local/bin/alpine-gpu3d && echo 'Запуск: alpine-game3d minetest  |  alpine-game3d supertuxkart' && echo 'Проверка рендера: glxinfo -B | grep -i renderer; vulkaninfo --summary | grep -i deviceName'"
+            // Launchers pin the renderer explicitly: software
+            // (llvmpipe), VirGL OpenGL, Venus Vulkan, plus a
+            // one-command renderer check. vblank/immediate
+            // present: the host governor already caps FPS, a
+            // second vsync in the guest only adds latency.
+            return "apk add mesa-dri-gallium mesa-vulkan-swrast mesa-vulkan-virtio mesa-utils vulkan-tools minetest supertuxkart && printf '%s\\n' '#!/bin/sh' 'export LIBGL_ALWAYS_SOFTWARE=1' 'export GALLIUM_DRIVER=llvmpipe' 'export LP_NUM_THREADS=4' 'export vblank_mode=0' 'exec \"$@\"' > /usr/local/bin/alpine-game3d && printf '%s\\n' '#!/bin/sh' 'unset LIBGL_ALWAYS_SOFTWARE' 'export GALLIUM_DRIVER=virgl' 'export vblank_mode=0' 'exec \"$@\"' > /usr/local/bin/alpine-gpu3d && printf '%s\\n' '#!/bin/sh' 'unset LIBGL_ALWAYS_SOFTWARE' 'export GALLIUM_DRIVER=zink' 'export MESA_VK_WSI_PRESENT_MODE=immediate' 'export vblank_mode=0' 'exec \"$@\"' > /usr/local/bin/alpine-venus3d && printf '%s\\n' '#!/bin/sh' 'echo OpenGL:' 'alpine-gpu3d glxinfo -B 2>/dev/null | grep -i renderer || echo glxinfo недоступен' 'echo Vulkan:' 'vulkaninfo --summary 2>/dev/null | grep -i deviceName || echo vulkaninfo недоступен' > /usr/local/bin/alpine-gpu-check && chmod +x /usr/local/bin/alpine-game3d /usr/local/bin/alpine-gpu3d /usr/local/bin/alpine-venus3d /usr/local/bin/alpine-gpu-check && echo 'Игры: alpine-gpu3d minetest | alpine-venus3d <vulkan-игра> | alpine-game3d supertuxkart' && echo 'Проверка рендера: alpine-gpu-check'"
         }
     }
 }

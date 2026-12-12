@@ -146,6 +146,13 @@ extension DeviceGovernor {
             c.cpuOverride = 2; c.jitCacheOverrideMB = 128
             return (c, "без JIT: до 2 ядер и кэш 128 МБ — меньше тепла впустую")
         }
+        if c.graphicsMode.isHardware, thermal == .fair || thermal == .serious {
+            // GPU games: fill-rate and command traffic scale
+            // with pixels, and the phone is already warm.
+            // 854x480 sustained beats 960x540 throttled.
+            shrinkDisplay(&c, toWidth: 854, height: 480)
+            return (c, "GPU и тепло: разрешение до 854×480 — sustained FPS важнее пика")
+        }
         if thermal == .fair || thermal == .serious {
             return (c, "тепло в пределах лимита профиля: ресурсы целиком, FPS режет губернатор")
         }

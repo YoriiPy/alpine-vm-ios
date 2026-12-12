@@ -193,7 +193,7 @@ enum Stability {
         // LC host process carries LiveContainer itself +
         // other guests' residue; reserve more.
         var reserve = JITManager.isLiveContainer ? 320 : 192
-        if config.graphicsMode == .hardwareExperimental {
+        if config.graphicsMode.isHardware {
             reserve += 256
         }
         if config.enableGraphics {

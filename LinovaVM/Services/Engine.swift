@@ -315,7 +315,7 @@ final class Engine {
                 }
             }
         }
-        if config.graphicsMode == .hardwareExperimental,
+        if config.graphicsMode.isHardware,
            JITManager.engineKind != "gpu" {
             // Minimal/dual engines reject virtio-gpu-gl inside
             // qemu_init; never spend a crash learning that.
@@ -989,8 +989,11 @@ final class Engine {
             // an allocation: big enough for 960x540 textures,
             // small enough for a phone. Needs the GPU engine
             // build; minimal engine rejects virtio-gpu-gl-pci.
-            let gpuDevice = config.graphicsMode == .hardwareExperimental
-                ? "virtio-gpu-gl-pci,max_outputs=1,hostmem=512M,blob=true,venus=true,xres=\(config.displayWidth),yres=\(config.displayHeight)"
+            // VirGL first (stable stage): venus=false keeps
+            // the Vulkan capset out until the user opts into
+            // the Venus experiment in Settings.
+            let gpuDevice = config.graphicsMode.isHardware
+                ? "virtio-gpu-gl-pci,max_outputs=1,hostmem=512M,blob=true,venus=\(config.graphicsMode.venusEnabled),xres=\(config.displayWidth),yres=\(config.displayHeight)"
                 : "virtio-gpu-pci,max_outputs=1,xres=\(config.displayWidth),yres=\(config.displayHeight)"
             a += ["-device", gpuDevice]
             if !config.minimalDevices {
