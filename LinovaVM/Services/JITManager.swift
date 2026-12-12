@@ -50,8 +50,8 @@ enum JITManager {
     /// the utun interface does not. LocalDevVPN defaults:
     /// Tunnel IP 10.7.1.1, Device IP 10.7.0.1 — any 10.7.*
     /// address on a utun means its tunnel is up. Returns the
-    /// address, "other-utun" (some VPN, maybe custom tunnel
-    /// IP), or nil (no VPN tunnel at all = LocalDevVPN off).
+    /// address, "other-utun" (foreign VPN — never counts as
+    /// ready JIT), or "none" (LocalDevVPN off).
     static var tunnelState: String {
         var head: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&head) == 0, let first = head else {
@@ -127,8 +127,18 @@ enum JITManager {
         engineKind == "extract" || tciEngineURL != nil
     }
 
+    /// Only the LocalDevVPN tunnel counts: a 10.7.* utun.
+    /// "other-utun" (foreign VPN), "none" and "unknown" are
+    /// NOT ready JIT — CrashDoctor simulation found the old
+    /// gate (tunnelState != "none") waved a foreign VPN into
+    /// qemu_init, where the legacy brk had no debugserver to
+    /// answer it. Without a 10.7.* tunnel: TCI, never JIT.
+    static var hasLiveTunnel: Bool {
+        tunnelState.hasPrefix("10.7.")
+    }
+
     static var isAvailable: Bool {
-        hasJITEngine && isDebuggerAttachedNow
+        hasJITEngine && isDebuggerAttachedNow && hasLiveTunnel
     }
 
     /// Host page size: the TCG code cache is page-aligned by QEMU;
@@ -221,7 +231,7 @@ enum JITManager {
     static var isReadyNow: Bool {
         if engineKind == "extract" { return true }
         return hasJITEngine && isDebuggerAttachedNow
-            && tunnelState != "none"
+            && hasLiveTunnel
     }
 
     /// Can this build honestly run without JIT? Dual/extract

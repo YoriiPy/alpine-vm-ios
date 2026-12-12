@@ -329,8 +329,10 @@ final class VMController: ObservableObject {
     private func refreshJITLive() {
         let attached = JITManager.isDebuggerAttachedNow
         let tunnel = JITManager.tunnelState
+        // Only 10.7.* counts: a foreign VPN (other-utun)
+        // must flip JIT off / pause a JIT guest, not pass.
         let live = JITManager.hasJITEngine
-            && attached && tunnel != "none"
+            && attached && tunnel.hasPrefix("10.7.")
         if jitAttachedNow != attached { jitAttachedNow = attached }
         if tunnelLive != tunnel { tunnelLive = tunnel }
         guard jitLive != live else { return }

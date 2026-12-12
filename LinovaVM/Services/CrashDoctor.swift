@@ -71,7 +71,7 @@ enum CrashDoctor {
                 score: tunnel == "none" ? 88 : 74,
                 evidence: ["mode=jit", "pTraced=true",
                            "tunnel=\(tunnel)"],
-                mechanism: "P_TRACED переживает смерть туннеля: LocalDevVPN выключили или заменили другим VPN после подключения StikDebug. Флаг отладчика остался, а debugserver, который должен ответить на brk #0x69/#0xf00d и подготовить страницы, недостижим. Код-кэш не подготовлен, первый TB — фолт в qemu_init. tunnel=other-utun особенно коварен: гейт isReadyNow пропускает любой utun (tunnelState != \"none\"), хотя это может быть чужой VPN, а не LocalDevVPN."))
+                mechanism: "P_TRACED переживает смерть туннеля: LocalDevVPN выключили или заменили другим VPN после подключения StikDebug. Флаг отладчика остался, а debugserver, который должен ответить на brk #0x69/#0xf00d и подготовить страницы, недостижим. Код-кэш не подготовлен, первый TB — фолт в qemu_init. tunnel=other-utun — чужой VPN, а не LocalDevVPN: такой маркер означает сборку до фикса гейта (isReadyNow пропускал любой utun) либо гонку между проверкой и qemu_init; теперь гейт требует именно 10.7.*, без него запуск уходит в TCI."))
         }
         if mode == "jit", traced == "false" {
             hs.append(Hypothesis(
@@ -161,8 +161,11 @@ enum CrashDoctor {
                         // it; extract is tci-only.
                         let hasJIT = engine != "extract"
                         let hasTCI = engine != "source"
+                        // Gate (fixed): only a 10.7.*
+                        // LocalDevVPN tunnel is ready JIT;
+                        // other-utun/none go to TCI.
                         let liveJIT = hasJIT && traced
-                            && tunnel != "none"
+                            && tunnel.hasPrefix("10.7.")
                         let mode: String
                         if forceTCI || !liveJIT {
                             mode = hasTCI ? "tci" : "jit"
@@ -176,17 +179,11 @@ enum CrashDoctor {
                         // JIT mode reaches Engine final gate:
                         // it re-checks debugger+tunnel and
                         // refuses cleanly instead of crashing.
-                        if !traced || tunnel == "none" {
+                        if !traced
+                            || !tunnel.hasPrefix("10.7.") {
+                            // Final gate refuses: other-utun
+                            // is a foreign VPN, not ready JIT.
                             r.blockedByGate += 1
-                            continue
-                        }
-                        if tunnel == "other-utun" {
-                            // Gate passes (any utun), but the
-                            // debugserver behind it may not be
-                            // LocalDevVPN at all.
-                            r.crashReachable += 1
-                            r.vulnerabilities.append(
-                                "engine=\(engine) traced=true tunnel=other-utun: гейт пропускает чужой utun, brk может уйти в никуда")
                             continue
                         }
                         r.okJIT += 1

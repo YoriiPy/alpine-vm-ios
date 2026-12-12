@@ -260,12 +260,13 @@ final class Engine {
             // with instructions instead of dying.
             // Tunnel gate: P_TRACED can outlive LocalDevVPN
             // (another VPN replaced it), but the utun cannot.
-            // No tunnel at all = legacy brk has nobody to
-            // answer it — clear error, never a crash. An
-            // "other-utun" proceeds: tunnel IP may be custom.
+            // Only a 10.7.* LocalDevVPN tunnel counts. An
+            // "other-utun" is a foreign VPN: the legacy brk
+            // has nobody to answer it — clear error, never
+            // a crash (CrashDoctor-found hole, closed).
             // TCI generates no executable code: no debugger,
             // no tunnel, no gate — it just runs, slowly.
-            let tunnelDead = JITManager.tunnelState == "none"
+            let tunnelDead = !JITManager.hasLiveTunnel
             if mode == .jit, #available(iOS 26.0, *),
                JITManager.engineKind != "extract",
                !JITManager.isDebuggerAttachedNow || tunnelDead {
