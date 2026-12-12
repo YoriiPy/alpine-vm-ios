@@ -32,6 +32,11 @@ final class LocalHistoryStore: ObservableObject {
 
     static let maxRevisionsPerFile = 20
     static let maxFileSize: Int64 = 10 * 1024 * 1024
+    /// Total budget across *all* files. Per-file caps alone
+    /// (20 × 10 MB) still allowed unbounded growth via many
+    /// distinct file names; oldest revisions are trimmed
+    /// once the whole store passes this.
+    static let maxTotalBytes: Int64 = 100 * 1024 * 1024
 
     @Published private(set) var revisions: [Revision] = []
 
@@ -82,11 +87,17 @@ final class LocalHistoryStore: ObservableObject {
         let dest = dir.appendingPathComponent("\(stamp)__\(url.lastPathComponent)")
         try? data.write(to: dest, options: .atomic)
         prune(dir: dir, name: url.lastPathComponent)
+        enforceBudget(protecting: dest)
     }
 
     func reload() {
         let rootURL = root
         Task.detached(priority: .utility) { [weak self] in
+            // Enforce the total budget on load too, so a store
+            // that grew past it before this cap existed (or via
+            // many names between records) is trimmed, not just
+            // reported.
+            self?.enforceBudget(protecting: nil)
             let fm = FileManager.default
             try? fm.createDirectory(at: rootURL,
                                     withIntermediateDirectories: true)
@@ -103,13 +114,44 @@ final class LocalHistoryStore: ObservableObject {
 
     /// Restore a revision into `folder`, first recording whatever
     /// currently sits there so the restore can be undone.
+    ///
+    /// Atomicity: the revision is copied to a temp file in the
+    /// same folder and swapped in with replaceItemAt. The old
+    /// code removed the original first and copied second, so a
+    /// failed copy lost both; it also recorded the original
+    /// via async record(), which could read it after deletion.
+    /// Order here matters: copy to temp *before* recording the
+    /// current file, because recording enforces the total
+    /// budget and could trim the very revision being restored.
     func restore(_ revision: Revision, into folder: URL) {
         let fm = FileManager.default
         let dest = folder.appendingPathComponent(revision.originalName)
-        if fm.fileExists(atPath: dest.path) { record(dest) }
+        guard fm.fileExists(atPath: revision.url.path) else { return }
         try? fm.createDirectory(at: folder, withIntermediateDirectories: true)
-        try? fm.removeItem(at: dest)
-        try? fm.copyItem(at: revision.url, to: dest)
+        let tmp = folder.appendingPathComponent(
+            ".linovavm-restore-\(UUID().uuidString).tmp")
+        defer { try? fm.removeItem(at: tmp) }
+        do {
+            try fm.copyItem(at: revision.url, to: tmp)
+            let copied = (try? fm.attributesOfItem(atPath: tmp.path))?[.size]
+                as? Int64 ?? -1
+            let source = (try? fm.attributesOfItem(
+                atPath: revision.url.path))?[.size] as? Int64 ?? -2
+            guard copied == source else { return }
+            // Synchronous undo snapshot of the current file
+            // (record() is detached/async — too late here).
+            if fm.fileExists(atPath: dest.path) { recordSync(dest) }
+            if fm.fileExists(atPath: dest.path) {
+                _ = try fm.replaceItemAt(dest, withItemAt: tmp,
+                                         backupItemName: nil, options: [])
+            } else {
+                try fm.moveItem(at: tmp, to: dest)
+            }
+        } catch {
+            // Copy/swap failed: dest was never removed, the
+            // original is still exactly where it was.
+            return
+        }
         reload()
     }
 
@@ -143,6 +185,51 @@ final class LocalHistoryStore: ObservableObject {
         let all = storedRevisions(in: dir, name: name)
         for extra in all.dropFirst(Self.maxRevisionsPerFile) {
             try? FileManager.default.removeItem(at: extra.url)
+        }
+    }
+
+    /// Trim oldest revisions until the whole store fits
+    /// maxTotalBytes. Two passes: first revisions that are
+    /// not the newest for their file (losing them keeps one
+    /// undo step per file), then — only if many distinct
+    /// files still overflow — the oldest newest-per-file.
+    /// `protecting` (the revision just recorded) is never
+    /// deleted by the pass that created it.
+    nonisolated private func enforceBudget(protecting: URL?) {
+        let fm = FileManager.default
+        let dirs = (try? fm.contentsOfDirectory(
+            at: root, includingPropertiesForKeys: nil)) ?? []
+        let all: [Revision] = dirs.flatMap { dir -> [Revision] in
+            let files = (try? fm.contentsOfDirectory(
+                at: dir, includingPropertiesForKeys: [.fileSizeKey])) ?? []
+            return files.compactMap { parse($0) }
+        }
+        var total = all.reduce(Int64(0)) { $0 + $1.size }
+        guard total > Self.maxTotalBytes else { return }
+        // Newest revision id per (directory, original name).
+        var newest: [String: Revision] = [:]
+        for rev in all {
+            let key = rev.url.deletingLastPathComponent().path
+                + "/" + rev.originalName
+            if let cur = newest[key], cur.date >= rev.date { continue }
+            newest[key] = rev
+        }
+        let newestIDs = Set(newest.values.map(\.id))
+        let oldestFirst = all.sorted { $0.date < $1.date }
+        let passes = [
+            oldestFirst.filter { !newestIDs.contains($0.id) },
+            oldestFirst.filter { newestIDs.contains($0.id) },
+        ]
+        for candidates in passes {
+            for rev in candidates {
+                if total <= Self.maxTotalBytes { return }
+                if let protecting, rev.url.path == protecting.path {
+                    continue
+                }
+                if (try? fm.removeItem(at: rev.url)) != nil {
+                    total -= rev.size
+                }
+            }
         }
     }
 }

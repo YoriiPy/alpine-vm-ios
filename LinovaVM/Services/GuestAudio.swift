@@ -39,15 +39,27 @@ final class GuestAudio {
     private var sourceNode: AVAudioSourceNode?
     private var ring: OpaquePointer?
     private var reader: Thread?
-    private let readerDone = DispatchSemaphore(value: 0)
+    /// Done-signal of the *current* reader only. A semaphore
+    /// shared across restarts let a stale reader's signal
+    /// satisfy the next stop()'s wait, which then destroyed
+    /// the new ring under its live reader.
+    private var readerDone: DispatchSemaphore?
     private let flagLock = NSLock()
     private var stopFlag = false
+    /// Monotonic reader generation. stop() and every start()
+    /// advance it, permanently invalidating older readers:
+    /// previously start() just reset a shared stopFlag, so a
+    /// reader that had not exited (or not even started) yet
+    /// saw the flag clear again, survived the restart, opened
+    /// the *new* FIFO and stole PCM from the new reader into
+    /// the old (possibly destroyed) ring.
+    private var generation = 0
     private var fifoPath = ""
 
-    private var shouldStop: Bool {
+    private func isCurrent(_ gen: Int) -> Bool {
         flagLock.lock()
         defer { flagLock.unlock() }
-        return stopFlag
+        return !stopFlag && gen == generation
     }
 
     /// Create the FIFO and start reading. Must run BEFORE
@@ -59,7 +71,11 @@ final class GuestAudio {
         // to stack a second reader/node on the same engine.
         stop()
         self.fifoPath = fifoPath
-        flagLock.lock(); stopFlag = false; flagLock.unlock()
+        flagLock.lock()
+        generation += 1
+        let gen = generation
+        stopFlag = false
+        flagLock.unlock()
         unlink(fifoPath)
         guard mkfifo(fifoPath, 0o600) == 0 else {
             onStatus?("Без звука.")
@@ -114,13 +130,24 @@ final class GuestAudio {
             self.ring = nil
             return false
         }
-        let t = Thread { [weak self] in self?.readLoop(ring: ring) }
+        // Path, ring, generation and done-signal are captured
+        // by value: a late-scheduled stale reader must never
+        // read the *new* fifoPath/ring off self.
+        let done = DispatchSemaphore(value: 0)
+        let path = fifoPath
+        let t = Thread { [weak self] in
+            self?.readLoop(gen: gen, ring: ring, path: path, done: done)
+            // If self is gone the loop never ran; still signal
+            // so a waiting stop() is not stuck for its timeout.
+            done.signal()
+        }
         t.name = "guest-audio"
         // Highest QoS: this thread feeds a realtime consumer;
         // a late wakeup is an audible underrun.
         t.qualityOfService = .userInteractive
         t.threadPriority = 1.0
         reader = t
+        readerDone = done
         t.start()
         let session = AVAudioSession.sharedInstance()
         let ioMs = session.ioBufferDuration * 1000
@@ -132,13 +159,20 @@ final class GuestAudio {
     }
 
     func stop() {
-        flagLock.lock(); stopFlag = true; flagLock.unlock()
+        // Invalidate the current generation first: even if the
+        // reader outlives the wait below, it can never become
+        // current again when a later start() clears stopFlag.
+        flagLock.lock()
+        stopFlag = true
+        generation += 1
+        flagLock.unlock()
         engine.stop()  // render callback stops first
         var readerFinished = reader == nil
         if reader != nil {
             readerFinished =
-                readerDone.wait(timeout: .now() + 1) == .success
+                readerDone?.wait(timeout: .now() + 1) == .success
             reader = nil
+            readerDone = nil
         }
         if let ring {
             // Destroying the ring while the reader still writes
@@ -169,13 +203,19 @@ final class GuestAudio {
         try? session.setActive(true)
     }
 
-    private func readLoop(ring: OpaquePointer) {
-        defer { readerDone.signal() }
+    private func readLoop(gen: Int, ring: OpaquePointer,
+                          path: String, done: DispatchSemaphore) {
+        _ = done  // signalled by the thread closure in start()
+        // A reader scheduled after a restart must not open the
+        // new FIFO at all — that is the PCM-stealing path.
+        guard isCurrent(gen) else { return }
         // O_NONBLOCK: opening a FIFO read-only would otherwise
         // block until QEMU opens the write end.
-        let fd = open(fifoPath, O_RDONLY | O_NONBLOCK)
+        let fd = open(path, O_RDONLY | O_NONBLOCK)
         guard fd >= 0 else {
-            onStatus?("Звук: FIFO не открылась для чтения")
+            if isCurrent(gen) {
+                onStatus?("Звук: FIFO не открылась для чтения")
+            }
             return
         }
         defer { close(fd) }
@@ -190,7 +230,7 @@ final class GuestAudio {
         var announced = false
         var lastDecay = Date()
         var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
-        while !shouldStop {
+        while isCurrent(gen) {
             pfd.revents = 0
             let ready = poll(&pfd, 1, 100)  // 100 ms: stop latency cap;
             // data wakes poll instantly, the timeout is only the
@@ -234,6 +274,10 @@ final class GuestAudio {
                 total -= skip
                 if total == 0 { leftover = 0; continue }
             }
+            // Restarted while poll/read was in flight: drop
+            // this chunk instead of writing into the old ring
+            // or overwriting the new reader's status line.
+            guard isCurrent(gen) else { break }
             if !announced {
                 announced = true
                 onStatus?("Звук гостя играет: 48 кГц стерео PCM без сжатия, цель буфера 25 мс")

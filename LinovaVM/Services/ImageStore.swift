@@ -61,13 +61,23 @@ actor ImageStore {
         "https://mirror.csclub.uwaterloo.ca/alpine",
     ]
     private static let activeKey = "activeImagePack"
-    /// (file name, minimum plausible bytes) — kernel ~9.7 MB,
-    /// initrd ~8.7 MB, modloop ~16.4 MB at 3.21.
-    private static let files: [(name: String, minBytes: Int64)] = [
-        ("vmlinuz-virt", 5_000_000),
-        ("initramfs-virt", 4_000_000),
-        ("modloop-virt", 8_000_000),
+    /// (file name, minimum plausible bytes, expected bytes,
+    /// hard maximum bytes) — kernel ~9.7 MB, initrd ~8.7 MB,
+    /// modloop ~16.4 MB at 3.21. The maximum is a hard cap
+    /// enforced *during* the download: a broken/compromised
+    /// mirror must not be able to fill the phone with an
+    /// unbounded body (previously only a minimum was checked,
+    /// so any size above it was accepted and kept).
+    private static let files: [(name: String, minBytes: Int64,
+                                expectedBytes: Int64, maxBytes: Int64)] = [
+        ("vmlinuz-virt", 5_000_000, 12_000_000, 32_000_000),
+        ("initramfs-virt", 4_000_000, 12_000_000, 32_000_000),
+        ("modloop-virt", 8_000_000, 24_000_000, 64_000_000),
     ]
+    /// Free space that must remain after the pack lands:
+    /// filling the volume to zero breaks the guest disk and
+    /// snapshots (same reasoning as InboxStore's reserve).
+    private static let freeSpaceReserve: Int64 = 128 * 1024 * 1024
 
     private let fm = FileManager.default
     private(set) var activePackID: String
@@ -118,7 +128,28 @@ actor ImageStore {
     private func isReady(_ pack: ImagePack) -> Bool {
         let dir = folder(for: pack)
         return Self.files.allSatisfy {
-            fileSize(dir.appendingPathComponent($0.name)) >= $0.minBytes
+            let size = fileSize(dir.appendingPathComponent($0.name))
+            return size >= $0.minBytes && size <= $0.maxBytes
+        }
+    }
+
+    /// Free bytes on the volume holding Documents. Unknown
+    /// free space reads as 0 (fail safe, like Stability), so
+    /// the caller reports an honest "not enough space"
+    /// instead of starting a download that dies halfway.
+    private func freeBytes() -> Int64 {
+        let values = try? documents.resourceValues(
+            forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+        return values?.volumeAvailableCapacityForImportantUsage ?? 0
+    }
+
+    private func requireSpace(expectedBytes: Int64) throws {
+        let free = freeBytes()
+        let needed = expectedBytes + Self.freeSpaceReserve
+        guard free >= needed else {
+            throw ImageStoreError.notEnoughSpace(
+                neededMB: Int(needed / 1_000_000),
+                freeMB: Int(free / 1_000_000))
         }
     }
 
@@ -152,27 +183,49 @@ actor ImageStore {
                       progress: @escaping @Sendable (Double) -> Void) async throws {
         let dir = folder(for: pack)
         try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        // Up-front space check for everything still missing, so
+        // the user gets one honest error before any bytes move
+        // instead of a half-downloaded pack on a full phone.
+        let missingExpected = Self.files.reduce(Int64(0)) { sum, file in
+            let size = fileSize(dir.appendingPathComponent(file.name))
+            let have = size >= file.minBytes && size <= file.maxBytes
+            return sum + (have ? 0 : file.expectedBytes)
+        }
+        if missingExpected > 0 {
+            try requireSpace(expectedBytes: missingExpected)
+        }
         let weights = [0.28, 0.25, 0.47]
         var done = 0.0
         for (index, file) in Self.files.enumerated() {
             let dest = dir.appendingPathComponent(file.name)
-            if fileSize(dest) >= file.minBytes {
+            let existing = fileSize(dest)
+            if existing >= file.minBytes && existing <= file.maxBytes {
                 // Already have this file (resume across packs/runs):
                 // do not re-download 35 MB for one missing piece.
                 done += weights[index]
                 progress(done)
                 continue
             }
+            // Re-check per file: space may have been eaten by
+            // the guest disk/snapshots since the up-front check.
+            try requireSpace(expectedBytes: file.expectedBytes)
             let base = done
             let weight = weights[index]
             try await downloadWithFallback(pack: pack, file: file.name,
                                            minBytes: file.minBytes,
+                                           maxBytes: file.maxBytes,
                                            to: dest) {
                 progress(base + $0 * weight)
             }
-            guard fileSize(dest) >= file.minBytes else {
+            let landed = fileSize(dest)
+            guard landed >= file.minBytes else {
                 try? fm.removeItem(at: dest)
                 throw ImageStoreError.tooSmall(file.name)
+            }
+            guard landed <= file.maxBytes else {
+                try? fm.removeItem(at: dest)
+                throw ImageStoreError.tooLarge(
+                    file.name, limitMB: Int(file.maxBytes / 1_000_000))
             }
             done += weight
             progress(done)
@@ -288,7 +341,8 @@ actor ImageStore {
     // MARK: - Download with mirror fallback
 
     private func downloadWithFallback(
-        pack: ImagePack, file: String, minBytes: Int64, to dest: URL,
+        pack: ImagePack, file: String, minBytes: Int64,
+        maxBytes: Int64, to dest: URL,
         progress: @escaping @Sendable (Double) -> Void
     ) async throws {
         let path = "\(pack.channel)/releases/aarch64/netboot/\(file)"
@@ -310,13 +364,24 @@ actor ImageStore {
             for url in urlList {
                 let started = Date()
                 do {
-                    try await download(url, to: dest, progress: progress)
+                    try await download(url, to: dest, name: file,
+                                       maxBytes: maxBytes,
+                                       progress: progress)
                     // Size is validated here, not only by the caller:
                     // a truncated/HTML body from the CDN must fall
                     // back to the mirror, not abort the whole pack.
-                    guard fileSize(dest) >= minBytes else {
+                    // An oversized body from one mirror likewise
+                    // falls back (another mirror may be sane); the
+                    // cap already stopped it mid-download.
+                    let landed = fileSize(dest)
+                    guard landed >= minBytes else {
                         try? fm.removeItem(at: dest)
                         throw ImageStoreError.tooSmall(file)
+                    }
+                    guard landed <= maxBytes else {
+                        try? fm.removeItem(at: dest)
+                        throw ImageStoreError.tooLarge(
+                            file, limitMB: Int(maxBytes / 1_000_000))
                     }
                     LocalAI.recordMirror(
                         host: url.host ?? "", success: true,
@@ -334,16 +399,31 @@ actor ImageStore {
                     nanoseconds: UInt64(round + 1) * 2_000_000_000)
             }
         }
+        // If every mirror served an oversized body, say so
+        // plainly instead of wrapping it as a network failure.
+        if let storeError = lastError as? ImageStoreError,
+           case .tooLarge = storeError {
+            throw storeError
+        }
         throw ImageStoreError.network(file, lastError.localizedDescription)
     }
 
     /// Download with real progress and one resume attempt. The
     /// previous byte-by-byte AsyncBytes loop appended ~35M single
     /// bytes to Data, needlessly slow and memory-hungry on a phone.
-    private func download(_ url: URL, to dest: URL,
+    private func download(_ url: URL, to dest: URL, name: String,
+                          maxBytes: Int64,
                           progress: @escaping @Sendable (Double) -> Void) async throws {
-        let downloader = FileDownloader(progress: progress)
+        let downloader = FileDownloader(name: name, maxBytes: maxBytes,
+                                        progress: progress)
         let tmp = try await downloader.download(url)
+        // Belt and braces: the downloader cancels past the cap,
+        // but never move an oversized temp file into place.
+        guard fileSize(tmp) <= maxBytes else {
+            try? fm.removeItem(at: tmp)
+            throw ImageStoreError.tooLarge(
+                name, limitMB: Int(maxBytes / 1_000_000))
+        }
         if fm.fileExists(atPath: dest.path) {
             try fm.removeItem(at: dest)
         }
@@ -354,6 +434,8 @@ actor ImageStore {
 
 enum ImageStoreError: LocalizedError {
     case tooSmall(String)
+    case tooLarge(String, limitMB: Int)
+    case notEnoughSpace(neededMB: Int, freeMB: Int)
     case hashMismatch(String)
     case notInstalled
     case httpStatus(Int)
@@ -363,6 +445,10 @@ enum ImageStoreError: LocalizedError {
         switch self {
         case .tooSmall(let name):
             return "Файл \(name) скачался обрезанным, попробуй ещё раз"
+        case .tooLarge(let name, let limitMB):
+            return "Файл \(name) больше допустимых \(limitMB) МБ — зеркало отдаёт что-то не то, загрузка остановлена"
+        case .notEnoughSpace(let neededMB, let freeMB):
+            return "Мало места для образа: нужно около \(neededMB) МБ с запасом, свободно \(freeMB) МБ. Освободи место и попробуй ещё раз"
         case .hashMismatch(let name):
             return "Образ повреждён: \(name)."
         case .notInstalled:
@@ -376,11 +462,20 @@ enum ImageStoreError: LocalizedError {
 }
 
 private final class FileDownloader: NSObject, URLSessionDownloadDelegate {
+    private let name: String
+    private let maxBytes: Int64
     private let progress: @Sendable (Double) -> Void
     private var continuation: CheckedContinuation<URL, Error>?
     private var resumeRetries = 0
+    /// Set when we cancel for exceeding the cap, so the
+    /// resulting NSURLErrorCancelled is reported as tooLarge
+    /// and never retried from resume data.
+    private var exceededCap = false
 
-    init(progress: @escaping @Sendable (Double) -> Void) {
+    init(name: String, maxBytes: Int64,
+         progress: @escaping @Sendable (Double) -> Void) {
+        self.name = name
+        self.maxBytes = maxBytes
         self.progress = progress
     }
 
@@ -401,6 +496,18 @@ private final class FileDownloader: NSObject, URLSessionDownloadDelegate {
                     didWriteData bytesWritten: Int64,
                     totalBytesWritten: Int64,
                     totalBytesExpectedToWrite: Int64) {
+        // Hard cap during the transfer, not after it: an
+        // unbounded body must not fill the disk first and be
+        // rejected second. Expected size can lie/be unknown,
+        // so written bytes are the authoritative check.
+        if totalBytesWritten > maxBytes
+            || totalBytesExpectedToWrite > maxBytes {
+            if !exceededCap {
+                exceededCap = true
+                downloadTask.cancel()
+            }
+            return
+        }
         if totalBytesExpectedToWrite > 0 {
             progress(Double(totalBytesWritten) / Double(totalBytesExpectedToWrite))
         }
@@ -434,6 +541,13 @@ private final class FileDownloader: NSObject, URLSessionDownloadDelegate {
 
     func urlSession(_ session: URLSession, task: URLSessionTask,
                     didCompleteWithError error: Error?) {
+        if exceededCap {
+            continuation?.resume(throwing: ImageStoreError.tooLarge(
+                name, limitMB: Int(maxBytes / 1_000_000)))
+            continuation = nil
+            session.finishTasksAndInvalidate()
+            return
+        }
         guard let error else { return }
         // One resume attempt from where the connection dropped —
         // 35 MB on mobile data should not restart from zero.
