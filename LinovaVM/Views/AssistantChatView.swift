@@ -127,9 +127,11 @@ struct AssistantChatView: View {
     private func confirmationBar(_ reply: LocalAssistant.Reply) -> some View {
         HStack(spacing: 10) {
             Button(reply.confirmationTitle, role: .destructive) {
+                guard !busy else { return }
                 pending = nil
                 Task { await execute(reply.action) }
             }
+            .disabled(busy)
             .buttonStyle(.borderedProminent)
             .tint(.red)
             Button("Отмена") {
@@ -213,6 +215,9 @@ struct AssistantChatView: View {
         messages.append(Message(fromUser: true, text: text))
         let reply = LocalAssistant.reply(to: text, context: context)
         messages.append(Message(fromUser: false, text: reply.text))
+        if messages.count > 200 {
+            messages.removeFirst(messages.count - 200)
+        }
         if reply.needsConfirmation {
             pending = reply
         } else if reply.action != .none {
@@ -221,6 +226,7 @@ struct AssistantChatView: View {
     }
 
     private func execute(_ action: LocalAssistant.Action) async {
+        guard !busy else { return }
         busy = true
         defer { busy = false }
         switch action {

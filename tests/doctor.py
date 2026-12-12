@@ -305,6 +305,15 @@ CHECKS = [
      "global queue + захват состояния: гонка?"),
     ("warn", "timer-no-invalidate", re.compile(r"Timer\.scheduledTimer"),
      "Timer: invalidate при уходе с экрана?"),
+    # --- UI-фризы ---
+    ("warn", "main-sync", re.compile(r"DispatchQueue\.main\.sync"),
+     "main.sync: классический дедлок/фриз UI"),
+    ("warn", "repeat-forever", re.compile(r"repeatForever"),
+     "repeatForever анимация: останавливается ли при уходе/выключении"),
+    ("warn", "wait-until-exit", re.compile(r"waitUntilExit"),
+     "waitUntilExit: блокировка потока"),
+    ("warn", "sync-io-view", re.compile(r"Data\(contentsOf:|String\(contentsOf:|contentsOfDirectory"),
+     "синхронный IO: не на main actor / не в body?"),
     # --- рост без границ ---
     ("warn", "defaults-append",
      re.compile(r"UserDefaults.*(?:append|\+=)|\.append\(.*\)\s*\n?.*UserDefaults"),

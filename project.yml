@@ -121,8 +121,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.gasan.alpinevm
-        MARKETING_VERSION: "1.5.7"
-        CURRENT_PROJECT_VERSION: "38"
+        MARKETING_VERSION: "1.5.8"
+        CURRENT_PROJECT_VERSION: "39"
         SWIFT_VERSION: "5.9"
         TARGETED_DEVICE_FAMILY: "1,2"
         # Unsigned from Xcode; CI ad-hoc signs the packaged app
