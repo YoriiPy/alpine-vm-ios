@@ -130,8 +130,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.gasan.alpinevm
-        MARKETING_VERSION: "1.5.30"
-        CURRENT_PROJECT_VERSION: "60"
+        MARKETING_VERSION: "1.5.31"
+        CURRENT_PROJECT_VERSION: "61"
         ARCHS: arm64
         VALID_ARCHS: arm64
         SWIFT_VERSION: "5.9"

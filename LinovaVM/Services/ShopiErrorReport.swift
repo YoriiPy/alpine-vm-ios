@@ -28,6 +28,38 @@ enum ShopiErrorReport {
 
     static func message() -> String { prepare() }
 
+    /// Short variant: action + cause + marker +
+    /// engine image + stderr tail. Auto-send uses it
+    /// so the 24 KB cap never cuts the evidence.
+    static func shortMessage() -> String {
+        let stage = lastStage() ?? "нет записанного вылета"
+        let hs = CrashDoctor.diagnose(stage: stage)
+        var lines = ["Действие: \(hs.first?.action ?? "пришли полный отчёт")",
+                     "Причина: \(hs.first?.title ?? "неизвестна")",
+                     "Маркер: \(stage)"]
+        if let img = engineImageLine() {
+            lines.append("Образ движка (dladdr): \(img)")
+        }
+        let errPath = NSHomeDirectory()
+            + "/Documents/qemu-stderr.log"
+        if let err = try? String(contentsOfFile: errPath,
+                                 encoding: .utf8),
+           !err.isEmpty {
+            lines.append("stderr QEMU: \(String(err.suffix(800)))")
+        }
+        return redact(lines.joined(separator: "\n"))
+    }
+
+    /// Last "engine image …" journal line (dladdr),
+    /// extracted explicitly so it cannot fall out of
+    /// a character-count journal tail.
+    private static func engineImageLine() -> String? {
+        Stability.journalText()
+            .split(separator: "\n")
+            .last { $0.contains("engine image") }
+            .map { String($0.suffix(300)) }
+    }
+
     static func copyToPasteboard() {
         UIPasteboard.general.string = prepare()
     }
@@ -55,6 +87,12 @@ enum ShopiErrorReport {
         let build = info?["CFBundleVersion"] as? String ?? "?"
         let stage = lastStage()
         var lines: [String] = []
+        if let stage, stage != "нет записанного вылета",
+           let top = CrashDoctor.diagnose(stage: stage).first,
+           !top.action.isEmpty {
+            lines.append("Действие: \(top.action)")
+            lines.append("")
+        }
         lines.append("Шопи, привет. Это отчёт локального ИИ LinovaVM об ошибке — сам разобрал, ниже причина, как устранить полностью и что делать.")
         lines.append("")
         lines.append("Текущая LinovaVM \(version) (\(build)) · \(UIDevice.current.model) · iOS \(UIDevice.current.systemVersion)")
@@ -77,6 +115,10 @@ enum ShopiErrorReport {
         lines.append(stage.hasPrefix("qemu_init") ? "Ошибка: вылет в qemu_init." : "Ошибка: приложение завершилось.")
         lines.append("Маркер: \(stage)")
         lines.append("")
+        if let img = engineImageLine() {
+            lines.append("Образ движка (dladdr): \(img)")
+            lines.append("")
+        }
         lines.append("Главная причина по ИИ:")
         if let top = hs.first {
             lines.append("\(top.title) — доля ранга \(conf.first ?? 0)% (не вероятность).")
@@ -170,6 +212,12 @@ enum ShopiErrorReport {
             steps.append("В LiveContainer: настройки LinovaVM → Launch with JIT, скрипт legacy.js, Use LiveContainer Bundle ID. Запуск — из LiveContainer, не вручную в StikDebug.")
             steps.append("В StikDebug: Silent Audio и Always Run Scripts включены, приложение не закрывать до загрузки Linux.")
             steps.append("На паузе после загрузки нажми «JIT включён — продолжить» только когда LocalDevVPN уже включён.")
+        }
+        if topKind == "bothEngines" {
+            steps.append("Оба движка вылетали: не переключай режим туда-сюда, пришли отчёт со stderr и проверь обновление.")
+        }
+        if topKind == "tunnelFresh" {
+            steps.append("Подожди 10 секунд после включения LocalDevVPN и запусти снова, VPN не трогай.")
         }
         if topKind == "tci" {
             steps.append("Падение TCI чинится только новой сборкой: проверь обновление LinovaVM, до него запускай с JIT по шагам выше.")

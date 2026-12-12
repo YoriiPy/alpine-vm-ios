@@ -200,6 +200,7 @@ def load_texts(root):
         "scripts/fetch-embedded-alpine.sh",
         "LinovaVM/Services/ImageStore.swift",
         "LinovaVM/Services/GamepadMonitor.swift",
+        "LinovaVM/Views/ContentView.swift",
     ]
     texts = {}
     for rel in rels:
@@ -477,6 +478,29 @@ def contract_results(texts):
         and "y > 0.5" not in gm
         and "hasUsablePad" in gm,
         "GC keys in Info.plist, radial dz, trigger 0.3/0.2")
+    # 15 Grok absolute guide (1.5.31): crash sequence
+    # history, both-engines + fresh-tunnel rules, action
+    # in hypothesis, report first-line action + dladdr,
+    # assistant crash/tunnel/mode intents, tunnel pill.
+    cd = strip_comments(texts.get(
+        "LinovaVM/Services/CrashDoctor.swift", ""))
+    sr = strip_comments(texts.get(
+        "LinovaVM/Services/ShopiErrorReport.swift", ""))
+    la = strip_comments(texts.get(
+        "LinovaVM/Services/LocalAssistant.swift", ""))
+    cv = strip_comments(texts.get(
+        "LinovaVM/Views/ContentView.swift", ""))
+    add("grok-guide-1531",
+        "crashMarkerHistory" in cd
+        and "bothEngines" in cd
+        and "tunnelFresh" in cd
+        and "var action" in cd
+        and "engineImageLine" in sr
+        and "shortMessage" in sr
+        and "почему упал" in la
+        and "статус туннеля" in la
+        and "tunnelLive" in cv,
+        "history+bothEngines+fresh tunnel, action, pill")
     return out
 
 def mutant_results(texts):

@@ -169,7 +169,16 @@ VStack(spacing: 0) {
                 .foregroundStyle(.primary)
                 .contentTransition(.numericText())
             Spacer()
-            if vm.state == .running || vm.state == .waitingJIT {
+            StatusPill(text: vm.tunnelLive.hasPrefix("10.7.")
+                           ? "🟢 LocalDevVPN"
+                           : (vm.tunnelLive == "other-utun"
+                              ? "🟠 Чужой VPN" : "🔴 Нет туннеля"),
+                       color: vm.tunnelLive.hasPrefix("10.7.")
+                           ? .green
+                           : (vm.tunnelLive == "other-utun"
+                              ? .orange : .red))
+            if vm.state == .running || vm.state == .waitingJIT
+                || vm.state == .booting {
                 StatusPill(text: fastMode ? "⚡ Быстро" : "🐢 Медленно",
                            color: fastMode ? .green : .orange)
             }

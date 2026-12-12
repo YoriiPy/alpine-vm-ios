@@ -18,6 +18,10 @@ enum CrashDoctor {
         var evidence: [String]
         var evidenceAgainst: [String] = []
         var mechanism: String
+        /// Concrete next step for this hypothesis
+        /// (Grok guide: action lives in the hypothesis,
+        /// not in a separate generic plan).
+        var action: String = ""
     }
 
     /// Parse "qemu_init engine=dual mode=jit pTraced=true …"
@@ -46,7 +50,33 @@ enum CrashDoctor {
     /// Ranked hypotheses for one concrete crash marker.
     /// Every rule cites the exact marker fields that fired
     /// it; a hypothesis with no evidence is never emitted.
+    /// Ring of the last crash markers (newest last),
+    /// persisted by recordCrash. Sequence matters:
+    /// jit crash -> tci crash is a different class
+    /// than either alone (both engines dead = common
+    /// cause, advising the other mode is ping-pong).
+    static func markerHistory() -> [String] {
+        (UserDefaults.standard.stringArray(
+            forKey: "crashMarkerHistory") ?? [])
+            .suffix(5).map { String($0.prefix(1024)) }
+    }
+
+    private static func pushHistory(_ stage: String) {
+        guard stage.hasPrefix("qemu_init")
+            || stage.hasPrefix("pre_qemu_init") else { return }
+        var h = markerHistory()
+        let s = String(stage.prefix(1024))
+        if h.last != s { h.append(s) }
+        UserDefaults.standard.set(Array(h.suffix(5)),
+                                  forKey: "crashMarkerHistory")
+    }
+
     static func diagnose(stage: String) -> [Hypothesis] {
+        diagnose(stage: stage, history: markerHistory())
+    }
+
+    static func diagnose(stage: String,
+                         history: [String]) -> [Hypothesis] {
         let f = parse(stage)
         let mode = f["mode"] ?? "?"
         let traced = f["pTraced"] ?? f["debuggerNow"]
@@ -63,6 +93,40 @@ enum CrashDoctor {
         let ladder = Int(f["ladder"] ?? "") ?? 0
         let tb = tbMB(f)
         var hs: [Hypothesis] = []
+
+        // Sequence rule: previous crash in the OTHER
+        // mode. Both engines died in qemu_init, so the
+        // cause is common (image/devices/memory/host),
+        // not the script and not the twin alone.
+        let prevModes = history.dropLast().compactMap {
+            parse($0)["mode"]
+        }
+        if (mode == "jit" || mode == "tci"),
+           let prev = prevModes.last,
+           prev != mode, prev == "jit" || prev == "tci" {
+            hs.append(Hypothesis(
+                kind: "bothEngines",
+                title: "Оба движка вылетали в qemu_init (\(prev) → \(mode)): причина общая",
+                score: 88,
+                evidence: ["prevMode=\(prev)", "mode=\(mode)",
+                           "history=\(history.count) маркеров"],
+                mechanism: "JIT и TCI — разные бинарники с разными путями инициализации. Если оба умирают в qemu_init, советовать обратный режим бессмысленно (пинг-понг крашей): искать общее — образ Alpine, устройства гостя, память/jetsam, хост LiveContainer. Точный виновник — в stderr QEMU и строке engine image (dladdr) в отчёте.",
+                action: "Не переключай режим туда-сюда. Пришли отчёт Шопи со stderr; проверь обновление LinovaVM."))
+        }
+        // Fresh tunnel: debugserver may not be up yet
+        // after LocalDevVPN returned (VPN swap scenario).
+        if mode == "jit", traced == "true",
+           tunnel?.hasPrefix("10.7.") == true,
+           let age = Int(f["tunnelAge"] ?? ""), age < 10 {
+            hs.append(Hypothesis(
+                kind: "tunnelFresh",
+                title: "Краш сразу после возврата туннеля LocalDevVPN",
+                score: 78,
+                evidence: ["tunnel=\(tunnel ?? "?")",
+                           "tunnelAge=\(age)s"],
+                mechanism: "Туннель поднялся меньше 10 с назад: адрес 10.7.* уже есть, а debugserver StikDebug мог ещё не ответить на brk подготовки код-кэша. Классический сценарий обмена VPN ради скачивания; встроенный образ (1.5.30) убирает сам обмен.",
+                action: "Подожди 10 с после включения LocalDevVPN, не трогай VPN и запусти снова."))
+        }
 
         if mode == "jit", traced == "true",
            tunnel?.hasPrefix("10.7.") == true,
@@ -167,7 +231,31 @@ enum CrashDoctor {
         // History is reported separately in report(); adding
         // the same boost to every hypothesis changed nothing
         // except pretending the model had learned a cause.
+        for i in hs.indices where hs[i].action.isEmpty {
+            hs[i].action = defaultAction(kind: hs[i].kind)
+        }
         return hs.sorted { $0.score > $1.score }
+    }
+
+    private static func defaultAction(kind: String) -> String {
+        switch kind {
+        case "script":
+            return "В LiveContainer выбери legacy.js ДО запуска, Launch with JIT вкл; или запусти без JIT."
+        case "tunnel", "gate":
+            return "Другой VPN выключи, LocalDevVPN включи, подожди 10 с, запусти из LiveContainer."
+        case "tci":
+            return "Проверь обновление LinovaVM; пришли отчёт со stderr QEMU."
+        case "memory":
+            return "Профиль полегче: меньше RAM и ядер."
+        case "sound", "gpu":
+            return "Выключи звук и экспериментальную графику."
+        case "invariant":
+            return "Не урезай дальше: пришли отчёт, причина вне параметров."
+        case "marker":
+            return "Пришли скрин ошибки и шаги; маркер появится после вылета."
+        default:
+            return "Пришли отчёт Шопи кнопкой на экране ошибки."
+        }
     }
 
     /// Crash signature for pattern memory: mode + tunnel
@@ -260,6 +348,7 @@ enum CrashDoctor {
     /// Diagnose/report stay pure reads, so exporting a
     /// report never inflates the learned prior.
     static func recordQemuInitFailure(stage: String) {
+        pushHistory(stage)
         let f = parse(stage)
         UserDefaults.standard.set(f["mode"] ?? "?",
                                   forKey: "lastQemuCrashMode")
@@ -275,6 +364,7 @@ enum CrashDoctor {
     }
 
     static func recordCrash(stage: String) {
+        pushHistory(stage)
         let f = parse(stage)
         if stage.hasPrefix("qemu_init")
             || stage.hasPrefix("pre_qemu_init") {
@@ -390,7 +480,14 @@ enum CrashDoctor {
             out.append("legacy.js вместо universal.js (или наоборот — движок двухпротокольный, важен живой скрипт)")
         }
         if f["mode"] == "tci" {
-            out.append("JIT-режим при живом отладчике+10.7.* → другой бинарник, TCI-близнец не участвует")
+            let prevJIT = markerHistory().dropLast().contains {
+                parse($0)["mode"] == "jit"
+            }
+            if prevJIT {
+                out.append("оба движка уже вылетали: обратный режим не эксперимент, нужен stderr и новая сборка")
+            } else {
+                out.append("JIT-режим при живом отладчике+10.7.* → другой бинарник, TCI-близнец не участвует")
+            }
         }
         if (Int(f["ramMB"] ?? "") ?? 0) >= 1024 {
             out.append("RAM ≤768 МБ → меньше давление jetsam на старте")
@@ -628,6 +725,14 @@ enum CrashDoctor {
         lines.append("")
         let seen = LocalAI.patternCount(signature(stage))
         lines.append("История подписи: \(seen) записанных вылетов (не различает гипотезы).")
+        let hist = markerHistory()
+        if hist.count > 1 {
+            lines.append("Последние маркеры (старые → новые):")
+            for m in hist {
+                let mf = parse(m)
+                lines.append("· mode=\(mf["mode"] ?? "?") tunnel=\(mf["tunnel"] ?? "?") attempt=\(mf["attempt"] ?? "?") app=\(mf["app"] ?? "?")")
+            }
+        }
         lines.append("Гипотезы по убыванию (ранг, не вероятность):")
         let conf = rankShares(hs)
         for (i, h) in hs.enumerated() {
@@ -639,6 +744,9 @@ enum CrashDoctor {
                     + h.evidenceAgainst.joined(separator: ", "))
             }
             lines.append("   Механизм: \(h.mechanism)")
+            if !h.action.isEmpty {
+                lines.append("   Действие: \(h.action)")
+            }
         }
         if hs.isEmpty {
             lines.append("— модель не нашла гипотез по этому маркеру")

@@ -112,6 +112,21 @@ enum LocalAssistant {
             return Reply(text: "Копирую подробный отчёт диагностики.",
                          action: .copyDiagnostics)
         }
+        if contains(text, ["почему упал", "почему вылет", "почему краш",
+                           "почему завершилось", "почему ошибка",
+                           "что случилось"]) {
+            return Reply(text: crashReason(c), action: .diagnostics)
+        }
+        if contains(text, ["статус туннеля", "туннель", "localdevvpn",
+                           "локалдев", "vpn", "впн"]) {
+            return Reply(text: tunnelText(c))
+        }
+        if contains(text, ["какой режим", "какой движок",
+                           "режим сейчас", "движок сейчас"]) {
+            return Reply(text: c.state == .running
+                ? "Сейчас работает движок \(c.engineLabel), JIT \(c.jitLive ? "включён" : "выключен")."
+                : "Linux не работает. Следующий запуск: \(c.jitLive ? "быстрый JIT" : "медленный TCI без JIT"). Профиль «\(c.profileName)».")
+        }
         if contains(text, ["диагностик", "проверь систему", "проверь все",
                            "проверь всё", "что сломалось", "ошибка",
                            "вылет", "краш"]) {
@@ -274,6 +289,23 @@ enum LocalAssistant {
         if !c.governorText.isEmpty { parts.append(c.governorText) }
         if !c.lastError.isEmpty { parts.append("ошибка: \(c.lastError)") }
         return parts.joined(separator: " · ") + "."
+    }
+
+    private static func tunnelText(_ c: Context) -> String {
+        if c.tunnel.hasPrefix("10.7.") {
+            return "🟢 LocalDevVPN жив, туннель \(c.tunnel). JIT \(c.jitLive ? "включён" : "ещё не подтверждён: проверь legacy.js в LiveContainer")."
+        }
+        if c.tunnel == "other-utun" {
+            return "🟠 Включён чужой VPN, а не LocalDevVPN. Для JIT выключи его и включи LocalDevVPN, подожди 10 секунд."
+        }
+        return "🔴 Туннеля нет. Без JIT Linux запустится медленно на TCI; для быстрого включи LocalDevVPN."
+    }
+
+    private static func crashReason(_ c: Context) -> String {
+        if !c.lastError.isEmpty {
+            return "Последняя ошибка: \(c.lastError)\n\(tunnelText(c))\nПодробный разбор — кнопка «Отправить Шопи» на экране ошибки или скажи «скопируй диагностику»."
+        }
+        return "Записанной ошибки сейчас нет. \(status(c))"
     }
 
     static func diagnostics(_ c: Context) -> String {
