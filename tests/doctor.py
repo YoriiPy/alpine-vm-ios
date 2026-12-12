@@ -199,6 +199,7 @@ def load_texts(root):
         "scripts/ci-build-ipa.sh",
         "scripts/fetch-embedded-alpine.sh",
         "LinovaVM/Services/ImageStore.swift",
+        "LinovaVM/Services/GamepadMonitor.swift",
     ]
     texts = {}
     for rel in rels:
@@ -464,6 +465,18 @@ def contract_results(texts):
         and "embedded-modloop-virt" in ci
         and "if fromNetwork" in vm,
         "trio in IPA, seed from guest bundle, no pause after seed")
+    # 14 physical gamepad wave 1: discovery keys declared,
+    # radial dead zone + trigger hysteresis, no axial 0.5.
+    gm = strip_comments(texts.get(
+        "LinovaVM/Services/GamepadMonitor.swift", ""))
+    add("gamepad-wave1",
+        "GCSupportedGameControllers" in proj
+        and "ExtendedGamepad" in proj
+        and "StickMath" in gm
+        and "triggerPressed" in gm
+        and "y > 0.5" not in gm
+        and "hasUsablePad" in gm,
+        "GC keys in Info.plist, radial dz, trigger 0.3/0.2")
     return out
 
 def mutant_results(texts):

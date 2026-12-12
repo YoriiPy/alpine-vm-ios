@@ -158,6 +158,8 @@ struct DisplayView: View {
     /// Selected gamepad skin (PadSkin.builtins id). Also written
     /// by GuestShortcut launch, so a game shortcut brings its pad.
     @AppStorage("padSkinId") private var padSkinId = "wasd"
+    @AppStorage("padAutoHideTouch")
+    private var padAutoHideTouch = true
     @State private var paused = false
     /// Pointer bookkeeping in a plain box, NOT @State: writing
     /// @State 60x/s during a drag rebuilt the whole DisplayView
@@ -194,7 +196,11 @@ struct DisplayView: View {
             ZStack {
                 Color.black
                 screenLayer(geo)
-                if gamepadMode && vnc.connected && !paused {
+                // Physical pad connected: touch skin auto-hides
+                // (Dolphin pattern), its onDisappear releases
+                // held keys; returns when the pad disconnects.
+                if gamepadMode && vnc.connected && !paused
+                    && !(padAutoHideTouch && gamepad.hasUsablePad) {
                     // Identity includes skin and foreground state:
                     // switching either recreates the overlay and
                     // its onDisappear releases every held key.
@@ -296,6 +302,7 @@ struct DisplayView: View {
                 }
             }
             .onChange(of: showQuickMenu) { _, shown in
+                if shown { gamepad.refreshBattery() }
                 if !shown && fullscreen { showChrome() }
             }
             // Instant Replay buffer lives only over a live guest
@@ -590,7 +597,17 @@ struct DisplayView: View {
             Text("Щипок — масштаб, 2 пальца — скролл, двойной тап — zoom")
                 .font(.footnote).foregroundStyle(.secondary)
             if let name = gamepad.connectedName {
-                StatusPill(text: "🎮 \(name)", color: .cyan)
+                StatusPill(
+                    text: "🎮 \(name)"
+                        + (gamepad.batteryText.map { " · \($0)" }
+                           ?? ""),
+                    color: .cyan)
+            }
+            if let name = gamepad.unsupportedName {
+                Text("🎮 \(name): нет extended-профиля — "
+                     + "подключите пару Joy-Con или другой геймпад")
+                    .font(.footnote).foregroundStyle(.orange)
+                    .multilineTextAlignment(.center)
             }
             Button(gamepadMode ? "Выключить сенсорный геймпад" : "🎮 Сенсорный геймпад") {
                 withAnimation(.spring(response: 0.45,

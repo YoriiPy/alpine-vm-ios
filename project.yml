@@ -114,6 +114,13 @@ targets:
         NSPhotoLibraryAddUsageDescription: "Сохранение скриншотов экрана Linux в Фото"
         NSLocalNetworkUsageDescription: "Linux в госте ходит в локальную сеть через NAT"
         NSBluetoothAlwaysUsageDescription: "Подключение геймпада к Linux"
+        # Without these GameController discovery is not
+        # guaranteed: Apple requires declaring supported
+        # profiles for controllers to appear at all.
+        GCSupportsControllerUserInteraction: true
+        GCSupportedGameControllers:
+          - ProfileName: ExtendedGamepad
+            SupportsHaptics: true
         LSSupportsOpeningDocumentsInPlace: true
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"

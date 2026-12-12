@@ -5,6 +5,10 @@ struct SettingsView: View {
     @EnvironmentObject var vm: VMController
     /// Simple screen by default; this opens the hood.
     @AppStorage("advancedUI") private var advancedUI = false
+    @AppStorage(GamepadMonitor.deadZoneKey)
+    private var padDeadZone = Double(GamepadMonitor.defaultDeadZone)
+    @AppStorage("padAutoHideTouch")
+    private var padAutoHideTouch = true
     @AppStorage(ShopiAutoReport.enabledKey)
     private var autoReport = false
     @AppStorage(ShopiAutoReport.endpointKey)
@@ -693,6 +697,17 @@ struct SettingsView: View {
                 Text(skinStatus).font(.footnote)
                     .foregroundStyle(.secondary)
             }
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Мёртвая зона стиков Bluetooth-геймпада: "
+                     + "\(Int((padDeadZone * 100).rounded()))%")
+                Slider(value: $padDeadZone, in: 0...0.4, step: 0.01)
+                Text("Радиальная, с гистерезисом секторов. "
+                     + "Дрейфует стик — поднимите; тугой — опустите. "
+                     + "Применяется сразу, без переподключения.")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+            Toggle("Скрывать сенсорный геймпад при подключении "
+                   + "физического", isOn: $padAutoHideTouch)
             Text("Свой скин выбирается в Quick Menu на экране Linux. "
                      + "Раскладка правится перетаскиванием; файл скина — JSON.")
                 .font(.footnote).foregroundStyle(.secondary)
