@@ -432,6 +432,15 @@ def contract_results(texts):
         and '"could not open",' not in cd
         and "AI tester" in texts.get(".github/workflows/build-ipa.yml", ""),
         "tunnel gap reset, stamp-only JIT, decider stable, stderr classify, AI tester in CI")
+    add("error-status-reason",
+        "errorStatusText" in texts.get(
+            "LinovaVM/Views/ContentView.swift", "")
+        and texts.get(
+            "LinovaVM/Views/ContentView.swift", "").count(
+                "return errorStatusText") >= 2
+        and 'return "Ошибка"' not in texts.get(
+            "LinovaVM/Views/ContentView.swift", ""),
+        "error status shows capped human reason in both bars, never bare Ошибка")
     add("compat-memory-observer-once",
         "guard memoryPressureSource == nil" in vm
         and "memoryPaused" in vm,
@@ -809,6 +818,10 @@ def mutant_results(texts):
          "LinovaVM/Services/LaunchDecider.swift",
          "wait-tunnel-fresh", "waitFreshGone",
          "audit-1.5.40-gates"),
+        ("error status reason removed",
+         "LinovaVM/Views/ContentView.swift",
+         "errorStatusText", "errorStatusGone",
+         "error-status-reason"),
         ("ai survival plan removed",
          "LinovaVM/Services/LocalAssistant.swift",
          "survivalMode", "survivalRemoved",

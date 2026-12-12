@@ -136,13 +136,34 @@ VStack(spacing: 0) {
     // main button, four tiles. No JIT/TCI/CPU/RAM, no
     // terminal, no shell commands — all under the hood.
 
+    /// Error status with the human reason, not a bare
+    /// "Ошибка": first line of lastError, capped with an
+    /// ellipsis so the status bar never wraps or pushes
+    /// the tunnel pill off screen. Full detail stays in
+    /// the error overlay / CrashDoctor report. No
+    /// tautology when the reason itself starts with
+    /// "Ошибка".
+    private var errorStatusText: String {
+        let firstLine = vm.lastError
+            .split(separator: "\n", maxSplits: 1)
+            .first.map(String.init) ?? ""
+        let reason = firstLine.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        guard !reason.isEmpty else { return "Ошибка запуска" }
+        let capped = reason.count > 48
+            ? String(reason.prefix(47)) + "…"
+            : reason
+        return capped.hasPrefix("Ошибка")
+            ? capped : "Ошибка · \(capped)"
+    }
+
     private var simpleStatusText: String {
         let pct: Int = min(100, max(0, Int(
             (vm.state == .downloading
              ? vm.downloadProgress : vm.bootProgress) * 100)))
         switch vm.state {
         case .stopped: return "Готово к работе"
-        case .error: return "Ошибка"
+        case .error: return errorStatusText
         case .waitingJIT: return "Почти готово"
         case .downloading: return "Скачивание · \(pct)%"
         case .booting: return "Запуск Linux · \(pct)%"
@@ -167,6 +188,8 @@ VStack(spacing: 0) {
             Text(simpleStatusText)
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(.primary)
+                .lineLimit(1)
+                .truncationMode(.tail)
                 .contentTransition(.numericText())
             Spacer()
             StatusPill(text: vm.tunnelLive.hasPrefix(LaunchConstants.tunnelPrefix)
@@ -341,7 +364,7 @@ VStack(spacing: 0) {
              ? vm.downloadProgress : vm.bootProgress) * 100)))
         switch vm.state {
         case .stopped: return "Остановлена"
-        case .error: return "Ошибка"
+        case .error: return errorStatusText
         case .waitingJIT: return "Ожидание JIT · образ готов"
         case .downloading: return "Скачивание образа · \(pct)%"
         case .booting: return "Запуск Linux · \(pct)%"
