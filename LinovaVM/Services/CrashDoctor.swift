@@ -108,7 +108,7 @@ enum CrashDoctor {
                            "accel=\(f["accel"] ?? "?")"],
                 evidenceAgainst: splitOff
                     ? ["accel содержит split-wx=off"] : [],
-                mechanism: "TCI не генерирует код, но без split-wx=off QEMU по умолчанию включает splitwx на Darwin: alloc_code_gen_buffer идёт vmremap-путём, где iOS 26 workaround UTM мапит регион RX и без отладчика делает error_fatal (debugger must be attached) — процесс умирает внутри qemu_init при любом конфиге, звуке и лестнице (отчёты 1.5.17–1.5.19). Фикс 1.5.20: accel TCI с split-wx=off, интерпретатору RX не нужен, буфер обычный RW. Остальные кандидаты: dlopen в JIT-образ (ловят dladdr+RTLD_NOW), флаги threaded TCI, устройства гостя."))
+                mechanism: "TCI не генерирует код; splitwx в форке по умолчанию выключен, но при split-wx=on интерпретатор умирает error_fatal в qemu_init. Явный split-wx=off в accel TCI — страховка; JIT наоборот требует split-wx=on для brk-протокола legacy.js (1.5.25). Остальные кандидаты: dlopen в JIT-образ (ловят dladdr+RTLD_NOW), флаги threaded TCI, устройства гостя."))
         }
         let avail = Int(f["availMB"] ?? "")
         let planned = ram + (tb ?? 0) + 192

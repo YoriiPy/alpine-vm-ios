@@ -294,6 +294,17 @@ def contract_results(texts):
     add("qmp-pending", "pendingQMP" in eng
         and "qmp_capabilities" in eng,
         "pause/stop during qemu_init queued, not dropped")
+    add("accel-jit-splitwx", accel.count("split-wx=on") >= 2
+        and "split-wx=off" in accel,
+        "JIT split-wx=on (UTM debugger protocol, brk prepare); TCI off")
+    add("qmp-ack-gating", "handleQMPLine" in eng
+        and '"caps"' in eng and "qmp event" in eng
+        and "qmp error" in eng,
+        "QMP commands flush only after capabilities ack; events/errors journaled")
+    add("qemu-native-devices", "virtio-balloon-pci" in eng
+        and "org.qemu.guest_agent.0" in eng
+        and "werror=enospc" in eng and "ipv6=off" in eng,
+        "balloon + QGA port + block enospc policy + slirp ipv6 off")
     add("engine-thread-stack", "stackSize = 8 << 20" in eng,
         "explicit QEMU thread stack")
     add("gpu-engine-gate", 'engineKind != "gpu"' in eng

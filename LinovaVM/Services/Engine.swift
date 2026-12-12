@@ -553,7 +553,21 @@ final class Engine {
 
     /// Graceful ACPI powerdown via QMP; the guest shuts itself down.
     func stop() {
+        // Alpine virt kernel: ACPI disabled, system_powerdown
+        // alone is a dead letter and stop degraded to quit
+        // after 15 s (unclean FAT/apkovl). Serial console is
+        // a root login shell: poweroff there is the graceful
+        // path today; QGA guest-shutdown replaces it once
+        // qemu-guest-agent is in the guest (SetupScript).
+        send("poweroff\n")
         qmpCommand("system_powerdown")
+    }
+
+    /// QMP balloon: shrink guest RAM to targetMB under host
+    /// memory pressure (floor guards tmpfs-root Alpine).
+    func balloon(targetMB: Int) {
+        let bytes = max(256, targetMB) * 1024 * 1024
+        qmpSend("{\"execute\":\"balloon\",\"arguments\":{\"value\":\(bytes)}}\n")
     }
 
     private(set) static var lastProbeErrno: Int32 = 0
@@ -673,21 +687,17 @@ final class Engine {
             // until TCI boots proven on device (see the
             // normalize caps in start()).
             //
-            // split-wx=off is THE fix for the TCI qemu_init
-            // crash (every attempt, every config, sound off,
-            // ladder or not). Without it QEMU defaults splitwx
-            // ON on Darwin and alloc_code_gen_buffer takes the
-            // vmremap path, where UTM's iOS 26 JIT workaround
-            // maps the region RX and, with no debugger
-            // attached, error_setg(&error_fatal, "debugger
-            // must be attached for jit workaround") — error_fatal
-            // exits the process inside qemu_init. The
-            // interpreter generates no executable code and
-            // needs no RX region at all: split-wx=off makes
-            // alloc_code_gen_buffer take the plain anon RW
-            // path (CONFIG_TCG_INTERPRETER prot is RW), no
-            // debugger, no brk, no TXM. The JIT path keeps
-            // splitwx on: it really executes generated code.
+            // split-wx=off explicit for TCI: fork default is
+            // already off (accel/tcg/tcg-all.c), but with
+            // splitwx=1 the interpreter hits error_fatal
+            // "jit split-wx not supported" in qemu_init.
+            // Interpreter needs no RX region, no debugger,
+            // no brk, no TXM. JIT below is the opposite:
+            // split-wx=on is REQUIRED for the debugger
+            // protocol (UTM sets it when no JIT entitlement):
+            // without it QEMU takes MAP_JIT path and the
+            // brk #0x69 region-prepare (legacy.js) never
+            // runs — dual-protocol hunk was dead code.
             let tb = min(max(config.effectiveTBSizeMB, 8), 32)
             return "tcg,thread=multi,tb-size=\(tb),split-wx=off"
         }
@@ -715,10 +725,10 @@ final class Engine {
                 crashCount: JITManager.qemuInitCrashCount)
             let cap = level >= 2 ? 8 : (level == 1 ? 16 : 32)
             let tb = min(config.effectiveTBSizeMB, cap)
-            return "tcg,thread=single,tb-size=\(tb)"
+            return "tcg,thread=single,tb-size=\(tb),split-wx=on"
         }
         let multi = config.effectiveCores > 1 && JITManager.isAvailable
-        return "tcg,thread=\(multi ? "multi" : "single"),tb-size=\(config.effectiveTBSizeMB)"
+        return "tcg,thread=\(multi ? "multi" : "single"),tb-size=\(config.effectiveTBSizeMB),split-wx=on"
     }
 
     /// Extra virtqueues only pay when vCPUs really run in
@@ -830,7 +840,7 @@ final class Engine {
             // sparse disk file actually sparse on APFS.
             // iothread: block IO off the main loop thread.
             "-object", "iothread,id=io1",
-            "-drive", "file=\(qemuOptionPath(paths.disk.path)),format=raw,if=none,id=disk0,cache=writeback,discard=unmap,detect-zeroes=unmap,aio=threads",
+            "-drive", "file=\(qemuOptionPath(paths.disk.path)),format=raw,if=none,id=disk0,cache=writeback,discard=unmap,detect-zeroes=unmap,aio=threads,werror=enospc,rerror=report",
             "-device", "virtio-blk-pci,drive=disk0,iothread=io1,num-queues=\(virtioQueues(config, mode: mode))",
             "-drive", "file=\(qemuOptionPath(paths.modloop.path)),format=raw,if=none,id=modloop0,readonly=on,cache=unsafe,aio=threads",
             "-device", "virtio-blk-pci,drive=modloop0,iothread=io1,num-queues=\(virtioQueues(config, mode: mode))",
@@ -849,6 +859,26 @@ final class Engine {
             // the host constantly; 1 KB/s is plenty for a desktop.
             a += ["-device", "virtio-rng-pci,max-bytes=1024,period=1000"]
         }
+        if !config.minimalDevices {
+            // QEMU-native layers (docs/QEMU-CORE.md): balloon
+            // returns guest pages under jetsam pressure instead
+            // of only pausing; QGA virtio-serial port is the
+            // guest-agent channel (guest-shutdown/fsfreeze/
+            // set-time/file API) replacing serial-shell hacks.
+            // --disable-guest-agent only cuts host qemu-ga
+            // binary, not this device. Socket lives beside
+            // the (already relocated, sun_path-safe) QMP one.
+            let qga = paths.qmpSocket
+                .deletingLastPathComponent()
+                .appendingPathComponent("lvqga.sock")
+            a += ["-device",
+                  "virtio-balloon-pci,id=balloon0,deflate-on-oom=on,free-page-reporting=on",
+                  "-chardev",
+                  "socket,id=qga0,path=\(qemuOptionPath(qga.path)),server=on,wait=off",
+                  "-device", "virtio-serial-pci,id=virtio-serial0",
+                  "-device",
+                  "virtserialport,chardev=qga0,name=org.qemu.guest_agent.0"]
+        }
         if config.enableNetwork {
             // Wide settings: NAT with or without the SSH forward.
             // No network at all = isolated guest (no netdev device).
@@ -856,11 +886,11 @@ final class Engine {
             // every interface, exposing guest SSH (known
             // gasan/alpine login from SetupScript) to the LAN.
             let netdev = config.sshForwarding
-                ? "user,id=net0,hostfwd=tcp:127.0.0.1:\(config.sshPort)-:22"
-                : "user,id=net0"
+                ? "user,id=net0,ipv6=off,hostname=linovavm,hostfwd=tcp:127.0.0.1:\(config.sshPort)-:22"
+                : "user,id=net0,ipv6=off,hostname=linovavm"
             a += [
                 "-netdev", netdev,
-                "-device", "virtio-net-pci,netdev=net0,romfile=",
+                "-device", "virtio-net-pci,id=nic0,netdev=net0,romfile=",
             ]
         }
         if config.soundEnabled {
@@ -920,24 +950,65 @@ final class Engine {
             return
         }
         qmpFD = fd
-        qmpSendNow("{\"execute\":\"qmp_capabilities\"}\n", fd: fd)
-        qmpLock.lock()
-        qmpReady = true
-        let pending = pendingQMP
-        pendingQMP.removeAll()
-        qmpLock.unlock()
-        for command in pending { qmpSendNow(command, fd: fd) }
-        // Drain greeting/responses so the socket buffer never blocks QEMU.
-        let t = Thread {
+        // QMP handshake: greeting -> qmp_capabilities -> ack,
+        // only then other commands. Pipelining pending
+        // stop/cont/throttle before the ack could get them
+        // rejected silently (fire-and-forget era). Reader
+        // parses line JSON: ack flips qmpReady and flushes
+        // the queue; events/errors go to the journal so
+        // SHUTDOWN/BLOCK_IO_ERROR/GUEST_PANICKED and failed
+        // cpu-throttle/balloon are visible, not drained.
+        qmpSendNow("{\"execute\":\"qmp_capabilities\",\"id\":\"caps\"}\n",
+                   fd: fd)
+        let t = Thread { [weak self] in
             var buf = [UInt8](repeating: 0, count: 4096)
+            var line: [UInt8] = []
             while true {
                 let n = read(fd, &buf, buf.count)
                 if n < 0, errno == EINTR { continue }
                 if n <= 0 { break }
+                for byte in buf[0..<n] {
+                    if byte == 0x0A {
+                        self?.handleQMPLine(
+                            String(decoding: line, as: UTF8.self),
+                            fd: fd)
+                        line.removeAll(keepingCapacity: true)
+                    } else if line.count < 65536 {
+                        line.append(byte)
+                    }
+                }
             }
         }
         t.name = "qmp-reader"
         t.start()
+    }
+
+    private func handleQMPLine(_ line: String, fd: Int32) {
+        guard !line.isEmpty,
+              let data = line.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(
+                with: data) as? [String: Any] else { return }
+        if let event = obj["event"] as? String {
+            Stability.journal("qmp event \(event)")
+            return
+        }
+        if let error = obj["error"] as? [String: Any] {
+            Stability.journal(
+                "qmp error \(error["class"] ?? "?"): \(error["desc"] ?? "?")")
+            return
+        }
+        if (obj["id"] as? String) == "caps", obj["return"] != nil {
+            qmpLock.lock()
+            qmpReady = true
+            let pending = pendingQMP
+            pendingQMP.removeAll()
+            qmpLock.unlock()
+            Stability.journal("qmp ready")
+            qmpSendNow(
+                "{\"execute\":\"query-status\",\"id\":\"status\"}\n",
+                fd: fd)
+            for command in pending { qmpSendNow(command, fd: fd) }
+        }
     }
 
     private func qmpCommand(_ command: String) {

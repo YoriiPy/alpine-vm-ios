@@ -272,6 +272,15 @@ sub(
     '--disable-gnutls --disable-nettle --disable-gcrypt --disable-attr '
     '--disable-curl --disable-libnfs --disable-libssh --disable-rdma '
     '--disable-vhost-user --disable-vhost-kernel --disable-linux-aio '
+    '--enable-tcg --enable-pixman --enable-png --enable-zstd --enable-fdt=internal '
+    '--disable-libusb --disable-gio --disable-dbus-display '
+    '--disable-vmnet --disable-pvg --disable-hv-balloon --disable-replication '
+    '--disable-colo-proxy --disable-spice-protocol --disable-vnc-sasl '
+    '--disable-auth-pam --disable-sndio --disable-pipewire --disable-dsound '
+    '--disable-modules --disable-rust --disable-bochs --disable-cloop '
+    '--disable-dmg --disable-parallels --disable-qcow1 --disable-qed '
+    '--disable-vdi --disable-vhdx --disable-vmdk --disable-vpc '
+    '--disable-bzip2 --disable-lzfse '
     '--disable-linux-io-uring --disable-seccomp --disable-debug-tcg '
     '--enable-strip"',
 )

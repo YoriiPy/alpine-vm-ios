@@ -1500,6 +1500,13 @@ final class VMController: ObservableObject {
             Stability.journalNow(
                 "memory pressure \(event) availMB=\(avail) lc=\(JITManager.isLiveContainer)")
             URLCache.shared.removeAllCachedResponses()
+            if self.state == .running {
+                // Balloon first (QEMU-native): return guest
+                // pages before pausing; floor in Engine.
+                let frac = event.contains(.critical) ? 2 : 4
+                self.engine.balloon(
+                    targetMB: self.config.memoryMB * (frac - 1) / frac)
+            }
             if event.contains(.critical),
                self.state == .running, !self.manualPaused,
                !self.autoPaused {

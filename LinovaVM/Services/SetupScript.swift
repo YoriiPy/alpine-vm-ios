@@ -51,6 +51,8 @@ enum SetupScript {
         "modprobe snd_virtio 2>/dev/null; ls /dev/snd 2>/dev/null; true",
         // SSH for file transfer from the phone/PC.
         "apk add openssh && rc-update add sshd default",
+        // QGA over virtio-serial: guest-shutdown/fsfreeze/set-time/file API instead of serial-shell hacks. Best-effort.
+        "apk add qemu-guest-agent 2>/dev/null; modprobe virtio_console 2>/dev/null; rc-update add qemu-guest-agent default 2>/dev/null; true",
         // ACPI power button: Engine.stop() sends QMP
         // system_powerdown. Simulation showed the Alpine virt
         // kernel has ACPI disabled and acpid crashes, so this is
@@ -109,7 +111,7 @@ enum SetupScript {
         // world): without this the XFCE config above and the
         // user's files vanish on reboot.
         "lbu include /home/gasan",
-        "mkdir -p /etc/local.d && printf '#!/bin/sh\\nmkdir -p /media/modloop\\nmount -t squashfs -o ro /dev/vdb /media/modloop 2>/dev/null\\nln -sfn /media/modloop/modules /lib/modules\\nmodprobe snd_virtio 2>/dev/null\\nmodprobe evdev 2>/dev/null\\n' > /etc/local.d/linovavm.start && chmod +x /etc/local.d/linovavm.start && rc-update add local default",
+        "mkdir -p /etc/local.d && printf '#!/bin/sh\\nmkdir -p /media/modloop\\nmount -t squashfs -o ro /dev/vdb /media/modloop 2>/dev/null\\nln -sfn /media/modloop/modules /lib/modules\\nmodprobe snd_virtio 2>/dev/null\\nmodprobe evdev 2>/dev/null\\nmodprobe virtio_console 2>/dev/null\\nmodprobe virtio_balloon 2>/dev/null\\n' > /etc/local.d/linovavm.start && chmod +x /etc/local.d/linovavm.start && rc-update add local default",
         "grep -q '^ttyAMA0' /etc/inittab || echo 'ttyAMA0::respawn:/bin/login -f root' >> /etc/inittab",
         "mountpoint -q /media/vda1 && LBU_BACKUPDIR=/media/vda1 lbu commit -d || echo 'ОШИБКА: lbu commit пропущен, /media/vda1 не смонтирован'",
         "echo '=== Setup done. Starting LightDM now; after reboot it starts by itself. Login: gasan / alpine ==='",
