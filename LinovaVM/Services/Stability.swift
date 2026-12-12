@@ -252,9 +252,9 @@ enum Stability {
     /// the first qemu_init success (Engine), so a proven engine
     /// returns to the full profile by itself.
     /// - 1: safe mode + no sound, tb-size 16 MB.
-    /// - 2: tb-size 8 MB, RAM <=384 MB, 640x360, no SSH forward
-    ///   (one less slirp listener), no dynamic resolution.
-    /// - 3: RAM <=256 MB, cortex-a72 instead of cpu=max (fewer
+    /// - 2: tb-size 16 MB, RAM <=512 MB, 640x360, no SSH
+    ///   forward (one less slirp listener), no dyn. res.
+    /// - 3: RAM <=384 MB, cortex-a72 instead of cpu=max (fewer
     ///   TCG features to translate), minimal devices (no USB
     ///   xhci/kbd/tablet, no virtio-rng): framebuffer still
     ///   shows over VNC, input is serial-console only — this
@@ -279,6 +279,20 @@ enum Stability {
             c.enableNetwork = false
             return (c, "лестница восстановления, ступень 4/4: минимум без экрана и сети, cortex-a72, до 256 МБ")
         case 2:
+            // Floors raised (1.5.42): 384 MB/256 MB starved
+            // the TCI guest so the first frame came later
+            // than any wait budget — shrinking past the
+            // working set is not a recovery experiment.
+            c.jitCacheOverrideMB = 16
+            c.memoryMB = min(512, c.memoryMB)
+            if c.displayWidth > 640 {
+                c.displayOverrideWidth = 640
+                c.displayOverrideHeight = 360
+            }
+            c.sshForwarding = false
+            c.dynamicResolution = false
+            return (c, "лестница восстановления, ступень 2/3: tb-size 16 МБ, 1 ядро, до 512 МБ, 640×360, без звука и SSH")
+        case 3...:
             c.jitCacheOverrideMB = 8
             c.memoryMB = min(384, c.memoryMB)
             if c.displayWidth > 640 {
@@ -287,19 +301,9 @@ enum Stability {
             }
             c.sshForwarding = false
             c.dynamicResolution = false
-            return (c, "лестница восстановления, ступень 2/3: tb-size 8 МБ, 1 ядро, до 384 МБ, 640×360, без звука и SSH")
-        case 3...:
-            c.jitCacheOverrideMB = 8
-            c.memoryMB = min(256, c.memoryMB)
-            if c.displayWidth > 640 {
-                c.displayOverrideWidth = 640
-                c.displayOverrideHeight = 360
-            }
-            c.sshForwarding = false
-            c.dynamicResolution = false
             c.cpuModelOverride = "cortex-a72"
             c.minimalDevices = true
-            return (c, "лестница восстановления, ступень 3/3: tb-size 8 МБ, 1 ядро cortex-a72, до 256 МБ, минимум устройств (ввод только через серийную консоль)")
+            return (c, "лестница восстановления, ступень 3/3: tb-size 8 МБ, 1 ядро cortex-a72, до 384 МБ, минимум устройств (ввод только через серийную консоль)")
         default:
             c.jitCacheOverrideMB = 16
             return (c, "лестница восстановления, ступень 1/3: tb-size 16 МБ, 1 ядро, без звука")

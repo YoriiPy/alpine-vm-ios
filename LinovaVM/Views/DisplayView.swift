@@ -1072,6 +1072,19 @@ struct LoadingOverlayView: View {
                     .accessibilityLabel(
                         "Отправить Шопи отчёт об ошибке")
                 }
+                if vm.firstFrameTimedOut {
+                    Button {
+                        vm.waitMoreForFirstFrame()
+                    } label: {
+                        Label("Подождать ещё",
+                              systemImage: "hourglass")
+                            .font(.headline)
+                    }
+                    .buttonStyle(
+                        AccentPillButtonStyle(color: .blue))
+                    .accessibilityLabel(
+                        "Подождать первый кадр ещё")
+                }
                 if vm.state == .waitingJIT {
                     JITLightning(on: vm.jitLive)
                         .padding(14)

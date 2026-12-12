@@ -193,6 +193,34 @@ final class VMController: ObservableObject {
     private var dynResDisabled = false
     private var vncWatchdog: Timer?
     private var vncReconnects = 0
+    /// First-frame wait (1.5.40 video: qemu_init passed, 42%
+    /// for 13 reconnect attempts, then the process died and
+    /// recovery shrank the ladder to 1 core/256 MB, making
+    /// the next TCI boot slower still). The wait is adaptive
+    /// and never kills the guest: past the budget the screen
+    /// says the frame has not come and offers «Подождать
+    /// ещё» instead of a silent death spiral.
+    @Published var waitingFirstFrame = false
+    @Published var firstFrameTimedOut = false
+    private var firstFrameBudgetSeconds = 180
+    private var firstFrameDeadline: Date?
+    private var lastSerialAt: Date?
+    private var lastVNCConnectAt = Date.distantPast
+    private var lastVNCWaitLogAt = Date.distantPast
+
+    /// Seconds to wait for the first VNC frame before
+    /// surfacing «кадр не пришёл» (never before killing
+    /// anything — nothing is killed at all). TCI interprets
+    /// every guest instruction: kernel+initramfs+XFCE first
+    /// paint legitimately takes minutes, and a ladder-shrunk
+    /// plan (1 core, small RAM) takes longer, not shorter.
+    static func firstFrameBudget(mode: EngineMode,
+                                 ladder: Int,
+                                 ramMB: Int) -> Int {
+        if ladder >= 3 { return 1200 }
+        if ladder >= 2 || ramMB <= 384 { return 900 }
+        return mode == .tci ? 600 : 180
+    }
     // True fullscreen: guest resolution matched to the device
     // aspect; dynamic resolution pauses so the 16:9 ladder does
     // not fight the fullscreen mode.
@@ -307,6 +335,7 @@ final class VMController: ObservableObject {
         }
         engine.onOutput = { [weak self] text in
             Task { @MainActor in
+                self?.lastSerialAt = Date()
                 self?.noteGuestBootOutput(text)
                 self?.append(text)
             }
@@ -320,6 +349,15 @@ final class VMController: ObservableObject {
                 // 60 lifetime drops (LC background returns)
                 // must not kill reconnect forever.
                 self?.vncReconnects = 0
+                if self?.waitingFirstFrame == true {
+                    let waited = Int(Date().timeIntervalSince(
+                        self?.bootStartedAt ?? Date()))
+                    Stability.journal(
+                        "first vnc frame after \(waited)s")
+                }
+                self?.waitingFirstFrame = false
+                self?.firstFrameTimedOut = false
+                self?.firstFrameDeadline = nil
                 self?.markBootMilestone("screen",
                     "Первый кадр экрана (VNC) получен")
             }
@@ -337,12 +375,27 @@ final class VMController: ObservableObject {
             // Show the reason on screen, not only in console:
             // crash at qemu_init almost always = JIT/TXM gate
             // (no debugger or wrong script) on source engine.
-            let unprovenRunning = stage == "running"
-                && !UserDefaults.standard.bool(
-                    forKey: "lastLaunchProven")
+            let proven = UserDefaults.standard.bool(
+                forKey: "lastLaunchProven")
+            let unprovenRunning = stage.hasPrefix("running")
+                && !proven
+            // Death AFTER the kernel milestone is not a
+            // qemu_init crash: the engine and kernel proved
+            // themselves, the process died later (jetsam /
+            // host kill while waiting for the first frame).
+            // Arming the ladder here shrank the next launch
+            // to 1 core/256 MB and made the TCI first frame
+            // later still — the 1.5.40 death spiral.
+            let kernelProvenDeath = stage == "running-kernel"
+                && !proven
+            if kernelProvenDeath {
+                Stability.journal(
+                    "death after kernel milestone: "
+                    + "ladder not armed")
+            }
             if stage.hasPrefix("qemu_init")
                 || stage.hasPrefix("pre_qemu_init")
-                || unprovenRunning {
+                || (unprovenRunning && !kernelProvenDeath) {
                 // Next start auto-shrinks the engine (tb 16 MB,
                 // 1 core, no sound) instead of repeating the
                 // exact crash; reset on first qemu_init success.
@@ -353,6 +406,8 @@ final class VMController: ObservableObject {
             }
             let reason = stage.hasPrefix("qemu_init")
                 ? JITManager.crashExplanation(stage: stage)
+                : stage.hasPrefix("running")
+                ? "Приложение завершилось после запуска движка."
                 : "Приложение завершилось (\(stage))."
             lastError = reason
             bootStatus = reason
@@ -361,7 +416,7 @@ final class VMController: ObservableObject {
             // above; the detailed low-level analysis (ranked
             // hypotheses + fault-injection simulation) goes
             // to the journal and settings export.
-            if stage == "running", unprovenRunning,
+            if stage.hasPrefix("running"), unprovenRunning,
                let full = UserDefaults.standard.string(
                    forKey: "lastLaunchStage") {
                 CrashDoctor.recordCrash(stage: full)
@@ -391,6 +446,9 @@ final class VMController: ObservableObject {
                 // exits: do not overwrite .error with .stopped or
                 // run auto-snapshot/ghost offers for a VM that
                 // never booted.
+                self?.waitingFirstFrame = false
+                self?.firstFrameTimedOut = false
+                self?.firstFrameDeadline = nil
                 if self?.engineFailed == true {
                     self?.state = .error
                     return
@@ -904,10 +962,30 @@ final class VMController: ObservableObject {
             Stability.journal("guest started mode=\(engineMode.rawValue) profile=\(config.profile.rawValue) gpu=\(plan.config.graphicsMode.rawValue) safe=\(config.safeMode)")
             state = .running
             bootStatus = "Движок запущен, жду первый кадр экрана (VNC)…"
+            if launched.config.enableGraphics {
+                let ladder = Stability.crashLadderLevel(
+                    crashCount: JITManager.qemuInitCrashCount)
+                firstFrameBudgetSeconds = Self.firstFrameBudget(
+                    mode: engineMode, ladder: ladder,
+                    ramMB: launched.config.memoryMB)
+                firstFrameDeadline = Date().addingTimeInterval(
+                    TimeInterval(firstFrameBudgetSeconds))
+                waitingFirstFrame = true
+                firstFrameTimedOut = false
+                lastSerialAt = nil
+                Stability.journal(
+                    "first-frame wait budget="
+                    + "\(firstFrameBudgetSeconds)s "
+                    + "mode=\(engineMode.rawValue) "
+                    + "ladder=\(ladder) "
+                    + "ramMB=\(launched.config.memoryMB) "
+                    + "cores=\(launched.config.effectiveCores)")
+            }
             startVNCWatchdog()
             usage.sessionStarted()
             if plan.config.enableGraphics {
                 applyGovernor()
+                lastVNCConnectAt = Date()
                 vnc.connect(port: engine.selectedVNCPort
                             ?? config.vncPort)
             }
@@ -978,26 +1056,104 @@ final class VMController: ObservableObject {
         }
     }
 
-    /// VNC watchdog: if the display link drops while the guest
-    /// runs, reconnect (bounded, with journal) instead of leaving
-    /// a frozen screen that looks like a hung Linux.
+    /// «Подождать ещё» past the first-frame budget: extend
+    /// the wait by the same adaptive budget and reconnect
+    /// VNC now if the link is down. The guest is never
+    /// stopped by the wait itself.
+    func waitMoreForFirstFrame() {
+        guard state == .running, waitingFirstFrame else { return }
+        firstFrameTimedOut = false
+        firstFrameDeadline = Date().addingTimeInterval(
+            TimeInterval(firstFrameBudgetSeconds))
+        bootStatus = "Жду первый кадр экрана ещё…"
+        Stability.journal(
+            "first-frame wait extended by user +"
+            + "\(firstFrameBudgetSeconds)s")
+        if !vnc.connected {
+            lastVNCConnectAt = Date()
+            vnc.connect(port: engine.selectedVNCPort
+                        ?? config.vncPort)
+        }
+    }
+
+    /// VNC watchdog + first-frame wait. Reconnects are
+    /// spaced (15 s JIT / 30 s TCI-ladder): the old 5 s
+    /// churn disconnected the previous attempt while
+    /// VNCClient was still retrying the TCP connect itself
+    /// (100 x 0.2 s), so a slow TCI guest could be starved
+    /// of a completed handshake by its own watchdog.
+    /// While the first frame is pending there is no attempt
+    /// cap and no kill: past the adaptive budget the screen
+    /// offers «Подождать ещё» (waitMoreForFirstFrame).
     private func startVNCWatchdog() {
         vncWatchdog?.invalidate()
         vncReconnects = 0
         vncWatchdog = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self, self.state == .running,
-                      self.config.enableGraphics, !self.vnc.connected,
-                      self.vncReconnects < 60 else { return }
-                self.vncReconnects += 1
-                let elapsed: Int = Int(Date().timeIntervalSince(self.bootStartedAt ?? Date()))
-                if elapsed > 90 {
-                    self.bootStatus = "Кадра нет \(elapsed) с."
-                } else {
-                    self.bootStatus = "Жду первый кадр экрана (VNC), попытка \(self.vncReconnects)…"
+                      self.launchedConfig?.enableGraphics
+                        ?? self.config.enableGraphics
+                else { return }
+                let now = Date()
+                let elapsed = Int(now.timeIntervalSince(
+                    self.bootStartedAt ?? now))
+                let serialAge = self.lastSerialAt.map {
+                    Int(now.timeIntervalSince($0)) } ?? -1
+                if self.waitingFirstFrame {
+                    if let deadline = self.firstFrameDeadline,
+                       now >= deadline,
+                       !self.firstFrameTimedOut {
+                        self.firstFrameTimedOut = true
+                        self.bootStatus = "Кадр так и не пришёл. "
+                            + "Linux не остановлен — можно "
+                            + "подождать ещё."
+                        Stability.journalNow(
+                            "first frame timeout after "
+                            + "\(elapsed)s budget="
+                            + "\(self.firstFrameBudgetSeconds)s "
+                            + "vncConnected=\(self.vnc.connected) "
+                            + "serialAge=\(serialAge) "
+                            + "stage=\(self.bootStageText) "
+                            + "guest NOT stopped")
+                    } else if !self.firstFrameTimedOut {
+                        let serialNote = serialAge < 0
+                            ? "консоль пока молчит"
+                            : serialAge <= 30
+                            ? "Linux грузится"
+                            : "консоль молчит \(serialAge) с"
+                        self.bootStatus = "Жду первый кадр "
+                            + "экрана… \(elapsed) с · "
+                            + serialNote
+                    }
+                    if now.timeIntervalSince(
+                        self.lastVNCWaitLogAt) >= 30 {
+                        self.lastVNCWaitLogAt = now
+                        Stability.journal(
+                            "vnc wait elapsed=\(elapsed)s "
+                            + "connected=\(self.vnc.connected) "
+                            + "serialAge=\(serialAge) "
+                            + "attempts=\(self.vncReconnects) "
+                            + "stage=\(self.bootStageText)")
+                    }
                 }
-                Stability.journal("vnc reconnect attempt \(self.vncReconnects)")
-                self.vnc.connect(port: self.engine.selectedVNCPort ?? self.config.vncPort)
+                guard !self.vnc.connected,
+                      self.waitingFirstFrame
+                        || self.vncReconnects < 60 else { return }
+                let spacing: TimeInterval =
+                    self.firstFrameBudgetSeconds > 180 ? 30 : 15
+                guard now.timeIntervalSince(
+                    self.lastVNCConnectAt) >= spacing
+                else { return }
+                self.lastVNCConnectAt = now
+                self.vncReconnects += 1
+                Stability.journal(
+                    "vnc reconnect attempt "
+                    + "\(self.vncReconnects) "
+                    + "elapsed=\(elapsed)s "
+                    + "serialAge=\(serialAge)")
+                self.vnc.connect(
+                    port: self.engine.selectedVNCPort
+                        ?? self.config.vncPort)
             }
         }
         // Reconnect timing tolerates coalesced wakeups.
@@ -2268,6 +2424,22 @@ final class VMController: ObservableObject {
                 || state == .booting || state == .running,
               bootMilestoneTotal > 0,
               bootMilestones.insert(id).inserted else { return }
+        if id == "kernel" {
+            // Engine+kernel proved: a later process death is
+            // not a qemu_init crash (recovery must not arm
+            // the ladder), and an already-deep ladder is
+            // capped at step 2 — 256 MB/1 core made the TCI
+            // first frame later, not likelier (1.5.40).
+            UserDefaults.standard.set(
+                "running-kernel", forKey: "vmLaunchStage")
+            if JITManager.qemuInitCrashCount > 2 {
+                UserDefaults.standard.set(
+                    2, forKey: "qemuInitCrashCount")
+                Stability.journal(
+                    "kernel milestone: ladder capped at 2")
+            }
+            UserDefaults.standard.synchronize()
+        }
         if id == "login" {
             UserDefaults.standard.set(0, forKey: "qemuInitCrashCount")
             UserDefaults.standard.removeObject(

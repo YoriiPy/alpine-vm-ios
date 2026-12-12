@@ -210,6 +210,7 @@ def load_texts(root):
         "LinovaVM/Services/LocalAI.swift",
         "LinovaVM/Views/AssistantChatView.swift",
         "LinovaVM/Services/VMReadiness.swift",
+        "LinovaVM/Services/VNCClient.swift",
     ]
     texts = {}
     for rel in rels:
@@ -441,6 +442,34 @@ def contract_results(texts):
         and 'return "Ошибка"' not in texts.get(
             "LinovaVM/Views/ContentView.swift", ""),
         "error status shows capped human reason in both bars, never bare Ошибка")
+    # 1.5.42 first-frame wait (Grok video 1.5.40): adaptive
+    # budget, no kill past it, wait-more button, spaced VNC
+    # reconnects, VNC/serial logs, ladder floors raised and
+    # no ladder spiral after a kernel-proven death.
+    vnc_src = strip_comments(texts.get(
+        "LinovaVM/Services/VNCClient.swift", ""))
+    add("first-frame-wait",
+        "func firstFrameBudget" in vm
+        and "return 1200" in vm and "return 900" in vm
+        and "mode == .tci ? 600 : 180" in vm
+        and "func waitMoreForFirstFrame" in vm
+        and "guest NOT stopped" in vm
+        and "firstFrameBudgetSeconds > 180 ? 30 : 15" in vm
+        and "vnc wait elapsed=" in vm
+        and "serialAge=" in vm
+        and "running-kernel" in vm
+        and "ladder not armed" in vm
+        and "ladder capped at 2" in vm
+        and "min(512, c.memoryMB)" in st
+        and "min(384, c.memoryMB)" in st
+        and "vnc tcp connected" in vnc_src
+        and "vnc handshake ok" in vnc_src
+        and "vnc first frame received" in vnc_src
+        and "waitMoreForFirstFrame" in texts.get(
+            "LinovaVM/Views/DisplayView.swift", "")
+        and "Подождать ещё" in texts.get(
+            "LinovaVM/Views/DisplayView.swift", ""),
+        "adaptive first-frame budget, no kill, wait-more, spaced reconnect, vnc/serial logs, ladder floors, no kernel-death spiral")
     add("compat-memory-observer-once",
         "guard memoryPressureSource == nil" in vm
         and "memoryPaused" in vm,
@@ -826,6 +855,10 @@ def mutant_results(texts):
          "LinovaVM/Services/LocalAssistant.swift",
          "survivalMode", "survivalRemoved",
          "ai-100-assistant-plans"),
+        ("first-frame wait-more removed",
+         "LinovaVM/Services/VMController.swift",
+         "waitMoreForFirstFrame", "waitMoreGone",
+         "first-frame-wait"),
         ("gh recursive sign removed",
          ".github/workflows/build-ipa.yml",
          "Mach-O", "MachX", "ci-packaging-parity"),

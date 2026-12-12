@@ -289,7 +289,14 @@ final class VNCClient: ObservableObject {
         fdLock.lock()
         let socketFD = fd
         fdLock.unlock()
-        guard socketFD >= 0 else { return }
+        guard socketFD >= 0 else {
+            if isCurrent(gen) {
+                Stability.journal(
+                    "vnc tcp connect exhausted port=\(port)")
+            }
+            return
+        }
+        Stability.journal("vnc tcp connected port=\(port)")
         sendQueue.async { [weak self] in
             guard let self else { return }
             let bytes = Array(text.utf8.prefix(Self.clipboardCap))
@@ -383,6 +390,9 @@ final class VNCClient: ObservableObject {
             finish(socketFD, generation: gen)
             return
         }
+        Stability.journal(
+            "vnc handshake ok \(width)x\(height) "
+            + "port=\(port), waiting first frame")
         DispatchQueue.main.async { [weak self] in
             if self?.isCurrent(gen) == true { self?.connected = true }
         }
@@ -700,7 +710,10 @@ final class VNCClient: ObservableObject {
         let first = firstFramePending
         firstFramePending = false
         publishLock.unlock()
-        if first { onFirstFrame?() }
+        if first {
+            Stability.journal("vnc first frame received")
+            onFirstFrame?()
+        }
         onFrameReady?()
     }
 
