@@ -18,7 +18,7 @@ import Foundation
 enum SetupScript {
     static let lines: [String] = [
         // Community repo (XFCE lives there) + index.
-        "grep -q community /etc/apk/repositories || echo https://dl-cdn.alpinelinux.org/alpine/v3.21/community >> /etc/apk/repositories",
+        "CH=edge; case $(cat /etc/alpine-release) in *_alpha*|*_beta*|*_rc*) ;; *) CH=v$(cut -d. -f1,2 /etc/alpine-release);; esac; grep -q community /etc/apk/repositories || echo https://dl-cdn.alpinelinux.org/alpine/$CH/community >> /etc/apk/repositories",
         "apk update",
         // Full module set from modloop (/dev/vdb squashfs).
         // Simulation-verified: without /lib/modules -> modloop link,
@@ -35,7 +35,8 @@ enum SetupScript {
         // apk cache + overlay persistence on the data partition.
         "mountpoint -q /media/vda1 && setup-apkcache /media/vda1/cache || echo 'ОШИБКА: /media/vda1 не смонтирован, данные не сохранятся'",
         // Graphical desktop + login manager + dbus.
-        "apk add xfce4 xfce4-terminal lightdm-gtk-greeter dbus elogind polkit-elogind xorg-server xf86-input-libinput mesa-dri-gallium",
+        "apk add xfce4 xfce4-terminal lightdm-gtk-greeter dbus elogind polkit-elogind xorg-server xf86-input-libinput xf86-video-modesetting eudev mesa-dri-gallium font-dejavu",
+        "rc-update add udev sysinit; rc-update add udev-trigger sysinit; rc-update add udev-settle sysinit",
         "rc-update add dbus default",
         "rc-update add elogind default",
         "rc-update add lightdm default",
@@ -58,7 +59,7 @@ enum SetupScript {
         // kernel has ACPI disabled and acpid crashes, so this is
         // best-effort only; VMController falls back to QMP quit
         // after 15 s (SIMULATION.md).
-        "apk add acpid && rc-update add acpid default",
+        "mkdir -p /home/gasan/Inbox && chown gasan:gasan /home/gasan/Inbox; modprobe virtio_rng 2>/dev/null; true",
         // --- Guest tuning: less background work = less code for
         // the JIT to translate and fewer wakeups burning battery.
         // zram: compressed RAM swap. Diskless root is tmpfs, so
@@ -115,7 +116,7 @@ enum SetupScript {
         "grep -q '^ttyAMA0' /etc/inittab || echo 'ttyAMA0::respawn:/bin/login -f root' >> /etc/inittab",
         "mountpoint -q /media/vda1 && LBU_BACKUPDIR=/media/vda1 lbu commit -d || echo 'ОШИБКА: lbu commit пропущен, /media/vda1 не смонтирован'",
         "echo '=== Setup done. Starting LightDM now; after reboot it starts by itself. Login: gasan / alpine ==='",
-        "rc-service zram-init start; rc-service dbus start; rc-service elogind start; rc-service sshd start; rc-service acpid start; rc-service lightdm start",
+        "rc-service zram-init start; rc-service dbus start; rc-service elogind start; rc-service sshd start; rc-service lightdm start",
     ]
 }
 

@@ -59,6 +59,12 @@ final class Engine {
     private(set) var hasRun = false
     private(set) var selectedVNCPort: Int?
     private(set) var selectedSSHPort: Int?
+    /// RAM the guest actually launched with (ladder/TCI/
+    /// fitMemory may shrink below saved config). Balloon
+    /// targets must be computed from this, not config:
+    /// a target above real guest RAM is a QMP error and
+    /// no jetsam protection in shrunk launches.
+    private(set) var launchedMemoryMB: Int?
     private let qmpLock = NSLock()
     private var qmpReady = false
     private var pendingQMP: [String] = []
@@ -72,6 +78,11 @@ final class Engine {
         var serialSocket: URL
         var qmpSocket: URL
         var audioFIFO: URL
+        /// Alpine channel of the active image pack
+        /// (v3.21 / latest-stable / edge). Boot repo must
+        /// match kernel/modloop: pinning v3.21 while the
+        /// pack was edge mixed package worlds.
+        var alpineChannel: String = "v3.21"
     }
 
     enum EngineError: LocalizedError {
@@ -376,6 +387,12 @@ final class Engine {
         try resolveEngine(mode)
         try? FileManager.default.removeItem(at: paths.serialSocket)
         try? FileManager.default.removeItem(at: paths.qmpSocket)
+        // QGA socket too: stale file after a crash made
+        // QEMU bind fail inside qemu_init (serial/QMP were
+        // unlinked, QGA was not).
+        try? FileManager.default.removeItem(
+            at: paths.qmpSocket.deletingLastPathComponent()
+                .appendingPathComponent("lvqga.sock"))
         try FileManager.default.createDirectory(
             at: paths.sharedFolder, withIntermediateDirectories: true)
 
@@ -402,6 +419,7 @@ final class Engine {
                 config.soundEnabled = false
             }
         }
+        launchedMemoryMB = config.memoryMB
         let args = Self.arguments(config: config, paths: paths,
                                   mode: mode)
         running = true
@@ -803,7 +821,7 @@ final class Engine {
         }
         if config.enableNetwork {
             bootargsList += ["ip=dhcp",
-                "alpine_repo=https://dl-cdn.alpinelinux.org/alpine/v3.21/main"]
+                "alpine_repo=https://dl-cdn.alpinelinux.org/alpine/\(paths.alpineChannel)/main"]
         }
         let bootargs = bootargsList.joined(separator: " ")
 
@@ -824,8 +842,9 @@ final class Engine {
             "-cpu", config.cpuModelOverride ?? "max,sve=off,pmu=off",
             // MTTCG: one host thread per vCPU. No icount (it is
             // incompatible with MTTCG and serialises vCPUs), no
-            // one-insn-per-tb. split-wx is left to the UTM fork:
-            // on iOS it is the MAP_JIT W^X mechanism, not a knob.
+            // one-insn-per-tb. split-wx is explicit in
+            // accelArg: on for JIT (brk legacy.js protocol),
+            // off for TCI (interpreter, no RX region).
             "-accel", accelArg(config, mode: mode),
             "-smp", "\(config.effectiveCores)",
             "-m", "\(config.memoryMB)",

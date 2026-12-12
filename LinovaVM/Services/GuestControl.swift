@@ -264,7 +264,7 @@ enum GuestControl {
             }
             let app = shellSafe(word(after: "в госте", in: text))
             guard !app.isEmpty else { return "Что открыть?" }
-            vm.send("DISPLAY=:0 \(app) >/dev/null 2>&1 &")
+            vm.send("runuser -u gasan -- env DISPLAY=:0 XDG_RUNTIME_DIR=/run/user/1000 \(app) >/dev/null 2>&1 &")
             return "Открываю в госте: \(app)."
         }
         return "Не поняла команду гостю. Спроси «все команды»."

@@ -274,7 +274,7 @@ enum GuestFiles {
 
     static func openInGuest(_ entry: Entry, in dir: String,
                             vm: VMController) {
-        vm.send("DISPLAY=:0 xdg-open \(quote(join(dir, entry.name))) "
+        vm.send("runuser -u gasan -- env DISPLAY=:0 XDG_RUNTIME_DIR=/run/user/1000 xdg-open \(quote(join(dir, entry.name))) "
                 + ">/dev/null 2>&1 &")
     }
 }

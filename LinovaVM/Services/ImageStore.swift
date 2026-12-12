@@ -116,9 +116,14 @@ actor ImageStore {
             $0.path.utf8.count < $1.path.utf8.count
         } ?? fm.temporaryDirectory
     }
-    private var pidTag: String {
-        String(ProcessInfo.processInfo.processIdentifier % 100000)
-    }
+    /// Per-instance tag, not pid alone: two LiveContainer
+    /// guests share one host process/pid, and pid-named
+    /// sockets made the second launch unlink the first
+    /// guest's live serial/QMP sockets. 8 hex chars keep
+    /// sun_path short.
+    private let instanceTag =
+        String(UUID().uuidString.prefix(8)).lowercased()
+    private var pidTag: String { instanceTag }
     var serialSocket: URL {
         Self.socketDirectory
             .appendingPathComponent("lv\(pidTag)s.sock")

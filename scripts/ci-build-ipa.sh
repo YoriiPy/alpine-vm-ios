@@ -73,6 +73,12 @@ ACTUAL_KIND="$(cut -d: -f1 Frameworks/.engine-stamp 2>/dev/null || echo "$ENGINE
 if [ "$ACTUAL_KIND" = "source" ] && [ -f Frameworks/qemu-tci-aarch64-softmmu.framework/qemu-tci-aarch64-softmmu ]; then
   ACTUAL_KIND="dual"
 fi
+# Release source builds must be dual: a TCI twin build
+# failure used to cache/ship JIT-only silently (no-JIT
+# launch dead). Fail loudly instead.
+if [ "$ENGINE" = "source" ] && [ "$ACTUAL_KIND" != "dual" ]; then
+  echo "ERROR: source build is not dual (kind=$ACTUAL_KIND); TCI twin missing, refusing JIT-only release" >&2; exit 1
+fi
 echo "$ACTUAL_KIND" > LinovaVM/Resources/engine-kind.txt
 echo "Engine kind stamped: $ACTUAL_KIND"
 

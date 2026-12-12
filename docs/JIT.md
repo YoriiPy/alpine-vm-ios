@@ -24,7 +24,7 @@
   собранный платформой UTM `ios-tci`
   (`--enable-tcg-threaded-interpreter`), переименован в
   `qemu-tci-aarch64-softmmu.framework` и dlopen-ится только
-  для запуска без JIT (RTLD_LOCAL|RTLD_LAZY|RTLD_FIRST +
+  для запуска без JIT (RTLD_LOCAL|RTLD_NOW|RTLD_FIRST +
   dlsym, как UTM QEMULauncher; линковать оба нельзя — одни
   и те же экспорты `qemu_init/qemu_main_loop/qemu_cleanup`).
   TCI не генерирует исполняемый код, поэтому на iOS 26/27
@@ -171,11 +171,11 @@ TCI из UTM SE (план Б), JIT там не включит никакой с�
 
 | Параметр | Значение | Почему | Проверка |
 |---|---|---|---|
-| `thread=multi` (MTTCG) | вкл | Поток на vCPU, ядра гостя реально параллельны на хост-ядрах | `top` в госте, загрузка хоста |
+| `thread` | JIT iOS 26/27: `single` до первого кадра, TCI: `multi` | Поток на vCPU, ядра гостя реально параллельны на хост-ядрах | `top` в госте, загрузка хоста |
 | `tb-size` | 128/256/512 МБ по профилям, тепловой план может урезать | Код-кэш TB: больше = меньше повторных трансляций горячего кода; цена — RAM хоста и давление памяти. Значения по механизму, не замеренный оптимум | Время повторных запусков приложений; бенчмарк на iPhone |
 | `icount` | нет | Детерминированное виртуальное время, несовместимо с MTTCG, сериализует vCPU | — |
 | `one-insn-per-tb` | нет | Одна инструкция на TB — отладочный режим, «slows down emulation a lot» по докам QEMU | — |
-| `split-wx` | не трогаем | На iOS это механизм W^X форка UTM (MAP_JIT + write-protect), а не ручка настройки; форсирование может сломать активацию | Статус JIT на устройстве |
+| `split-wx` | JIT: `on` явно, TCI: `off` явно | Форк UTM default off: без `on` QEMU идёт MAP_JIT-путём и brk #0x69/legacy.js вообще не задействован (корень JIT-вылетов, 1.5.25); TCI RX-регион не нужен и splitwx его убивает error_fatal (1.5.20) | Запуск с JIT и без |
 | `-cpu max,sve=off,pmu=off` | max минус SVE и PMU | `max` — лучшая TCG-эмуляция по докам QEMU. SVE выключен: Alpine/musl-бинарники идут NEON-путями, SVE-состояние огромное и TCG переводит его дорого. PMU выключен: perf-счётчики никто не читает, а прерывания греют | `cat /proc/cpuinfo`, бенчмарк с/без |
 | `-machine virt,gic-version=3,highmem=off,secure=off,virtualization=off` | явно | RAM ≤1,5 ГБ: высокое PCI-окно и его page tables не нужны. TrustZone/EL2 выключены — нет лишних кодовых путей | Загрузка гостя |
 | Платформа сборки `ios`, не `ios-tci` | build-engine.sh | `ios-tci` — интерпретатор для App Store; `ios` сохраняет TCG JIT | Статус JIT в приложении |

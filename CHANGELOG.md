@@ -1,13 +1,14 @@
 # История версий LinovaVM
 
 Нумерация с 2026-12-12: первая версия — **1.0**, дальше по значимым
-изменениям 1.1, 1.2, текущая — **1.5.25**. Старые теги GitHub
+изменениям 1.1, 1.2, текущая — **1.5.26**. Старые теги GitHub
 (v0.1.0…v0.1.8) не переписываются; соответствие — в таблице.
 Номер сборки (build) идёт отдельно и только растёт, чтобы обновление
 поверх старой версии всегда проходило.
 
 | Новая | Что это | Старые теги |
 |---|---|---|
+| **1.5.26** | 🧩 Совместимость всего стека (docs/COMPATIBILITY.md): аудит QEMU/JIT/LiveContainer/Alpine/протоколов; memory-pressure observer один раз вместо пересоздания на каждый тоггл (утечка dispatch sources), пауза по давлению памяти отделена от фоновой (deadlock resume), balloon от запущенной RAM а не сохранённого конфига, QGA-сокет unlink перед стартом, per-instance теги сокетов (два гостя LC делят pid), apk-канал совпадает с активным образом (v3.21/latest-stable/edge, в госте из /etc/alpine-release), доки JIT приведены к коду (RTLD_NOW, split-wx явно); doctor 45/45 контрактов |
 | **1.5.25** | ⚙️ Ядро QEMU под все слои (docs/QEMU-CORE.md): JIT accel split-wx=on — без него brk #0x69/legacy.js вообще не задействован (форк default off, UTM-путь), TCI split-wx=off; QMP ack-гейтинг + события/ошибки в журнал вместо fire-and-forget; virtio-balloon при давлении памяти; QGA virtio-serial порт + qemu-guest-agent в SetupScript; выключение serial poweroff (ACPI мёртв); диск werror=enospc, slirp ipv6=off; configure явные enable/disable балласта |
 | **1.5.24** | 🔬 Исследование LiveContainer/JIT/TXM: причина JIT-вылета QEMU — скрипт legacy.js не выбран (No file selected) или не слушает brk #0x69, P_TRACED/CS_DEBUGGED этого не доказывают; точный порядок LC (Use LiveContainer Bundle ID, private не shared, перепроверка скрипта после обновления IPA), docs/LIVECONTAINER-JIT.md с источниками |
 | **1.5.23** | 🫙 Максимальная адаптация LiveContainer: гостевой бандл через dladdr (Bundle.main в LC — хост: engine-kind/TCI/версия врали), сокеты в самом коротком каталоге с pid-суффиксом и лимитом sun_path 104, кап RAM 1024 в LC независимо от бюджета jetsam + резерв 320, пауза только на background (не inactive) с журналом переходов и background task, resume перепроверяет JIT живьём, давление памяти ставит гостя на паузу, VNC reconnect на выбранный порт со сбросом бюджета, предохранитель JIT после одного скриптового краша, честный статус legacy.js, аудио-прерывания, CI arm64-only + рекурсивная подпись Mach-O, @loader_path rpath близнеца |

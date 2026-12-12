@@ -305,6 +305,20 @@ def contract_results(texts):
         and "org.qemu.guest_agent.0" in eng
         and "werror=enospc" in eng and "ipv6=off" in eng,
         "balloon + QGA port + block enospc policy + slirp ipv6 off")
+    add("compat-memory-observer-once",
+        "guard memoryPressureSource == nil" in vm
+        and "memoryPaused" in vm,
+        "memory observer created once; memory pause separate from background")
+    add("compat-balloon-launched-ram",
+        "launchedMemoryMB" in eng and "launchedMemoryMB" in vm,
+        "balloon target from launched RAM, not saved config")
+    add("compat-alpine-channel",
+        "alpineChannel" in eng and "activePack.channel" in vm
+        and "v3.21/main" not in eng and "v3.21/community" not in cfg,
+        "apk repo channel matches active image pack")
+    add("compat-qga-unlink", "lvqga.sock" in eng
+        and eng.count("removeItem") >= 3,
+        "serial/QMP/QGA sockets unlinked before start")
     add("engine-thread-stack", "stackSize = 8 << 20" in eng,
         "explicit QEMU thread stack")
     add("gpu-engine-gate", 'engineKind != "gpu"' in eng

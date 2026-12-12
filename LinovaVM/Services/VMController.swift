@@ -163,6 +163,11 @@ final class VMController: ObservableObject {
     private var startInProgress = false
     private var engineFailed = false
     private var autoPaused = false
+    /// Memory-pressure pause is its own reason: sharing
+    /// autoPaused with background deadlocked resume
+    /// (foreground critical pause had no path to clear,
+    /// and poisoned the next background pause).
+    private var memoryPaused = false
     private var lastInputAt = Date()
     private var idleTimer: Timer?
     // BOOST dynamic resolution state (Games profile only).
@@ -247,6 +252,7 @@ final class VMController: ObservableObject {
             customProfile = saved
         }
         vnc.clipboardEnabled = config.clipboardSync
+        observeMemoryPressure()
         ShopiAutoReport.flush()
         if let data = UserDefaults.standard.data(forKey: snapshotsKey),
            let saved = try? JSONDecoder().decode([Snapshot].self, from: data) {
@@ -480,7 +486,7 @@ final class VMController: ObservableObject {
             append("\n[JIT выключен, пауза.]\n")
         } else if live, jitPausedForTunnel {
             jitPausedForTunnel = false
-            if !autoPaused, !manualPaused {
+            if !autoPaused, !manualPaused, !memoryPaused {
                 engine.resume()
                 bootStatus = "JIT снова включён — гость продолжил работу."
                 append("\n[JIT включён.]\n")
@@ -751,7 +757,8 @@ final class VMController: ObservableObject {
             sharedFolder: await store.sharedFolder,
             serialSocket: await store.serialSocket,
             qmpSocket: await store.qmpSocket,
-            audioFIFO: await store.audioFIFO)
+            audioFIFO: await store.audioFIFO,
+            alpineChannel: await store.activePack.channel)
         // Thermal launch plan: shrink this launch (never the saved
         // profile) when hot/low-power/no-JIT. Reason is shown.
         var plan = DeviceGovernor.launchPlan(config)
@@ -987,6 +994,8 @@ final class VMController: ObservableObject {
     func resume() {
         guard state == .running else { return }
         manualPaused = false
+        memoryPaused = false
+        autoPaused = false
         // Fuzz-found (tests/user_harness.py): manual resume
         // after the tunnel died must not wake a JIT guest
         // into a dead debugger — QEMU dies on the next brk.
@@ -1000,6 +1009,11 @@ final class VMController: ObservableObject {
         }
         jitPausedForTunnel = false
         engine.resume()
+        // Inflate balloon back: pressure shrink was
+        // permanent until app restart (tmpfs-root OOM risk).
+        if let mb = engine.launchedMemoryMB {
+            engine.balloon(targetMB: mb)
+        }
         append("\n[Продолжаем]\n")
     }
 
@@ -1490,6 +1504,12 @@ final class VMController: ObservableObject {
     /// Warning: journal + drop caches. Critical: pause the
     /// guest (stops new fault-ins) and tell the user.
     private func observeMemoryPressure() {
+        // Once only: config.didSet calls this on every stepper
+        // tick; recreating without cancel leaked resumed
+        // dispatch sources (undefined behaviour) and fired
+        // balloon/pause many times per event. Init calls it
+        // too: didSet never fires during init.
+        guard memoryPressureSource == nil else { return }
         let source = DispatchSource.makeMemoryPressureSource(
             eventMask: [.warning, .critical], queue: .main)
         source.setEventHandler { [weak self] in
@@ -1505,12 +1525,12 @@ final class VMController: ObservableObject {
                 // pages before pausing; floor in Engine.
                 let frac = event.contains(.critical) ? 2 : 4
                 self.engine.balloon(
-                    targetMB: self.config.memoryMB * (frac - 1) / frac)
+                    targetMB: (self.engine.launchedMemoryMB ?? self.config.memoryMB) * (frac - 1) / frac)
             }
             if event.contains(.critical),
                self.state == .running, !self.manualPaused,
-               !self.autoPaused {
-                self.autoPaused = true
+               !self.autoPaused, !self.memoryPaused {
+                self.memoryPaused = true
                 self.engine.pause()
                 self.bootStatus =
                     "Мало памяти — гость на паузе, чтобы не вылететь."

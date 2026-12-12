@@ -559,7 +559,7 @@ enum Preset: String, CaseIterable {
     private var prep: String {
         // apk update re-downloads indexes over slirp and burns JIT
         // cycles; only refresh when community was just added.
-        "grep -q community /etc/apk/repositories || { echo https://dl-cdn.alpinelinux.org/alpine/v3.21/community >> /etc/apk/repositories; apk update; }; "
+        "CH=edge; case $(cat /etc/alpine-release) in *_alpha*|*_beta*|*_rc*) ;; *) CH=v$(cut -d. -f1,2 /etc/alpine-release);; esac; grep -q community /etc/apk/repositories || { echo https://dl-cdn.alpinelinux.org/alpine/$CH/community >> /etc/apk/repositories; apk update; }; "
     }
 
     var command: String {
