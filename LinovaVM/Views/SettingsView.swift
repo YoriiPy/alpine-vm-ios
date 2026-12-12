@@ -50,6 +50,7 @@ struct SettingsView: View {
     @State private var jitStatusText = ""
     @State private var recommendedText = ""
     @State private var padSkins: [PadSkin] = []
+    @State private var padRemap: [String: UInt32] = [:]
     @Environment(\.scenePhase) private var scenePhase
 
     private func presetReceipt(_ r: PresetReceipt) -> String {
@@ -772,6 +773,64 @@ struct SettingsView: View {
             Text("Свой скин выбирается в Quick Menu на экране Linux. "
                      + "Раскладка правится перетаскиванием; файл скина — JSON.")
                 .font(.footnote).foregroundStyle(.secondary)
+            DisclosureGroup("🎮 Кнопки Bluetooth-геймпада") {
+                ForEach(PadButtonRemap.entries) { entry in
+                    HStack {
+                        Text(entry.label)
+                        Spacer()
+                        Menu {
+                            Button("По умолчанию ("
+                                   + PadKeyCatalog.name(
+                                       of: entry.defaultKeysym)
+                                   + ")") {
+                                PadButtonRemap.set(entry.id,
+                                                   keysym: nil)
+                                padRemap = PadButtonRemap.load()
+                            }
+                            ForEach(PadKeyCatalog.groups,
+                                    id: \.name) { group in
+                                Section(group.name) {
+                                    ForEach(group.keys) { key in
+                                        Button(key.name) {
+                                            PadButtonRemap.set(
+                                                entry.id,
+                                                keysym: key.keysym)
+                                            padRemap =
+                                                PadButtonRemap.load()
+                                        }
+                                    }
+                                }
+                            }
+                        } label: {
+                            Text(PadKeyCatalog.name(
+                                of: PadButtonRemap.keysym(
+                                    for: entry.id, in: padRemap))
+                                + (padRemap[entry.id] == nil
+                                   ? "" : " ✎"))
+                        }
+                    }
+                }
+                if !PadButtonRemap.conflicts(in: padRemap)
+                    .isEmpty {
+                    Text("⚠️ Одна клавиша назначена нескольким "
+                         + "кнопкам — работать будут все, "
+                         + "отпускание не залипнет.")
+                        .font(.footnote)
+                        .foregroundStyle(.orange)
+                }
+                if !padRemap.isEmpty {
+                    Button("Сбросить все кнопки",
+                           role: .destructive) {
+                        PadButtonRemap.resetAll()
+                        padRemap = [:]
+                    }
+                }
+                Text("Применяется сразу, без переподключения; "
+                     + "кнопка, удерживаемая в момент смены, "
+                     + "отпустится корректно. R3 — клик мыши / "
+                     + "Super, не переназначается.")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
         }
     }
     private func exportSkin(_ skin: PadSkin) {
@@ -893,6 +952,7 @@ struct SettingsView: View {
         recommendedText = "Рекомендуемый профиль: "
             + rec.profile.rawValue + " — " + rec.reason
         padSkins = PadSkinStore.all
+        padRemap = PadButtonRemap.load()
     }
     private var presetTitle: String {
         pendingPreset.map { "Установить «\($0.rawValue)»?" } ?? ""

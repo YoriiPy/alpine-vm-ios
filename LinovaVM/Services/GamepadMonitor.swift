@@ -65,6 +65,115 @@ enum StickMath {
     }
 }
 
+/// Remappable physical-pad buttons (Delta "press a button"
+/// pattern, here a picker): button id -> guest keysym,
+/// stored as JSON in UserDefaults; only differences from the
+/// defaults are kept. The mapping is read at press time and
+/// the pressed keysym is remembered per pad+button, so a
+/// remap made in Settings while a button is held still
+/// releases exactly what was pressed — no stranded key, no
+/// reconnect needed. R3 is excluded on purpose: it is the
+/// mouse click / Super_L mode switch, not a plain key.
+/// Pure sanitize/conflicts are mirror-tested.
+enum PadButtonRemap {
+    struct Entry: Identifiable {
+        var id: String
+        var label: String
+        var defaultKeysym: UInt32
+    }
+    static let storageKey = "padButtonRemap"
+    static let entries: [Entry] = [
+        Entry(id: "a", label: "A / ✕", defaultKeysym: 0x20),
+        Entry(id: "b", label: "B / ○", defaultKeysym: 0xff1b),
+        Entry(id: "x", label: "X / □", defaultKeysym: 0x78),
+        Entry(id: "y", label: "Y / △", defaultKeysym: 0x79),
+        Entry(id: "lb", label: "LB / L1", defaultKeysym: 0x71),
+        Entry(id: "rb", label: "RB / R1", defaultKeysym: 0x65),
+        Entry(id: "lt", label: "LT / L2", defaultKeysym: 0xffe1),
+        Entry(id: "rt", label: "RT / R2", defaultKeysym: 0xffe3),
+        Entry(id: "l3", label: "L3 (клик левого стика)",
+              defaultKeysym: 0xffe9),
+        Entry(id: "dpadUp", label: "Крестовина ↑",
+              defaultKeysym: 0xff52),
+        Entry(id: "dpadDown", label: "Крестовина ↓",
+              defaultKeysym: 0xff54),
+        Entry(id: "dpadLeft", label: "Крестовина ←",
+              defaultKeysym: 0xff51),
+        Entry(id: "dpadRight", label: "Крестовина →",
+              defaultKeysym: 0xff53),
+        Entry(id: "menu", label: "Menu / Start",
+              defaultKeysym: 0xff0d),
+        Entry(id: "options", label: "Options / Select",
+              defaultKeysym: 0xff09),
+    ]
+    /// Same white list as the skin editor picker (printable
+    /// ASCII, arrows/nav, service, F1-F12, modifiers): a
+    /// hostile or stale stored value can never turn a button
+    /// into a dead or exotic keysym.
+    static func isAllowed(_ keysym: UInt32) -> Bool {
+        if (0x20...0x7e).contains(keysym) { return true }
+        if (0xffbe...0xffc9).contains(keysym) { return true }
+        return [0xff08, 0xff09, 0xff0d, 0xff1b, 0xff50,
+                0xff51, 0xff52, 0xff53, 0xff54, 0xff55,
+                0xff56, 0xff57, 0xffe1, 0xffe3, 0xffe9,
+                0xffeb, 0xffff].contains(keysym)
+    }
+    static func sanitize(_ raw: [String: UInt32])
+        -> [String: UInt32] {
+        var out: [String: UInt32] = [:]
+        for entry in entries {
+            guard let keysym = raw[entry.id],
+                  isAllowed(keysym),
+                  keysym != entry.defaultKeysym else { continue }
+            out[entry.id] = keysym
+        }
+        return out
+    }
+    static func load() -> [String: UInt32] {
+        guard let data = UserDefaults.standard
+                .data(forKey: storageKey),
+              let raw = try? JSONDecoder()
+                .decode([String: UInt32].self, from: data)
+        else { return [:] }
+        return sanitize(raw)
+    }
+    static func keysym(for id: String,
+                       in map: [String: UInt32]? = nil)
+        -> UInt32 {
+        let fallback = entries.first { $0.id == id }?
+            .defaultKeysym ?? 0x20
+        return (map ?? load())[id] ?? fallback
+    }
+    /// nil keysym (or the default) clears the override.
+    static func set(_ id: String, keysym: UInt32?) {
+        var map = load()
+        if let keysym { map[id] = keysym } else { map[id] = nil }
+        save(sanitize(map))
+    }
+    static func resetAll() { save([:]) }
+    private static func save(_ map: [String: UInt32]) {
+        if map.isEmpty {
+            UserDefaults.standard.removeObject(forKey: storageKey)
+        } else if let data = try? JSONEncoder().encode(map) {
+            UserDefaults.standard.set(data, forKey: storageKey)
+        }
+    }
+    /// Keysyms bound to 2+ buttons (legal — refcounting
+    /// handles it — but the user should see it, Delta warns).
+    static func conflicts(in map: [String: UInt32])
+        -> Set<UInt32> {
+        var seen: Set<UInt32> = []
+        var dup: Set<UInt32> = []
+        for entry in entries {
+            let keysym = keysym(for: entry.id, in: map)
+            if !seen.insert(keysym).inserted {
+                dup.insert(keysym)
+            }
+        }
+        return dup
+    }
+}
+
 @MainActor
 final class GamepadMonitor: ObservableObject {
     @Published private(set) var connectedName: String?
@@ -220,6 +329,10 @@ final class GamepadMonitor: ObservableObject {
     /// (mouse button vs Super_L), never strand either.
     private var r3Held: [ObjectIdentifier: Bool] = [:]
     private var mouseButtonPads: Set<ObjectIdentifier> = []
+    /// Keysym actually pressed per "padID-btn-id": the
+    /// remap is read at press time, the release replays
+    /// this value even if Settings changed it mid-hold.
+    private var pressedKeysym: [String: UInt32] = [:]
 
     func start(onKey: @escaping (UInt32, Bool) -> Void,
                onMouseMove: @escaping (Float, Float) -> Void,
@@ -386,28 +499,28 @@ final class GamepadMonitor: ObservableObject {
         // Neon cyan lightbar where the pad has one (DualSense).
         controller.light?.color = GCColor(red: 0, green: 0.9, blue: 1)
         guard let pad = controller.extendedGamepad else { return }
-        bind(id, pad.buttonA, 0x20)        // Space
-        bind(id, pad.buttonB, 0xff1b)      // Escape
-        bind(id, pad.buttonX, 0x78)        // x
-        bind(id, pad.buttonY, 0x79)        // y
-        bind(id, pad.leftShoulder, 0x71)   // q
-        bind(id, pad.rightShoulder, 0x65)  // e
-        bindTrigger(id, pad.leftTrigger, side: "lt",
-                    0xffe1)  // Shift_L
-        bindTrigger(id, pad.rightTrigger, side: "rt",
-                    0xffe3) // Control_L
+        bind(id, pad.buttonA, "a")
+        bind(id, pad.buttonB, "b")
+        bind(id, pad.buttonX, "x")
+        bind(id, pad.buttonY, "y")
+        bind(id, pad.leftShoulder, "lb")
+        bind(id, pad.rightShoulder, "rb")
+        bindTrigger(id, pad.leftTrigger, side: "lt")
+        bindTrigger(id, pad.rightTrigger, side: "rt")
         if let click = pad.leftThumbstickButton {
-            bind(id, click, 0xffe9)  // Alt_L
+            bind(id, click, "l3")
         }
         if let click = pad.rightThumbstickButton {
             bindR3(id, click)
         }
-        bind(id, pad.dpad.up, 0xff52)
-        bind(id, pad.dpad.down, 0xff54)
-        bind(id, pad.dpad.left, 0xff51)
-        bind(id, pad.dpad.right, 0xff53)
-        bind(id, pad.buttonMenu, 0xff0d)   // Return
-        if let options = pad.buttonOptions { bind(id, options, 0xff09) }
+        bind(id, pad.dpad.up, "dpadUp")
+        bind(id, pad.dpad.down, "dpadDown")
+        bind(id, pad.dpad.left, "dpadLeft")
+        bind(id, pad.dpad.right, "dpadRight")
+        bind(id, pad.buttonMenu, "menu")
+        if let options = pad.buttonOptions {
+            bind(id, options, "options")
+        }
         bindStick(id, pad.leftThumbstick, side: "left",
                   up: 0x77, down: 0x73,
                   left: 0x61, right: 0x64) // WASD
@@ -505,15 +618,35 @@ final class GamepadMonitor: ObservableObject {
 
     private func bind(_ id: ObjectIdentifier,
                       _ button: GCControllerButtonInput,
-                      _ keysym: UInt32) {
+                      _ buttonID: String) {
         button.pressedChangedHandler = { [weak self] _, _, pressed in
             DispatchQueue.main.async { [weak self] in
                 MainActor.assumeIsolated {
-                    if pressed { self?.press(id, keysym) }
-                    else { self?.release(id, keysym) }
+                    if pressed {
+                        self?.pressButton(id, buttonID)
+                    } else {
+                        self?.releaseButton(id, buttonID)
+                    }
                 }
             }
         }
+    }
+
+    private func pressButton(_ id: ObjectIdentifier,
+                             _ buttonID: String) {
+        let key = "\(id)-btn-\(buttonID)"
+        guard pressedKeysym[key] == nil else { return }
+        let keysym = PadButtonRemap.keysym(for: buttonID)
+        pressedKeysym[key] = keysym
+        press(id, keysym)
+    }
+
+    private func releaseButton(_ id: ObjectIdentifier,
+                               _ buttonID: String) {
+        let key = "\(id)-btn-\(buttonID)"
+        guard let keysym = pressedKeysym.removeValue(
+            forKey: key) else { return }
+        release(id, keysym)
     }
 
     private func bindStick(_ id: ObjectIdentifier,
@@ -541,8 +674,7 @@ final class GamepadMonitor: ObservableObject {
 
     private func bindTrigger(_ id: ObjectIdentifier,
                              _ button: GCControllerButtonInput,
-                             side: String,
-                             _ keysym: UInt32) {
+                             side: String) {
         let key = "\(id)-\(side)"
         button.valueChangedHandler = { [weak self] _, value, _ in
             guard let self,
@@ -551,8 +683,11 @@ final class GamepadMonitor: ObservableObject {
             else { return }
             DispatchQueue.main.async { [weak self] in
                 MainActor.assumeIsolated {
-                    if pressed { self?.press(id, keysym) }
-                    else { self?.release(id, keysym) }
+                    if pressed {
+                        self?.pressButton(id, side)
+                    } else {
+                        self?.releaseButton(id, side)
+                    }
                 }
             }
         }
@@ -615,6 +750,9 @@ final class GamepadMonitor: ObservableObject {
         if r3Held[id] == true { setMouseButton(id, down: false) }
         r3Held[id] = nil
         let prefix = "\(id)-"
+        pressedKeysym = pressedKeysym.filter {
+            !$0.key.hasPrefix(prefix)
+        }
         stickKeys = stickKeys.filter { !$0.key.hasPrefix(prefix) }
         stickCache.forget(prefix: prefix)
     }

@@ -550,6 +550,19 @@ def contract_results(texts):
         and "onMouseMove" in disp
         and "padButtons" in disp,
         "right stick mouse, R3 click, no stranded drag")
+    # 14c button remap: white-list sanitize, press-time
+    # lookup with remembered keysym (mid-hold remap releases
+    # what was pressed), conflicts surfaced in Settings.
+    sett = strip_comments(texts.get(
+        "LinovaVM/Views/SettingsView.swift", ""))
+    add("gamepad-remap",
+        "PadButtonRemap" in gm
+        and "pressedKeysym" in gm
+        and "pressButton" in gm
+        and "isAllowed" in gm
+        and "PadButtonRemap.entries" in sett
+        and "conflicts" in sett,
+        "remap 15 buttons, paired release, conflict warn")
     # 15 Grok absolute guide (1.5.31): crash sequence
     # history, both-engines + fresh-tunnel rules, action
     # in hypothesis, report first-line action + dladdr,
@@ -709,6 +722,10 @@ def mutant_results(texts):
          "LinovaVM/Services/CrashDoctor.swift",
          "decayedFeedback", "decayRemoved",
          "ai-deep2"),
+        ("pad remap pairing removed",
+         "LinovaVM/Services/GamepadMonitor.swift",
+         "pressedKeysym", "pressedForgotten",
+         "gamepad-remap"),
         ("ai survival plan removed",
          "LinovaVM/Services/LocalAssistant.swift",
          "survivalMode", "survivalRemoved",
