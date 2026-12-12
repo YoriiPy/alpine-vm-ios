@@ -146,7 +146,7 @@ enum JITManager {
     /// download crash: gate saw a debugger, qemu_init died.
     static var diagnosticText: String {
         let v = ProcessInfo.processInfo.operatingSystemVersion
-        return "движок \(engineKind), P_TRACED=\(isDebuggerAttachedNow ? "да" : "нет"), CS_DEBUGGED=\(isDebuggerAttached ? "да" : "нет"), туннель LocalDevVPN=\(tunnelState), LiveContainer=\(isLiveContainer ? "да" : "нет"), iOS \(v.majorVersion).\(v.minorVersion), скрипт приложению не виден (нужен legacy.js)"
+        return "движок \(engineKind), P_TRACED=\(isDebuggerAttachedNow ? "да" : "нет"), CS_DEBUGGED=\(isDebuggerAttached ? "да" : "нет"), туннель LocalDevVPN=\(tunnelState), LiveContainer=\(isLiveContainer ? "да" : "нет"), iOS \(v.majorVersion).\(v.minorVersion), скрипт приложению не виден (legacy.js предпочтителен, universal.js движок теперь тоже понимает)"
     }
 
     /// Precise crash reason from the persisted launch stage,
@@ -168,8 +168,8 @@ enum JITManager {
         if traced == "true" {
             let tunnelHint = tunnel == "none"
                 ? "Туннеля LocalDevVPN в момент старта НЕ было (нет utun) — он был выключен, brk отвечать было некому."
-                : "Туннель был (\(tunnel)), значит вероятнее скрипт: выбран universal.js/нет скрипта вместо legacy.js, либо StikDebug не запустил скрипт."
-            return "Вылет внутри qemu_init, хотя отладчик БЫЛ подключён (\(facts)). \(tunnelHint) Имя скрипта приложению не видно. Следующий запуск сам пойдёт по лестнице восстановления (ступень \(min(3, Int(field("attempt") ?? "1") ?? 1)) из 3: tb-size и устройства урезаются сильнее с каждым вылетом, профиль не трогается). Проверь: другой VPN выключен, LocalDevVPN включён, в LiveContainer для LinovaVM Launch with JIT + legacy.js, затем «Запуск»."
+                : "Туннель был (\(tunnel)): движок говорит legacy brk #0x69 и сам переходит на universal brk #0xf00d, если universal.js отклонил первый, поэтому дело вероятнее не в выборе скрипта, а в том, что скрипт не запустился/не дожил до нажатия «Продолжить» (Silent Audio и Always Run Scripts в StikDebug, скрипт выбран в LiveContainer, Use LiveContainer Bundle ID включён)."
+            return "Вылет внутри qemu_init, хотя отладчик БЫЛ подключён (\(facts)). \(tunnelHint) Имя скрипта приложению не видно. Следующий запуск сам пойдёт по лестнице восстановления (ступень \(min(3, Int(field("attempt") ?? "1") ?? 1)) из 3: tb-size и устройства урезаются сильнее с каждым вылетом, профиль не трогается). Проверь: другой VPN выключен, LocalDevVPN включён, в LiveContainer для LinovaVM Launch with JIT + legacy.js (или universal.js) + Use LiveContainer Bundle ID, в StikDebug Silent Audio и Always Run Scripts, затем сразу «Запуск» без долгой паузы."
         }
         if traced == "false" {
             return "Вылет внутри qemu_init без отладчика (\(facts)): StikDebug отвалился между проверкой JIT и стартом движка. Включи LocalDevVPN + StikDebug (legacy.js) и нажми «Запуск»."

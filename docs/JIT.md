@@ -84,10 +84,15 @@ StikDebug. Точные границы зависят от версии iOS и �
   (`brk #0x69` в `tcg/region.c`, патч UTM «new JIT workaround
   for iOS 26»), а не по universal-протоколу
   (`JIT26PrepareRegion`/`JIT26Detach`, `brk #0xf00d`).
-  Поэтому LinovaVM нужен **`legacy.js`, а не `universal.js`**:
-  universal-скрипт не добавит протокол в движок, который его
-  не говорит. Гайды LiveContainer/StikDebug прямо относят UTM
-  к приложениям на `legacy.js`.
+  Гайды LiveContainer/StikDebug прямо относят UTM
+  к приложениям на `legacy.js`, он предпочтителен. Наш
+  build-engine.sh дополнительно патчит QEMU в двухпротокольный:
+  universal.js чисто отклоняет `brk #0x69` сентинелом
+  `0xE0000069` в x0, движок видит сентинел и повторяет запрос
+  по universal-протоколу (`brk #0xf00d`, x16=1), поэтому
+  работает и `universal.js`. Без этого патча universal.js
+  регион не готовил, QEMU результат не проверял, и первый
+  TB умирал внутри qemu_init при живом отладчике и туннеле.
 - Отдельный файл скрипта пользователю не нужен и в Releases мы
   его не кладём: `legacy.js` уже лежит в StikDebug
   (`On My iPhone → StikDebug → scripts`). Если папки/файла нет —

@@ -70,7 +70,42 @@ if [ ! -d UTM/.git ]; then
   git clone --depth 1 --branch "$UTM_TAG" https://github.com/utmapp/UTM.git UTM
 fi
 cd UTM
-git checkout -- scripts/build_dependencies.sh
+git checkout -- scripts/build_dependencies.sh patches
+
+# Dual-protocol JIT region prepare. UTM's QEMU speaks legacy
+# brk #0x69 (x0=addr, x1=len) and ignores the result, so with
+# StikDebug's universal.js selected the region is never prepared:
+# universal.js cleanly rejects 0x69 by writing sentinel
+# 0xE0000069 into x0 and stepping over, QEMU proceeds, and the
+# first TB execution dies inside qemu_init despite a live
+# debugger + tunnel (P_TRACED/CS_DEBUGGED true on device).
+# Patch the UTM patch file itself, keeping its line count so
+# hunk headers stay valid: after brk #0x69, if x0 is the
+# sentinel, fall through to the universal protocol
+# (brk #0xf00d, x16=1 CMD_PREPARE_REGION, x0=addr, x1=len).
+# legacy.js prepares on 0x69 and leaves x0 != sentinel, so
+# both scripts now work; legacy.js remains preferred.
+python3 - <<'PYEOF'
+import glob, pathlib, re, sys
+# Replace only the brk line (line count preserved, hunk headers
+# stay valid); x0/x1 were set by the two preceding mov lines.
+pat = re.compile(r'(?m)^\+.*brk #0x69.*$')
+repl = ('+         "brk #0x69\\n" "movz x2, #0x69\\n" '
+        '"movk x2, #0xe000, lsl #16\\n" "cmp x0, x2\\n" "b.ne 1f\\n" '
+        '"mov x0, %0\\n" "mov x1, %1\\n" "mov x16, #1\\n" '
+        '"brk #0xf00d\\n" "1:\\n" :: "r" (addr), "r" (len) '
+        ': "x0", "x1", "x2", "x16", "cc", "memory");')
+hits = 0
+for name in glob.glob("patches/qemu-*-utm.patch"):
+    p = pathlib.Path(name)
+    s, n = pat.subn(lambda m: repl, p.read_text(), count=1)
+    if n:
+        p.write_text(s)
+        hits += 1
+        print(f"dual-protocol JIT patch applied to {name}")
+if hits != 1:
+    sys.exit(f"PATCH FAILED: brk #0x69 found in {hits} patch files, expected 1")
+PYEOF
 
 python3 - <<'PYEOF'
 import os, pathlib, re, sys
