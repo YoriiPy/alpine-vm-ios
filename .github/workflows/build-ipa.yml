@@ -31,6 +31,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: AI tester (doctor + harness + quality)
+        run: |
+          python3 tests/doctor.py .
+          python3 tests/user_harness.py
+          python3 tests/quality_tests.py .
+
       - name: Select newest Xcode
         run: |
           ls /Applications | grep -i xcode || true

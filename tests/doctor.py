@@ -424,6 +424,14 @@ def contract_results(texts):
         and "mac=52:54:00:6c:69:6e" in eng
         and "argv devices verified" in texts.get("scripts/ci-build-ipa.sh", ""),
         "extract accel split-wx=off, tb cap, balloon/QGA not in TCI, instance QGA, stable MAC/blk ids, CI device checklist")
+    add("audit-1.5.40-gates",
+        "tunnelLastSeen" in texts.get("LinovaVM/Services/JITManager.swift", "")
+        and 'return "extract"' in texts.get("LinovaVM/Services/JITManager.swift", "")
+        and "wait-tunnel-fresh" in texts.get("LinovaVM/Services/LaunchDecider.swift", "")
+        and "could not open socket" in cd
+        and '"could not open",' not in cd
+        and "AI tester" in texts.get(".github/workflows/build-ipa.yml", ""),
+        "tunnel gap reset, stamp-only JIT, decider stable, stderr classify, AI tester in CI")
     add("compat-memory-observer-once",
         "guard memoryPressureSource == nil" in vm
         and "memoryPaused" in vm,
@@ -793,6 +801,14 @@ def mutant_results(texts):
          'JITManager.engineKind == "extract"',
          'JITManager.engineKind == "extractX"',
          "argv-hardening-1.5.40"),
+        ("tunnel gap reset removed",
+         "LinovaVM/Services/JITManager.swift",
+         "tunnelLastSeen", "tunnelForgotten",
+         "audit-1.5.40-gates"),
+        ("decider stable removed",
+         "LinovaVM/Services/LaunchDecider.swift",
+         "wait-tunnel-fresh", "waitFreshGone",
+         "audit-1.5.40-gates"),
         ("ai survival plan removed",
          "LinovaVM/Services/LocalAssistant.swift",
          "survivalMode", "survivalRemoved",

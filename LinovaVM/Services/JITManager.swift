@@ -67,6 +67,7 @@ enum JITManager {
     private static let tunnelLock = NSLock()
     private static var tunnelIdentity = ""
     private static var tunnelSince: UInt64 = 0
+    private static var tunnelLastSeen: UInt64 = 0
     static var tunnelAgeSeconds: Double {
         _ = tunnelState // refresh identity/clock
         return tunnelAgeLocked
@@ -77,17 +78,26 @@ enum JITManager {
     /// state from the same walk.
     static var tunnelAgeLocked: Double {
         tunnelLock.lock(); defer { tunnelLock.unlock() }
-        guard tunnelIdentity.hasPrefix(LaunchConstants.tunnelPrefix), tunnelSince > 0
+        guard tunnelIdentity.contains("|" + LaunchConstants.tunnelPrefix), tunnelSince > 0
         else { return 0 }
         return Double(DispatchTime.now().uptimeNanoseconds
             &- tunnelSince) / 1_000_000_000
     }
-    private static func noteTunnel(_ state: String) -> String {
+    private static func noteTunnel(_ state: String,
+                                   identity: String? = nil) -> String {
         tunnelLock.lock(); defer { tunnelLock.unlock() }
-        if state != tunnelIdentity {
-            tunnelIdentity = state
-            tunnelSince = DispatchTime.now().uptimeNanoseconds
+        let now = DispatchTime.now().uptimeNanoseconds
+        let id = identity ?? state
+        // Gap in observation (background/frozen app) breaks
+        // continuity: same IP after a swap is a NEW tunnel,
+        // age must restart or freshness gate is theatre.
+        let gap = tunnelLastSeen > 0
+            && now &- tunnelLastSeen > 1_000_000_000
+        if id != tunnelIdentity || gap {
+            tunnelIdentity = id
+            tunnelSince = now
         }
+        tunnelLastSeen = now
         return state
     }
 
@@ -115,7 +125,7 @@ enum JITManager {
             inet_ntop(AF_INET, &sin.sin_addr, &buf,
                       socklen_t(buf.count))
             let ip = String(cString: buf)
-            if ip.hasPrefix(LaunchConstants.tunnelPrefix) { return noteTunnel(ip) }
+            if ip.hasPrefix(LaunchConstants.tunnelPrefix) { return noteTunnel(ip, identity: "\(name)|\(ip)") }
         }
         return noteTunnel(sawUtun ? "other-utun" : "none")
     }
@@ -302,7 +312,9 @@ enum JITManager {
                 if kind != "unknown", !kind.isEmpty { return kind }
             }
         }
-        if tciEngineURL != nil { return "dual" }
+        // Twin alone proves TCI, not JIT: no stamp = fail
+        // closed to TCI-only, never split-wx=on interpreter.
+        if tciEngineURL != nil { return "extract" }
         return "unknown"
     }()
 

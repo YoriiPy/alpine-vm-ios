@@ -455,7 +455,7 @@ enum CrashDoctor {
                 mechanism: "TCI не генерирует код; splitwx в форке по умолчанию выключен, но при split-wx=on интерпретатор умирает error_fatal в qemu_init. Явный split-wx=off в accel TCI — страховка; JIT наоборот требует split-wx=on для brk-протокола legacy.js (1.5.25). Остальные кандидаты: dlopen в JIT-образ (ловят dladdr+RTLD_NOW), флаги threaded TCI, устройства гостя."))
         }
         let avail = Int(f["availMB"] ?? "")
-        let planned = ram + (tb ?? 0) + 192
+        let planned = min(ram, 8192) + min(tb ?? 0, 1024) + 192
         if let avail, avail > 0, planned > avail {
             let pages = min(tb ?? 0, 4096) * 1024 / 16
             hs.append(Hypothesis(
@@ -589,20 +589,23 @@ enum CrashDoctor {
                    "Пришли отчёт со stderr; попробуй безопасный режим.")
         stderrRule("stderrSocket",
                    "stderr QEMU: сокет/порт не открылся",
-                   ["could not open", "failed to bind",
-                    "address already in use", "unix socket"], 84,
+                   ["failed to bind", "address already in use",
+                    "unix socket", "could not open socket"], 84,
                    "Serial/QMP/QGA сокет или VNC/SSH порт не открылся до инициализации гостя. В LiveContainer пути длинные, порты могут быть заняты прошлым процессом.",
                    "Полностью закрой приложение и запусти снова; пришли отчёт, если повторяется.")
         stderrRule("stderrOptionalDevice",
                    "stderr QEMU: опциональное устройство (balloon/QGA/звук)",
-                   ["virtio-balloon", "guest_agent",
-                    "org.qemu.guest_agent", "virtio-sound"], 80,
+                   ["virtio-balloon-pci: failed",
+                    "guest_agent: failed",
+                    "virtio-sound-pci: failed"], 80,
                    "Умерло опциональное устройство, без которого Linux мог бы жить. Такие устройства включаются только после доказанной загрузки именно поэтому.",
                    "Безопасный режим или обновление LinovaVM; пришли отчёт со stderr.")
         stderrRule("stderrMemory",
                    "stderr QEMU: не хватило памяти при инициализации",
                    ["cannot allocate memory", "out of memory",
-                    "failed to allocate"], 86,
+                    "failed to allocate",
+                    "could not allocate dynamic translator buffer",
+                    "cannot set up guest memory", "mmap failed"], 86,
                    "Аллокация QEMU упала внутри qemu_init: RAM гостя + код-кэш + устройства рядом с лимитом jetsam LiveContainer.",
                    "Профиль полегче: меньше RAM и ядер, закрой тяжёлые приложения.")
         if f.isEmpty || f["mode"] == nil {
@@ -631,7 +634,10 @@ enum CrashDoctor {
         for i in hs.indices {
             let adj = feedback?[hs[i].kind]
                 ?? feedbackAdjustment(kind: hs[i].kind)
-            let bounded = min(12, max(-12, adj))
+            // Hard stderr/gate tiers: feedback ±5, never
+            // buries a fatal witness under a weak guess.
+            let cap = hs[i].score >= 88 ? 5 : 12
+            let bounded = min(cap, max(-cap, adj))
             if bounded != 0 {
                 hs[i].score = min(99, max(0, hs[i].score + bounded))
                 hs[i].evidence.append(
