@@ -23,6 +23,13 @@ struct DisplayView: View {
     /// no toolbar/status bar; chrome returns on a top-edge swipe.
     @Binding var fullscreen: Bool
     @AppStorage("mouseMode") private var mouseModeRaw = MouseMode.touch.rawValue
+    /// STEAL (ShadowPlay): Instant Replay rolling buffer.
+    /// Off by default — it is a permanent screen recording
+    /// while on, so the user switches it on knowingly.
+    @StateObject private var replay = InstantReplay()
+    @AppStorage("instantReplayEnabled") private var replayEnabled = false
+    @AppStorage("instantReplaySeconds") private var replaySeconds = 15
+    @Environment(\.scenePhase) private var scenePhase
     @State private var showQuickMenu = false
     @State private var chromeVisible = false
     @State private var chromeHideTask: Task<Void, Never>?
@@ -66,6 +73,21 @@ struct DisplayView: View {
                         .frame(width: 28, height: 28)
                         .position(pos)
                         .allowsHitTesting(false)
+                }
+                if replay.isBuffering {
+                    // Honest recording indicator, always visible
+                    // while the rolling buffer runs.
+                    VStack {
+                        HStack {
+                            Circle().fill(Color.red)
+                                .frame(width: 10, height: 10)
+                            Text("15 с").font(.caption2).foregroundStyle(.white)
+                            Spacer()
+                        }
+                        Spacer()
+                    }
+                    .padding(10)
+                    .allowsHitTesting(false)
                 }
                 if showQuickMenu {
                     quickMenu
@@ -115,6 +137,16 @@ struct DisplayView: View {
             .onChange(of: showQuickMenu) { _, shown in
                 if !shown && fullscreen { showChrome() }
             }
+            // Instant Replay buffer lives only over a live guest
+            // in the foreground; backgrounding empties it and the
+            // next start begins from zero, like ShadowPlay.
+            .onChange(of: replayEnabled) { _, _ in syncReplay() }
+            .onChange(of: vnc.connected) { _, _ in syncReplay() }
+            .onChange(of: scenePhase) { _, _ in syncReplay() }
+            .onChange(of: replay.failureCount) { _, _ in
+                replayEnabled = false
+            }
+            .onAppear { syncReplay() }
         }
     }
 
@@ -289,6 +321,33 @@ struct DisplayView: View {
                 Button("Контраст") { saveScreenshot(filter: "CIPhotoEffectProcess") }
                 Button("Нуар") { saveScreenshot(filter: "CIPhotoEffectNoir") }
             }
+            if replay.isAvailable {
+                if replayEnabled {
+                    Button("🎬 Сохранить клип: последние \(InstantReplay.clampedSeconds(replaySeconds)) с") {
+                        replay.saveClip(seconds: replaySeconds)
+                    }
+                    .disabled(!replay.isBuffering || replay.isExporting)
+                    Menu("Длина клипа: \(InstantReplay.clampedSeconds(replaySeconds)) с") {
+                        ForEach([5, 10, 15], id: \.self) { seconds in
+                            Button("\(seconds) секунд") {
+                                replaySeconds = seconds
+                            }
+                        }
+                    }
+                    Button("Выключить Instant Replay") {
+                        replayEnabled = false
+                    }
+                } else {
+                    Button("🎬 Instant Replay: буфер последних 15 с") {
+                        replayEnabled = true
+                    }
+                }
+                if !replay.statusText.isEmpty {
+                    Text(replay.statusText)
+                        .font(.footnote)
+                        .multilineTextAlignment(.center)
+                }
+            }
             Button("Вставить из буфера") {
                 vnc.sendClipboard()
                 showQuickMenu = false
@@ -326,6 +385,16 @@ struct DisplayView: View {
         }
         .padding(16)
         .liquidGlass(cornerRadius: 24)
+    }
+
+    /// Buffer runs only while the toggle is on, the guest is
+    /// connected and the app is in the foreground.
+    private func syncReplay() {
+        if replayEnabled && vnc.connected && scenePhase == .active {
+            replay.start()
+        } else {
+            replay.stop()
+        }
     }
 
     /// STEAL (camera): photo-mode screenshot with filters,
