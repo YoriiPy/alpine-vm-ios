@@ -81,6 +81,7 @@ definitions:
         if [ "$ACTUAL_KIND" = "source" ] && [ -f Frameworks/qemu-tci-aarch64-softmmu.framework/qemu-tci-aarch64-softmmu ]; then ACTUAL_KIND="dual"; fi
         echo "$ACTUAL_KIND" > LinovaVM/Resources/engine-kind.txt
         echo "Engine kind stamped: $ACTUAL_KIND"
+        echo "$ACTUAL_KIND $(cat scripts/build-engine.sh scripts/build-engine-gpu.sh scripts/fetch-engine.sh | shasum -a 256 | cut -c1-12) ${CM_COMMIT:-local}" > LinovaVM/Resources/engine-build.txt
     - name: Verify engine dependencies
       script: |
         echo "Frameworks present:"
@@ -130,6 +131,8 @@ definitions:
         pathlib.Path("project.yml").write_text(yml)
         print("project.yml dependencies:", present)
         PYEOF
+    - name: Fetch embedded Alpine
+      script: bash scripts/fetch-embedded-alpine.sh
     - name: Generate Xcode project
       script: xcodegen generate
     - name: Build unsigned app

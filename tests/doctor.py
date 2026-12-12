@@ -201,6 +201,7 @@ def load_texts(root):
         "LinovaVM/Services/ImageStore.swift",
         "LinovaVM/Services/GamepadMonitor.swift",
         "LinovaVM/Views/ContentView.swift",
+        "LinovaVM/Services/LaunchDecider.swift",
     ]
     texts = {}
     for rel in rels:
@@ -261,15 +262,43 @@ def contract_results(texts):
         and "level >= 2 ? 8" in accel,
         "JIT TXM: thread=single, ladder tb cap")
 
-    # 3 launch order in VMController.start
+    # 3 launch order: decider verdict (breaker inside) ->
+    # readyStable -> ResourcePlanner pipeline (ladder ->
+    # fitMemory inside planner) -> preflight -> engine.start.
+    # Planner-internal order is its own contract below.
     start = func_body(vm, "func start() async") or ""
-    order = ["jitCircuitBreakerReason", "readyStable",
-             "crashLadderConfig", "fitMemory", "preflight",
-             "engine.start"]
+    order = ["jitCircuitBreakerReason", "LaunchDecider.decide",
+             "readyStable", "ResourcePlanner.launchPlan",
+             "preflight", "engine.start"]
     pos = [start.find(x) for x in order]
     add("launch-order", all(x >= 0 for x in pos)
         and pos == sorted(pos),
         f"order positions={pos} for {order}")
+    decider = strip_comments(texts.get(
+        "LinovaVM/Services/LaunchDecider.swift", ""))
+    add("launch-decider-pure",
+        "static func decide(_ i: Inputs) -> Verdict" in decider
+        and "wait-breaker-pause" in decider
+        and "wait-post-download" in decider
+        and "availableMB < 1500" in decider
+        and "LaunchDecider.decide" in vm
+        and "verdict.journalLine" in vm,
+        "one pure decider, breaker/post-download waits, low-mem warning, journaled verdict")
+    add("tunnel-monitor-snapshot",
+        "struct TunnelSnapshot" in decider
+        and "TunnelMonitor.snapshot()" in decider
+        and "TunnelMonitor.snapshot()" in vm
+        and "tunnelAgeLocked" in jit
+        and "ageSeconds >= 2.5" in decider,
+        "one consistent tunnel+debugger snapshot, freshness stable>=2.5s")
+    planner = func_body(decider, "static func launchPlan") or ""
+    porder = ["DeviceGovernor.launchPlan", "AutoPilot.launchPlan",
+              "safeModeConfig", "crashLadderConfig", "fitMemory"]
+    ppos = [planner.find(x) for x in porder]
+    add("resource-planner-order",
+        all(x >= 0 for x in ppos) and ppos == sorted(ppos)
+        and "ResourcePlanner.launchPlan" in vm,
+        f"planner order positions={ppos} for {porder}")
     add("pre-marker", "pre_qemu_init" in start
         and start.find("pre_qemu_init") < start.find("engine.start"),
         "marker before synchronous engine work")
@@ -499,7 +528,11 @@ def contract_results(texts):
         and "shortMessage" in sr
         and "почему упал" in la
         and "статус туннеля" in la
-        and "tunnelLive" in cv,
+        and "tunnelLive" in cv
+        and "engineBuild" in strip_comments(texts.get(
+            "LinovaVM/Services/JITManager.swift", ""))
+        and "resetCrashState" in strip_comments(texts.get(
+            "LinovaVM/Services/JITManager.swift", "")),
         "history+bothEngines+fresh tunnel, action, pill")
     return out
 
@@ -534,6 +567,13 @@ def mutant_results(texts):
     ]
     out = []
     mutants += [
+        ("breaker pause removed",
+         "LinovaVM/Services/LaunchDecider.swift",
+         "wait-breaker-pause", "tci-auto", "launch-decider-pure"),
+        ("tunnel freshness removed",
+         "LinovaVM/Services/LaunchDecider.swift",
+         "ageSeconds >= 2.5", "ageSeconds >= 0",
+         "tunnel-monitor-snapshot"),
         ("guest bundle removed", "LinovaVM/Services/JITManager.swift",
          "guestBundleURL", "hostBundleURL", "lc-guest-bundle"),
         ("lc memory cap removed", "LinovaVM/Services/Stability.swift",

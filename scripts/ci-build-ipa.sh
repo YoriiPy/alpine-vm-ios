@@ -80,6 +80,7 @@ if [ "$ENGINE" = "source" ] && [ "$ACTUAL_KIND" != "dual" ]; then
   echo "ERROR: source build is not dual (kind=$ACTUAL_KIND); TCI twin missing, refusing JIT-only release" >&2; exit 1
 fi
 echo "$ACTUAL_KIND" > LinovaVM/Resources/engine-kind.txt
+echo "$ACTUAL_KIND $(cat scripts/build-engine.sh scripts/build-engine-gpu.sh scripts/fetch-engine.sh | shasum -a 256 | cut -c1-12) ${CI_COMMIT_SHA:-${GITHUB_SHA:-local}}" > LinovaVM/Resources/engine-build.txt
 echo "Engine kind stamped: $ACTUAL_KIND"
 
 echo "== Verify engine dependencies =="

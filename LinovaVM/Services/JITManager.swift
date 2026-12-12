@@ -69,6 +69,13 @@ enum JITManager {
     private static var tunnelSince: UInt64 = 0
     static var tunnelAgeSeconds: Double {
         _ = tunnelState // refresh identity/clock
+        return tunnelAgeLocked
+    }
+
+    /// Age of the last noted identity, no new interface
+    /// walk: TunnelMonitor.snapshot pairs it with the
+    /// state from the same walk.
+    static var tunnelAgeLocked: Double {
         tunnelLock.lock(); defer { tunnelLock.unlock() }
         guard tunnelIdentity.hasPrefix("10.7."), tunnelSince > 0
         else { return 0 }
@@ -298,6 +305,38 @@ enum JITManager {
         if tciEngineURL != nil { return "dual" }
         return "unknown"
     }()
+
+    /// Engine build id stamped by CI (engine-build.txt:
+    /// kind + script hash + git sha). Two IPAs with the
+    /// same app version must be distinguishable in a
+    /// crash report (Grok guide).
+    static let engineBuild: String = {
+        for base in [guestBundleURL, Bundle.main.bundleURL] {
+            let url = base.appendingPathComponent(
+                "engine-build.txt")
+            if let text = try? String(contentsOf: url,
+                                       encoding: .utf8) {
+                let v = text.trimmingCharacters(
+                    in: .whitespacesAndNewlines)
+                    .replacingOccurrences(of: " ", with: "-")
+                if !v.isEmpty { return String(v.prefix(48)) }
+            }
+        }
+        return "unknown"
+    }()
+
+    /// Manual reset of crash counter/ladder/history.
+    /// Without it a ladder-4 guest that never reaches
+    /// login can never clear itself except reinstall.
+    static func resetCrashState() {
+        let d = UserDefaults.standard
+        for k in ["qemuInitCrashCount", "lastQemuCrashMode",
+                  "lastQemuCrashAt", "lastQemuCrashSignature",
+                  "lastQemuCrashApp", "crashMarkerHistory"] {
+            d.removeObject(forKey: k)
+        }
+        d.synchronize()
+    }
 
     /// One-line facts for the error screen/journal. The script
     /// name (legacy.js vs universal.js) is NOT visible from

@@ -366,6 +366,9 @@ struct SettingsView: View {
             Toggle("Всегда без JIT (TCI, медленно)", isOn: $vm.config.allowNoJITLaunch)
             Text("JIT — быстро. Без JIT — TCI.")
                 .font(.footnote).foregroundStyle(.secondary)
+            Button("Сбросить счётчик вылетов и лестницу") {
+                JITManager.resetCrashState()
+            }
             Button("Экспорт журнала аварий") {
                 shareText = Stability.journalText()
             }
