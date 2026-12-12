@@ -781,7 +781,7 @@ final class Engine {
                 let cut = pending.count - keep
                 guard cut > 0 else { return }
                 self?.onOutput?(String(
-                    decoding: pending[0..<cut], as: UTF8.self))
+                        decoding: pending[0..<cut], as: UTF8.self))
                 pending.removeFirst(cut)
             }
             while true {

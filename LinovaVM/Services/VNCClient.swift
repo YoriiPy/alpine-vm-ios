@@ -785,9 +785,8 @@ final class VNCClient: ObservableObject {
     /// Screenshot without touching the caller's thread: the
     /// framebuffer copy (up to ~16 MB at the size cap) plus
     /// CGImage construction run on a background queue, the
-    /// result lands on main. DisplayView.saveScreenshot still
-    /// calls the synchronous makeImage() + CIFilter render on
-    /// main — switching it to this is a one-line Views change.
+    /// result lands on main. DisplayView.saveScreenshot uses
+    /// this and renders its CIFilter on a background queue.
     func makeImageAsync(_ completion: @escaping (CGImage?) -> Void) {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let image = self?.makeImage()

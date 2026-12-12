@@ -66,7 +66,6 @@ struct MetalDisplayView: UIViewRepresentable {
         private var pipeline: MTLRenderPipelineState?
         private var texture: MTLTexture?
         private var textureSize = (w: 0, h: 0)
-        private var drawnVersion = -1
         private var pendingDraw = false
         private let pendingLock = NSLock()
         func claimPendingDraw() -> Bool {
@@ -85,7 +84,21 @@ struct MetalDisplayView: UIViewRepresentable {
             super.init()
             guard let device else { return }
             queue = device.makeCommandQueue()
-            pipeline = Self.makePipeline(device: device)
+            // Shader compile off the main thread: makeLibrary
+            // (source:) blocks for tens of ms and this init runs
+            // inside makeCoordinator on main, hitching the first
+            // display. Draws before the pipeline lands return
+            // early without consuming dirty regions; the ready
+            // callback schedules the redraw that uploads them.
+            // MTLDevice is thread-safe; assignment hops to main,
+            // where draw() reads it.
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                let compiled = Self.makePipeline(device: device)
+                DispatchQueue.main.async { [weak self] in
+                    self?.pipeline = compiled
+                    self?.view?.setNeedsDisplay()
+                }
+            }
         }
 
         private static func makePipeline(device: MTLDevice) -> MTLRenderPipelineState? {
@@ -122,7 +135,7 @@ struct MetalDisplayView: UIViewRepresentable {
         }
 
         func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
-            drawnVersion = -1   // redraw at the new size
+            view.setNeedsDisplay()   // redraw at the new size
         }
 
         func draw(in view: MTKView) {
@@ -137,23 +150,25 @@ struct MetalDisplayView: UIViewRepresentable {
             // kilobytes into the texture instead of the whole
             // frame, and diagonal changes no longer upload the
             // whole union rect either.
-            // Capture BEFORE upload: reading frameVersion after
-            // could eat a frame published during the upload,
-            // leaving a stale screen until the next frame.
-            let version = vnc.frameVersion
-            if drawnVersion != version {
-                if texture == nil || textureSize.w != vnc.guestWidth
-                    || textureSize.h != vnc.guestHeight {
-                    // Fresh texture: dirty rectangles alone would
-                    // leave the rest uninitialised.
-                    vnc.requestFullUpload()
-                }
-                let uploaded = vnc.withUploadRegions {
-                    pixels, w, h, regions, stride in
-                    upload(device: device, pixels: pixels, w: w, h: h,
-                           regions: regions, stride: stride)
-                }
-                if uploaded { drawnVersion = version }
+            // No drawnVersion gate: frameVersion is written on
+            // the VNC thread and read here unsynchronised, so a
+            // stale read equal to the last drawn version skipped
+            // the upload and stranded a stale frame until the
+            // guest happened to produce another. Draws are
+            // on-demand only, and withUploadRegions is a lock +
+            // dirty check when nothing changed (dirty state is
+            // cleared only on a successful upload), so asking
+            // every draw is cheap and cannot skip a frame.
+            if texture == nil || textureSize.w != vnc.guestWidth
+                || textureSize.h != vnc.guestHeight {
+                // Fresh texture: dirty rectangles alone would
+                // leave the rest uninitialised.
+                vnc.requestFullUpload()
+            }
+            _ = vnc.withUploadRegions {
+                pixels, w, h, regions, stride in
+                upload(device: device, pixels: pixels, w: w, h: h,
+                       regions: regions, stride: stride)
             }
             guard let texture else { return }
 

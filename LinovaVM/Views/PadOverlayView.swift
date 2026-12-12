@@ -2,13 +2,17 @@ import SwiftUI
 import UIKit
 
 /// Renders a PadSkin over the guest screen. Each element owns
-/// its gesture, so multitouch (steer + gas) works. Held keysyms
-/// are reference-counted: a combo, a hold latch and a momentary
-/// button can share Shift, and releasing one must not lift the
-/// key under the others. Disappearing for any reason (skin
-/// switch, disconnect, backgrounding — the parent keys this
-/// view's identity on all three) releases every held keysym:
-/// the guest is a real Linux and must never keep a stuck key.
+/// its touch view, so multitouch (steer + gas) works. Held
+/// keysyms are reference-counted: a combo, a hold latch and a
+/// momentary button can share Shift, and releasing one must
+/// not lift the key under the others. Disappearing for any
+/// reason (skin switch, disconnect, backgrounding — the
+/// parent keys this view's identity on all three) releases
+/// every held keysym, and so does a cancelled touch (system
+/// gesture, notification shade, incoming call): SwiftUI's
+/// DragGesture has no cancellation callback, so a cancelled
+/// press used to strand its key in the guest forever. The
+/// guest is a real Linux and must never keep a stuck key.
 struct PadOverlayView: View {
     let skin: PadSkin
     let vnc: VNCClient
@@ -93,11 +97,15 @@ struct PadOverlayView: View {
         .animation(.spring(response: 0.28, dampingFraction: 0.55),
                    value: isActive)
         .contentShape(Circle())
-            .gesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { _ in fingerDown(element) }
-                    .onEnded { _ in fingerUp(element) }
-            )
+        .overlay {
+            // UIKit touch, not DragGesture: only touchesCancelled
+            // distinguishes a system-cancelled press (release
+            // everything) from a normal lift (release just this
+            // element, other fingers keep holding).
+            PadTouchView(onDown: { fingerDown(element) },
+                         onUp: { fingerUp(element) },
+                         onCancel: { releaseAll() })
+        }
     }
 
     private func fingerDown(_ element: PadElement) {
@@ -200,5 +208,57 @@ struct PadOverlayView: View {
 
     private func haptic() {
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    }
+}
+
+/// One pad button's touch surface. Separate view per element,
+/// so UIKit delivers simultaneous touches on different buttons
+/// independently (steer + gas); a second finger on the same
+/// button is ignored, as with the old DragGesture. Hit area
+/// stays the drawn circle, not the square frame.
+private struct PadTouchView: UIViewRepresentable {
+    var onDown: () -> Void
+    var onUp: () -> Void
+    var onCancel: () -> Void
+
+    final class TouchView: UIView {
+        var onDown: () -> Void = {}
+        var onUp: () -> Void = {}
+        var onCancel: () -> Void = {}
+
+        override func point(inside point: CGPoint,
+                            with event: UIEvent?) -> Bool {
+            let dx = point.x - bounds.midX
+            let dy = point.y - bounds.midY
+            let radius = min(bounds.width, bounds.height) / 2
+            return dx * dx + dy * dy <= radius * radius
+        }
+
+        override func touchesBegan(_ touches: Set<UITouch>,
+                                   with event: UIEvent?) {
+            onDown()
+        }
+
+        override func touchesEnded(_ touches: Set<UITouch>,
+                                   with event: UIEvent?) {
+            onUp()
+        }
+
+        override func touchesCancelled(_ touches: Set<UITouch>,
+                                       with event: UIEvent?) {
+            onCancel()
+        }
+    }
+
+    func makeUIView(context: Context) -> TouchView {
+        let view = TouchView()
+        view.backgroundColor = .clear
+        return view
+    }
+
+    func updateUIView(_ view: TouchView, context: Context) {
+        view.onDown = onDown
+        view.onUp = onUp
+        view.onCancel = onCancel
     }
 }

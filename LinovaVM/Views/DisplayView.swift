@@ -178,7 +178,14 @@ struct DisplayView: View {
     private final class ScrollBox { var lastY: CGFloat = 0; var carry: CGFloat = 0 }
     @State private var scrollBox = ScrollBox()
     private var mouseMode: MouseMode { MouseMode(rawValue: mouseModeRaw) ?? .touch }
-    @State private var keyboardText = ""
+    /// Sentinel seeded in the hidden keyboard field: on an
+    /// empty field iOS backspace deletes nothing and fires no
+    /// onChange, so the guest never saw it. A zero-width space
+    /// is always there to delete; each deletion is forwarded
+    /// as BackSpace and the sentinel is re-seeded. It is never
+    /// sent to the guest (the diff below excludes it).
+    private static let keyboardSentinel = "\u{200B}"
+    @State private var keyboardText = DisplayView.keyboardSentinel
     @State private var suppressKeyboardChange = false
     @FocusState private var keyboardFocused: Bool
 
@@ -429,9 +436,28 @@ struct DisplayView: View {
                 suppressKeyboardChange = false
                 return
             }
-            if new.count > old.count {
-                let typed = String(new.dropFirst(old.count))
-                if (ctrlSticky || altSticky), typed.count == 1,
+            // Diff by common prefix: covers append, backspace
+            // (incl. deleting the sentinel itself), multi-char
+            // deletion and autocorrect-style replacement alike.
+            let oldChars = Array(old), newChars = Array(new)
+            var prefix = 0
+            while prefix < min(oldChars.count, newChars.count),
+                  oldChars[prefix] == newChars[prefix] { prefix += 1 }
+            let typed = String(newChars.dropFirst(prefix))
+            // The sentinel is not a guest character: a bulk
+            // deletion that removes it along with typed text
+            // must not over-delete. Only a lone backspace on
+            // the sentinel alone counts as one BackSpace.
+            let deleted = prefix > 0 ? oldChars.count - prefix
+                : (oldChars.count == 1 && typed.isEmpty
+                   ? 1 : oldChars.count - 1)
+            for _ in 0..<deleted {
+                vnc.key(0xff08, down: true)   // BackSpace
+                vnc.key(0xff08, down: false)
+            }
+            if !typed.isEmpty {
+                if deleted == 0, (ctrlSticky || altSticky),
+                   typed.count == 1,
                    let ch = typed.unicodeScalars.first {
                     if ctrlSticky { vnc.key(0xffe3, down: true) }
                     if altSticky { vnc.key(0xffe9, down: true) }
@@ -443,13 +469,12 @@ struct DisplayView: View {
                 } else {
                     vnc.typeText(typed)
                 }
-            } else if new.count < old.count {
-                vnc.key(0xff08, down: true)   // BackSpace
-                vnc.key(0xff08, down: false)
             }
-            if new.count > 64 {
+            if new.count > 64 || !new.hasPrefix(Self.keyboardSentinel) {
+                // Cap growth; re-seed the sentinel after it was
+                // deleted so the next backspace also registers.
                 suppressKeyboardChange = true
-                keyboardText = ""
+                keyboardText = Self.keyboardSentinel
             }
         }
         .onSubmit {
@@ -622,20 +647,31 @@ struct DisplayView: View {
     /// iPhone Camera-style. CoreImage on the VNC frame, saved
     /// straight to Photos.
     private func saveScreenshot(filter name: String?) {
-        defer { showQuickMenu = false }
-        guard let image = vnc.makeImage() else { return }
-        guard let name,
-              let filter = CIFilter(name: name) else {
-            UIImageWriteToSavedPhotosAlbum(UIImage(cgImage: image), nil, nil, nil)
-            return
-        }
-        filter.setValue(CIImage(cgImage: image), forKey: kCIInputImageKey)
-        let context = CIContext()
-        if let output = filter.outputImage,
-           let filtered = context.createCGImage(output, from: output.extent) {
-            UIImageWriteToSavedPhotosAlbum(UIImage(cgImage: filtered), nil, nil, nil)
-        } else {
-            UIImageWriteToSavedPhotosAlbum(UIImage(cgImage: image), nil, nil, nil)
+        showQuickMenu = false
+        // Capture and filter render off main (framebuffer copy
+        // + CIFilter used to stall the UI); only the Photos
+        // save hops back. Completion lands on main.
+        vnc.makeImageAsync { image in
+            guard let image else { return }
+            guard let name else {
+                UIImageWriteToSavedPhotosAlbum(UIImage(cgImage: image), nil, nil, nil)
+                return
+            }
+            DispatchQueue.global(qos: .userInitiated).async {
+                var filtered: CGImage?
+                if let filter = CIFilter(name: name) {
+                    filter.setValue(CIImage(cgImage: image),
+                                    forKey: kCIInputImageKey)
+                    if let output = filter.outputImage {
+                        filtered = CIContext().createCGImage(
+                            output, from: output.extent)
+                    }
+                }
+                DispatchQueue.main.async {
+                    UIImageWriteToSavedPhotosAlbum(
+                        UIImage(cgImage: filtered ?? image), nil, nil, nil)
+                }
+            }
         }
     }
 

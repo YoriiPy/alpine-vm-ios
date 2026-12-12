@@ -212,6 +212,11 @@ final class GamepadMonitor: ObservableObject {
     }
 
     private func press(_ id: ObjectIdentifier, _ keysym: UInt32) {
+        // A button handler can fire after its pad's disconnect
+        // was already enqueued (applyStick guards this; the
+        // button path did not): pressing then would strand the
+        // key, since detach already ran and will not run again.
+        guard padNames[id] != nil else { return }
         var mine = heldByPad[id] ?? [:]
         mine[keysym] = (mine[keysym] ?? 0) + 1
         heldByPad[id] = mine
