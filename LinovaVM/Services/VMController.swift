@@ -941,6 +941,14 @@ final class VMController: ObservableObject {
         }
     }
 
+    /// 📱 Phone-native XFCE profile on an existing install:
+    /// big fonts/DPI/icons, finger panel, one workspace.
+    func applyPhoneProfile() {
+        guard state == .running else { return }
+        append("\n[Телефонный режим XFCE.]\n")
+        for line in SetupScript.phoneProfileLines { send(line) }
+    }
+
     func send(_ line: String) {
         // Terminal input while stopped used to be echoed and
         // counted as a command although nothing reached a guest.

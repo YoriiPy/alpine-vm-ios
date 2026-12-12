@@ -33,6 +33,95 @@ struct DragIndicatorView: View {
     }
 }
 
+/// Pinch zoom state isolated like the drag indicator: only
+/// the screen wrapper observes it, pinch samples do not
+/// rebuild chrome/key row. Scale 1 = whole guest visible.
+@MainActor
+final class ZoomModel: ObservableObject {
+    @Published var scale: CGFloat = 1
+    @Published var offset: CGSize = .zero
+    var baseScale: CGFloat = 1
+    var baseOffset: CGSize = .zero
+    func reset() { scale = 1; offset = .zero; baseScale = 1; baseOffset = .zero }
+}
+
+private struct ZoomedScreen<Content: View>: View {
+    @ObservedObject var zoom: ZoomModel
+    @ViewBuilder var content: Content
+    var body: some View {
+        content.scaleEffect(zoom.scale).offset(zoom.offset)
+    }
+}
+
+/// Phone gestures SwiftUI cannot express: pinch zoom and
+/// two-finger scroll/pan. Recognizers attach to the superview
+/// and never cancel touches, so the one-finger drag/click
+/// path is untouched. The overlay itself is hit-test blind.
+private struct PhoneGestures: UIViewRepresentable {
+    var onPinch: (CGFloat, CGPoint, UIGestureRecognizer.State) -> Void
+    var onTwoFingerPan: (CGPoint, CGPoint, UIGestureRecognizer.State) -> Void
+
+    final class HostView: UIView {
+        var pinch: UIPinchGestureRecognizer?
+        var pan: UIPanGestureRecognizer?
+        override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? { nil }
+        override func didMoveToSuperview() {
+            super.didMoveToSuperview()
+            guard let sup = superview, pinch == nil else { return }
+            // Coordinator is reached through the recognizers'
+            // target set in makeUIView via associated closure box.
+            if let box = objc_getAssociatedObject(self, &HostView.boxKey) as? Box {
+                let p = UIPinchGestureRecognizer(target: box, action: #selector(Box.handlePinch(_:)))
+                p.cancelsTouchesInView = false
+                p.delegate = box
+                sup.addGestureRecognizer(p); pinch = p
+                let t = UIPanGestureRecognizer(target: box, action: #selector(Box.handlePan(_:)))
+                t.minimumNumberOfTouches = 2
+                t.maximumNumberOfTouches = 2
+                t.cancelsTouchesInView = false
+                t.delegate = box
+                sup.addGestureRecognizer(t); pan = t
+            }
+        }
+        override func willMove(toSuperview newSuperview: UIView?) {
+            if newSuperview == nil {
+                if let pinch { superview?.removeGestureRecognizer(pinch) }
+                if let pan { superview?.removeGestureRecognizer(pan) }
+                pinch = nil; pan = nil
+            }
+            super.willMove(toSuperview: newSuperview)
+        }
+        static var boxKey: UInt8 = 0
+    }
+
+    final class Box: NSObject, UIGestureRecognizerDelegate {
+        var onPinch: (CGFloat, CGPoint, UIGestureRecognizer.State) -> Void = { _, _, _ in }
+        var onTwoFingerPan: (CGPoint, CGPoint, UIGestureRecognizer.State) -> Void = { _, _, _ in }
+        @objc func handlePinch(_ g: UIPinchGestureRecognizer) {
+            onPinch(g.scale, g.location(in: g.view), g.state)
+        }
+        @objc func handlePan(_ g: UIPanGestureRecognizer) {
+            onTwoFingerPan(g.translation(in: g.view),
+                           g.location(in: g.view), g.state)
+        }
+        func gestureRecognizer(_ g: UIGestureRecognizer,
+                               shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool { true }
+    }
+
+    func makeUIView(context: Context) -> HostView {
+        let v = HostView()
+        v.backgroundColor = .clear
+        objc_setAssociatedObject(v, &HostView.boxKey, context.coordinator,
+                                 .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+        return v
+    }
+    func updateUIView(_ v: HostView, context: Context) {
+        context.coordinator.onPinch = onPinch
+        context.coordinator.onTwoFingerPan = onTwoFingerPan
+    }
+    func makeCoordinator() -> Box { Box() }
+}
+
 struct DisplayView: View {
     /// Plain reference, NOT @EnvironmentObject/@ObservedObject:
     /// observing the whole VMController redrew the display on every
@@ -81,6 +170,13 @@ struct DisplayView: View {
     }
     @State private var pointer = PointerBox()
     @StateObject private var dragIndicator = DragIndicatorModel()
+    @StateObject private var zoom = ZoomModel()
+    /// Sticky modifiers for the phone keyboard: tap Ctrl/Alt,
+    /// then a letter — like a real keyboard, no chord needed.
+    @State private var ctrlSticky = false
+    @State private var altSticky = false
+    private final class ScrollBox { var lastY: CGFloat = 0; var carry: CGFloat = 0 }
+    @State private var scrollBox = ScrollBox()
     private var mouseMode: MouseMode { MouseMode(rawValue: mouseModeRaw) ?? .touch }
     @State private var keyboardText = ""
     @State private var suppressKeyboardChange = false
@@ -109,6 +205,22 @@ struct DisplayView: View {
                 focusExit
                 keyboardField
                 DragIndicatorView(model: dragIndicator)
+                if vnc.connected {
+                    PhoneGestures(
+                        onPinch: { scale, _, state in
+                            if state == .began {
+                                zoom.baseScale = zoom.scale
+                                zoom.baseOffset = zoom.offset
+                            }
+                            zoom.scale = min(max(zoom.baseScale * scale, 1), 3.5)
+                            if zoom.scale <= 1.01 { zoom.offset = .zero }
+                        },
+                        onTwoFingerPan: { translation, location, state in
+                            handleTwoFingerPan(translation, location, state, in: geo.size)
+                        })
+                        .frame(width: geo.size.width, height: geo.size.height)
+                        .allowsHitTesting(false)
+                }
                 if replay.isBuffering {
                     // Honest recording indicator, always visible
                     // while the rolling buffer runs.
@@ -215,11 +327,23 @@ struct DisplayView: View {
     if vnc.connected {
         // Metal presentation: GPU scaling, no CGImage
         // copy and no SwiftUI redraw per frame.
-        MetalDisplayView(vnc: vnc,
-                         integerScaling: vm.config.integerScaling && !fullscreen,
-                         fillScreen: fullscreen)
+        ZoomedScreen(zoom: zoom) {
+            MetalDisplayView(vnc: vnc,
+                             integerScaling: vm.config.integerScaling && !fullscreen,
+                             fillScreen: fullscreen)
+                .frame(width: geo.size.width, height: geo.size.height)
+        }
             .frame(width: geo.size.width, height: geo.size.height)
+            .clipped()
             .gesture(dragGesture(in: geo.size))
+            .onTapGesture(count: 2) {
+                // Double tap: zoom to 2x like a phone photo,
+                // double tap again back to the whole desktop.
+                withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
+                    if zoom.scale > 1.05 { zoom.reset() }
+                    else { zoom.scale = 2 }
+                }
+            }
             .onTapGesture { keyboardFocused = true }
     } else {
         LoadingOverlayView(vm: vm, console: vm.consoleStore)
@@ -306,7 +430,19 @@ struct DisplayView: View {
                 return
             }
             if new.count > old.count {
-                vnc.typeText(String(new.dropFirst(old.count)))
+                let typed = String(new.dropFirst(old.count))
+                if (ctrlSticky || altSticky), typed.count == 1,
+                   let ch = typed.unicodeScalars.first {
+                    if ctrlSticky { vnc.key(0xffe3, down: true) }
+                    if altSticky { vnc.key(0xffe9, down: true) }
+                    vnc.key(ch.value, down: true)
+                    vnc.key(ch.value, down: false)
+                    if altSticky { vnc.key(0xffe9, down: false) }
+                    if ctrlSticky { vnc.key(0xffe3, down: false) }
+                    ctrlSticky = false; altSticky = false
+                } else {
+                    vnc.typeText(typed)
+                }
             } else if new.count < old.count {
                 vnc.key(0xff08, down: true)   // BackSpace
                 vnc.key(0xff08, down: false)
@@ -422,6 +558,12 @@ struct DisplayView: View {
                 keyboardFocused.toggle()
                 showQuickMenu = false
             }
+            Button("📱 Телефонный режим Linux") {
+                vm.applyPhoneProfile()
+                showQuickMenu = false
+            }
+            Text("Щипок — масштаб, 2 пальца — скролл, двойной тап — zoom")
+                .font(.footnote).foregroundStyle(.secondary)
             if let name = gamepad.connectedName {
                 StatusPill(text: "🎮 \(name)", color: .cyan)
             }
@@ -498,7 +640,18 @@ struct DisplayView: View {
     }
 
     private var keyRow: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
         HStack(spacing: 6) {
+            Button("Ctrl") { ctrlSticky.toggle(); keyboardFocused = true }
+                .font(.footnote.monospaced()).lineLimit(1).fixedSize()
+                .buttonStyle(.bordered)
+                .tint(ctrlSticky ? .orange : .primary)
+                .liquidGlassInteractive(cornerRadius: 10)
+            Button("Alt") { altSticky.toggle(); keyboardFocused = true }
+                .font(.footnote.monospaced()).lineLimit(1).fixedSize()
+                .buttonStyle(.bordered)
+                .tint(altSticky ? .orange : .primary)
+                .liquidGlassInteractive(cornerRadius: 10)
             ForEach(KeyButton.all) { key in
                 let label = key.label
                 let keysym = key.keysym
@@ -529,6 +682,7 @@ struct DisplayView: View {
                 .liquidGlassInteractive(cornerRadius: 10)
         }
         .padding(6)
+        }
     }
 
     private func dragGesture(in size: CGSize) -> some Gesture {
@@ -586,6 +740,43 @@ struct DisplayView: View {
             }
     }
 
+    /// Two fingers: scroll the guest (wheel) at 1x like a
+    /// phone list; pan the zoomed desktop when zoomed in.
+    private func handleTwoFingerPan(_ translation: CGPoint,
+                                    _ location: CGPoint,
+                                    _ state: UIGestureRecognizer.State,
+                                    in size: CGSize) {
+        if state == .began {
+            scrollBox.lastY = translation.y
+            scrollBox.carry = 0
+            zoom.baseOffset = zoom.offset
+            return
+        }
+        guard state == .changed else { return }
+        vm.noteInput()
+        if zoom.scale > 1.05 {
+            let maxX = size.width * (zoom.scale - 1) / 2
+            let maxY = size.height * (zoom.scale - 1) / 2
+            zoom.offset = CGSize(
+                width: min(max(zoom.baseOffset.width + translation.x, -maxX), maxX),
+                height: min(max(zoom.baseOffset.height + translation.y, -maxY), maxY))
+            return
+        }
+        // Natural scrolling: content follows fingers, wheel
+        // ticks every 24pt of travel, remainder carried.
+        scrollBox.carry += translation.y - scrollBox.lastY
+        scrollBox.lastY = translation.y
+        let ticks = Int(scrollBox.carry / 24)
+        guard ticks != 0 else { return }
+        scrollBox.carry -= CGFloat(ticks) * 24
+        let p = guestPoint(location, in: size)
+        let button: UInt8 = ticks > 0 ? 8 : 16  // wheel up/down
+        for _ in 0..<min(abs(ticks), 5) {
+            vnc.pointer(x: p.x, y: p.y, buttons: button)
+            vnc.pointer(x: p.x, y: p.y, buttons: 0)
+        }
+    }
+
     /// Maps a touch point to guest pixels. Aspect-fit normally;
     /// aspect-fill in fullscreen (matching MetalDisplayView), so
     /// touches land where the cropped/filled image actually is.
@@ -599,8 +790,13 @@ struct DisplayView: View {
         let drawnW = gw * scale, drawnH = gh * scale
         let originX = (size.width - drawnW) / 2
         let originY = (size.height - drawnH) / 2
-        let x = Int((point.x - originX) / scale)
-        let y = Int((point.y - originY) / scale)
+        // Undo pinch zoom (scaleEffect about centre + offset)
+        // so taps land on the pixel actually under the finger.
+        let cx = size.width / 2, cy = size.height / 2
+        let ux = cx + (point.x - cx - zoom.offset.width) / zoom.scale
+        let uy = cy + (point.y - cy - zoom.offset.height) / zoom.scale
+        let x = Int((ux - originX) / scale)
+        let y = Int((uy - originY) / scale)
         return (min(max(x, 0), max(vnc.guestWidth - 1, 0)),
                 min(max(y, 0), max(vnc.guestHeight - 1, 0)))
     }
@@ -619,6 +815,11 @@ private struct KeyButton: Identifiable {
         .init(label: "↑", keysym: 0xff52),
         .init(label: "↓", keysym: 0xff54),
         .init(label: "→", keysym: 0xff53),
+        .init(label: "Home", keysym: 0xff50),
+        .init(label: "End", keysym: 0xff57),
+        .init(label: "PgUp", keysym: 0xff55),
+        .init(label: "PgDn", keysym: 0xff56),
+        .init(label: "Del", keysym: 0xffff),
     ]
 }
 

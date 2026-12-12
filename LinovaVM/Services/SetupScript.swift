@@ -73,6 +73,23 @@ enum SetupScript {
         // is dramatically cheaper under TCG.
         "mkdir -p /home/gasan/.config/xfce4/xfconf/xfce-perchannel-xml",
         "printf '%s' '<?xml version=\"1.0\" encoding=\"UTF-8\"?><channel name=\"xfwm4\" version=\"1.0\"><property name=\"general\" type=\"empty\"><property name=\"use_compositing\" type=\"bool\" value=\"false\"/></property></channel>' > /home/gasan/.config/xfce4/xfconf/xfce-perchannel-xml/xfwm4.xml",
+
+        // --- Phone-native XFCE: the guest must feel like a phone
+        // system, not a desktop shrunk onto glass. Big fonts and
+        // DPI so text is readable at arm's length, 32px cursor,
+        // one workspace (no swiping into empty desktops), large
+        // desktop/file icons, finger-sized terminal font.
+        "mkdir -p /home/gasan/.config/gtk-3.0 /home/gasan/.config/xfce4/terminal /home/gasan/.config/autostart",
+        "printf '%s' '<?xml version=\"1.0\" encoding=\"UTF-8\"?><channel name=\"xsettings\" version=\"1.0\"><property name=\"Gtk\" type=\"empty\"><property name=\"FontName\" type=\"string\" value=\"Sans 12\"/><property name=\"MonospaceFontName\" type=\"string\" value=\"Monospace 12\"/><property name=\"CursorThemeSize\" type=\"int\" value=\"32\"/><property name=\"DoubleClickTime\" type=\"int\" value=\"500\"/></property><property name=\"Xft\" type=\"empty\"><property name=\"DPI\" type=\"int\" value=\"144\"/><property name=\"Antialias\" type=\"int\" value=\"1\"/></property><property name=\"Net\" type=\"empty\"><property name=\"DoubleClickTime\" type=\"int\" value=\"500\"/></property></channel>' > /home/gasan/.config/xfce4/xfconf/xfce-perchannel-xml/xsettings.xml",
+        "printf '%s' '<?xml version=\"1.0\" encoding=\"UTF-8\"?><channel name=\"xfwm4\" version=\"1.0\"><property name=\"general\" type=\"empty\"><property name=\"use_compositing\" type=\"bool\" value=\"false\"/><property name=\"workspace_count\" type=\"int\" value=\"1\"/><property name=\"title_font\" type=\"string\" value=\"Sans Bold 12\"/><property name=\"snap_to_border\" type=\"bool\" value=\"true\"/><property name=\"snap_to_windows\" type=\"bool\" value=\"true\"/><property name=\"double_click_action\" type=\"string\" value=\"maximize\"/></property></channel>' > /home/gasan/.config/xfce4/xfconf/xfce-perchannel-xml/xfwm4.xml",
+        "printf '%s' '<?xml version=\"1.0\" encoding=\"UTF-8\"?><channel name=\"xfce4-desktop\" version=\"1.0\"><property name=\"desktop-icons\" type=\"empty\"><property name=\"icon-size\" type=\"uint\" value=\"56\"/><property name=\"font-size\" type=\"double\" value=\"12.000000\"/></property></channel>' > /home/gasan/.config/xfce4/xfconf/xfce-perchannel-xml/xfce4-desktop.xml",
+        "printf '[Settings]\ngtk-font-name=Sans 12\ngtk-cursor-theme-size=32\ngtk-double-click-time=500\n' > /home/gasan/.config/gtk-3.0/settings.ini",
+        "printf '[Configuration]\nFontName=Monospace 14\nMiscMenubarDefault=FALSE\nScrollingLines=2000\n' > /home/gasan/.config/xfce4/terminal/terminalrc",
+        // Panel size via xfconf-query at login (needs the session
+        // bus; writing panel XML by hand would drop the plugins).
+        // 52px panel + 40px icons = finger targets like a phone
+        // dock. Failures are ignored: defaults still work.
+        "printf '[Desktop Entry]\nType=Application\nName=LinovaVM Phone\nExec=sh -c \"sleep 2; xfconf-query -c xfce4-panel -p /panels/panel-1/size -s 52 2>/dev/null; xfconf-query -c xfce4-panel -p /panels/panel-1/icon-size -s 40 2>/dev/null; xfconf-query -c xfce4-panel -p /panels/panel-1/length -s 100 2>/dev/null; xfconf-query -c xfce4-panel -p /panels/panel-1/autohide-behavior -s 0 2>/dev/null; true\"\nX-GNOME-Autostart-enabled=true\n' > /home/gasan/.config/autostart/linovavm-phone.desktop",
         "chown -R gasan:gasan /home/gasan/.config",
         // Graphics env: no vsync blocking in Mesa (the VNC frame
         // pacing already limits presentation; a guest-side vblank
@@ -110,4 +127,22 @@ extension SetupScript {
     /// after first setup / preset installs, never as a busy loop.
     static let warmupLine =
         "(sleep 3; nice -n 19 sh -c 'ls /usr/bin >/dev/null; ps aux >/dev/null; apk info >/dev/null; xfce4-terminal --version; xfwm4 --version; thunar --version; lightdm --version' >/dev/null 2>&1 &)"
+}
+
+extension SetupScript {
+    /// Phone-native XFCE profile for already-installed guests
+    /// (quick menu button). Same lines as first setup; takes
+    /// full effect at next login, panel size applies live via
+    /// the autostart xfconf-query on next boot.
+    static var phoneProfileLines: [String] {
+        lines.filter { $0.contains("xsettings.xml")
+            || $0.contains("xfwm4.xml")
+            || $0.contains("xfce4-desktop.xml")
+            || $0.contains("gtk-3.0/settings.ini")
+            || $0.contains("terminalrc")
+            || $0.contains("linovavm-phone.desktop")
+            || $0.contains("mkdir -p /home/gasan/.config/gtk-3.0") }
+            + ["chown -R gasan:gasan /home/gasan/.config",
+               "echo 'Телефонный режим XFCE применён, полностью — после перезахода в Linux'"]
+    }
 }
