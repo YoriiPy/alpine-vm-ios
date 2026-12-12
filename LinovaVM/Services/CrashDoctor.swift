@@ -209,6 +209,8 @@ enum CrashDoctor {
         let sim = simulate()
         var lines: [String] = []
         lines.append("🩺 CrashDoctor: разбор вылета (локальная модель, без облака)")
+        let risk = Stability.crashRisk()
+        lines.append("Риск повторного вылета: \(risk)/100 (\(LocalAI.riskLabel(risk)))")
         lines.append("Маркер: \(stage)")
         if !f.isEmpty {
             lines.append("Поля: " + f.keys.sorted()

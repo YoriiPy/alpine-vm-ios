@@ -74,8 +74,8 @@ actor ImageStore {
 
     init() {
         let saved = UserDefaults.standard.string(forKey: Self.activeKey)
-        activePackID = Self.catalog.contains { $0.id == saved }
-            ? saved! : Self.catalog[0].id
+        activePackID = Self.catalog.first { $0.id == saved }?.id
+            ?? Self.catalog[0].id
     }
 
     var activePack: ImagePack {
@@ -295,7 +295,9 @@ actor ImageStore {
         // Alpine domains are blocked.
         urls.append(
             "https://github.com/YoriiPy/alpine-vm-ios/releases/download/alpine-images/\(pack.channel)-\(file)")
-        let urlList = urls.compactMap(URL.init(string:))
+        // 🧠 LocalAI ranks mirrors by learned success/speed on
+        // this network; unknown mirrors keep curated order.
+        let urlList = LocalAI.rankMirrors(urls.compactMap(URL.init(string:)))
         var lastError: Error = ImageStoreError.notInstalled
         // Three rounds over all mirrors with backoff: LocalDevVPN
         // (needed for StikDebug JIT) breaks plain downloads for
@@ -303,6 +305,7 @@ actor ImageStore {
         // abort the whole 35 MB pack on the first hiccup.
         for round in 0..<3 {
             for url in urlList {
+                let started = Date()
                 do {
                     try await download(url, to: dest, progress: progress)
                     // Size is validated here, not only by the caller:
@@ -312,8 +315,14 @@ actor ImageStore {
                         try? fm.removeItem(at: dest)
                         throw ImageStoreError.tooSmall(file)
                     }
+                    LocalAI.recordMirror(
+                        host: url.host ?? "", success: true,
+                        seconds: Date().timeIntervalSince(started))
                     return
                 } catch {
+                    LocalAI.recordMirror(
+                        host: url.host ?? "", success: false,
+                        seconds: Date().timeIntervalSince(started))
                     lastError = error
                 }
             }

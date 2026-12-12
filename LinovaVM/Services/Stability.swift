@@ -105,6 +105,20 @@ enum Stability {
         return c
     }
 
+    /// 🧠 LocalAI crash risk 0…100 from journal crash lines
+    /// with exponential decay (recent crashes weigh more).
+    static func crashRisk() -> Int {
+        let dates = journalText().split(separator: "\n").compactMap {
+            line -> Date? in
+            guard line.contains("crash")
+                    || line.contains("engine error"),
+                  let stamp = line.split(separator: " ").first
+            else { return nil }
+            return isoFormatter.date(from: String(stamp))
+        }
+        return LocalAI.crashRisk(crashDates: dates)
+    }
+
     /// Crash-recovery ladder level from consecutive qemu_init
     /// crashes: 0 = normal launch, 1...3 = escalating shrink.
     /// One fixed auto-safe config repeated forever was a loop:
