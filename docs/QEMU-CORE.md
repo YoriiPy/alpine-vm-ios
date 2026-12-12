@@ -38,12 +38,15 @@ JIT-entitlement (SideStore/LiveContainer его срезают).
 ## Сборка движка
 
 Невалидных configure-флагов не было. 1.5.25 добавляет явные
-enable (tcg/pixman/png/zstd/fdt=internal — без них фича молча
+enable (tcg/pixman/zstd/fdt=internal — без них фича молча
 отваливалась) и disable балласта, который auto-включался при
 нашем sysroot: gio/dbus-display, hv-balloon, replication,
 colo-proxy, libusb, vmnet, pvg, spice-protocol, vnc-sasl,
 auth-pam, sndio/pipewire/dsound, modules, rust и 10 блочных
-форматов. Сознательно оставлены virtfs и vvfat: на darwin
+форматов. png явно НЕ включается (1.5.27): libpng.pc требует
+zlib, в UTM sysroot нет zlib.pc (системный libz) — meson setup
+падал в CI 1.5.25; auto оставляет png выключенным, как во всех
+успешных сборках до 1.5.25, VNC jpeg работает. Сознательно оставлены virtfs и vvfat: на darwin
 virtio-9p может собираться (не «только Linux»), vvfat — кандидат
 на shared folder; отключать их до проверки на устройстве нельзя.
 GPU-путь сборки сломан (зависимости вырезаны, сборка их ждёт) —

@@ -32,8 +32,11 @@
 #     xen/kvm, smartcard, external audio backends (coreaudio is
 #     macOS-only; guest sound uses QEMU's built-in wav audiodev
 #     -> FIFO -> AVAudioEngine, see docs/AUDIO.md).
-#   * kept: slirp (user networking + SSH port-forward), zstd, jpeg/png
-#     (VNC encoding), glib stack, libucontext (coroutines).
+#   * kept: slirp (user networking + SSH port-forward), zstd, jpeg
+#     (VNC encoding), glib stack, libucontext (coroutines). png is
+#     NOT force-enabled: libpng.pc Requires zlib and the UTM sysroot
+#     ships no zlib.pc (system libz), so --enable-png kills meson
+#     setup; auto leaves it off as in all pre-1.5.25 builds.
 #   * virtio-9p/virtfs is NOT enabled: QEMU virtfs needs a Linux host,
 #     it does not build for iOS. Shared folder must go over slirp
 #     (e.g. SSH/SCP) instead. This is a real limitation, not a choice.
@@ -272,7 +275,7 @@ sub(
     '--disable-gnutls --disable-nettle --disable-gcrypt --disable-attr '
     '--disable-curl --disable-libnfs --disable-libssh --disable-rdma '
     '--disable-vhost-user --disable-vhost-kernel --disable-linux-aio '
-    '--enable-tcg --enable-pixman --enable-png --enable-zstd --enable-fdt=internal '
+    '--enable-tcg --enable-pixman --enable-zstd --enable-fdt=internal '
     '--disable-libusb --disable-gio --disable-dbus-display '
     '--disable-vmnet --disable-pvg --disable-hv-balloon --disable-replication '
     '--disable-colo-proxy --disable-spice-protocol --disable-vnc-sasl '
