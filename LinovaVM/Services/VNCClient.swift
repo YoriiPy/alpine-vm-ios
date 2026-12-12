@@ -44,7 +44,7 @@ final class VNCClient: ObservableObject {
     /// framebuffer is a protocol error: drop the connection and
     /// let the VMController watchdog reconnect cleanly.
     private static let maxDimension = 8192
-    private static let maxPixels = 16_777_216  // 4096x4096
+    private static let maxPixels = 4_096_000  // 2560x1600: pixels+scratch stay ~32 MB beside guest RAM (jetsam guard)
     private static func validSize(_ w: Int, _ h: Int) -> Bool {
         w > 0 && h > 0 && w <= maxDimension && h <= maxDimension
             && w * h <= maxPixels
@@ -765,6 +765,7 @@ final class VNCClient: ObservableObject {
     }
 
     private func send(_ bytes: inout [UInt8], to socketFD: Int32) {
+        guard !bytes.isEmpty else { return }
         sendLock.lock()
         defer { sendLock.unlock() }
         bytes.withUnsafeBufferPointer { buf in
@@ -781,6 +782,7 @@ final class VNCClient: ObservableObject {
 
     private func recvInto(_ socketFD: Int32, _ buffer: inout [UInt8],
                           count: Int) -> Bool {
+        guard count >= 0, buffer.count >= count else { return false }
         var got = 0
         while got < count {
             let n = buffer.withUnsafeMutableBufferPointer {
@@ -808,6 +810,7 @@ final class VNCClient: ObservableObject {
     }
 
     private func recvExact(_ socketFD: Int32, _ count: Int) -> [UInt8]? {
+        guard count >= 0, count <= 67_108_864 else { return nil }
         var out = [UInt8](repeating: 0, count: count)
         var got = 0
         while got < count {

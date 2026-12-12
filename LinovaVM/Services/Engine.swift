@@ -217,7 +217,7 @@ final class Engine {
     }
 
     func send(_ text: String) {
-        guard socketFD >= 0 else { return }
+        guard socketFD >= 0, !text.isEmpty else { return }
         // Full write loop: a partial write silently truncates a
         // guest command (or a base64 inbox chunk) mid-line.
         let bytes = Array(text.utf8)
@@ -439,7 +439,7 @@ final class Engine {
     }
 
     private func qmpSend(_ text: String) {
-        guard qmpFD >= 0 else { return }
+        guard qmpFD >= 0, !text.isEmpty else { return }
         let bytes = Array(text.utf8)
         bytes.withUnsafeBufferPointer { buf in
             var sent = 0
@@ -466,6 +466,12 @@ final class Engine {
     }
 
     private func connectUnixSocket(path: String) -> Int32? {
+        // sun_path is ~104 bytes: a longer path would silently
+        // truncate and connect to the wrong socket (or none).
+        guard path.utf8.count < 100 else {
+            Stability.journal("unix socket path too long")
+            return nil
+        }
         // QEMU creates the listening sockets during init; retry briefly.
         for _ in 0..<50 {
             let fd = socket(AF_UNIX, SOCK_STREAM, 0)

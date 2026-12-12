@@ -37,6 +37,13 @@ final class VMController: ObservableObject {
     /// P_TRACED stays set after switching LocalDevVPN to a
     /// download VPN, while the StikDebug tunnel is dead.
     @Published var jitWaitManualOnly = false
+    /// 1.4: 15 s pause after an image download before the
+    /// engine may start. Gives the user time to drop the
+    /// download VPN and restore LocalDevVPN/StikDebug; the
+    /// Continue button skips it, and auto-continue after the
+    /// countdown still requires a live debugger + tunnel, so
+    /// the pause can never wave a dead tunnel into qemu_init.
+    @Published var jitWaitCountdown = 0
     @Published var jitAttachedNow = false
     @Published var bootStartedAt: Date?
     @Published var config = VMConfig() {
@@ -401,6 +408,9 @@ final class VMController: ObservableObject {
             // re-download.
             lastError = ""
             jitWaitManualOnly = justDownloaded
+            if justDownloaded, !continuingAfterJITWait {
+                jitWaitCountdown = 15
+            }
             bootStatus = jitWaitManualOnly
                 ? "Образ скачан. Если качал через другой VPN — выключи его, включи LocalDevVPN и проверь StikDebug (legacy.js), затем нажми «JIT включён — продолжить». Сам запуск не пойдёт: P_TRACED мог остаться от мёртвого туннеля."
                 : "Образ готов. Включи LocalDevVPN и StikDebug (legacy.js), затем нажми «Продолжить» — перезапуск и повторная загрузка не нужны."
@@ -412,6 +422,7 @@ final class VMController: ObservableObject {
         }
         UserDefaults.standard.removeObject(forKey: "imageJustDownloaded")
         jitWaitManualOnly = false
+        jitWaitCountdown = 0
         if config.autoSnapshotMode == .onStart
             || config.autoSnapshotMode == .onStartAndStop,
            FileManager.default.fileExists(atPath: await store.diskPath.path) {
@@ -500,14 +511,15 @@ final class VMController: ObservableObject {
     }
 
     /// While waiting for JIT, poll the debugger gate every
-    /// 2 s and continue the same launch automatically once
+    /// 1 s (15 s post-download countdown) and continue the
+    /// same launch automatically once
     /// StikDebug attaches — JIT can be enabled at any moment
     /// after the download, no restart, no re-download. The
     /// Continue button does the same check immediately.
     private func startJITWaitPoll() {
         jitWaitTimer?.invalidate()
         jitWaitTimer = Timer.scheduledTimer(
-            withTimeInterval: 2, repeats: true) { [weak self] _ in
+            withTimeInterval: 1, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self, self.state == .waitingJIT else {
                     self?.jitWaitTimer?.invalidate()
@@ -515,6 +527,22 @@ final class VMController: ObservableObject {
                     return
                 }
                 self.jitAttachedNow = JITManager.isDebuggerAttachedNow
+                if self.jitWaitCountdown > 0 {
+                    self.jitWaitCountdown -= 1
+                    if self.jitWaitCountdown > 0 { return }
+                    // Countdown over: auto-continue only with a
+                    // live debugger AND tunnel; otherwise stay
+                    // paused for the Continue button (no crash).
+                    if self.jitAttachedNow,
+                       JITManager.tunnelState != "none" {
+                        self.append("Пауза 15 с после загрузки окончена, JIT и туннель живые — продолжаю запуск.\n")
+                        await self.start()
+                    } else {
+                        self.bootStatus = "Пауза 15 с окончена, но JIT/туннель не готовы. Включи LocalDevVPN + StikDebug (legacy.js), другой VPN выключи и нажми «JIT включён — продолжить»."
+                        self.append("Пауза 15 с окончена, JIT/туннель не готовы — жду кнопку продолжения.\n")
+                    }
+                    return
+                }
                 if self.jitAttachedNow, !self.jitWaitManualOnly {
                     self.append("JIT подключён — продолжаю запуск.\n")
                     await self.start()
@@ -1126,7 +1154,8 @@ final class VMController: ObservableObject {
     }
 
     func snapshotPreviewURL(_ snap: Snapshot) async -> URL? {
-        guard let preview = snap.previewFileName else { return nil }
+        guard let preview = snap.previewFileName,
+              Self.isPlainFileName(preview) else { return nil }
         let url = await store.snapshotsFolder.appendingPathComponent(preview)
         return FileManager.default.fileExists(atPath: url.path) ? url : nil
     }
@@ -1137,6 +1166,10 @@ final class VMController: ObservableObject {
     func restoreSnapshot(_ snap: Snapshot) async {
         guard state == .stopped, !startInProgress else {
             append("Откат — только при остановленной VM.\n")
+            return
+        }
+        guard Self.isPlainFileName(snap.fileName) else {
+            append("Имя файла снапшота повреждено, откат отменён.\n")
             return
         }
         let fm = FileManager.default
@@ -1189,9 +1222,12 @@ final class VMController: ObservableObject {
             return
         }
         let folder = await store.snapshotsFolder
-        try? FileManager.default.removeItem(
-            at: folder.appendingPathComponent(snap.fileName))
-        if let preview = snap.previewFileName {
+        if Self.isPlainFileName(snap.fileName) {
+            try? FileManager.default.removeItem(
+                at: folder.appendingPathComponent(snap.fileName))
+        }
+        if let preview = snap.previewFileName,
+           Self.isPlainFileName(preview) {
             try? FileManager.default.removeItem(
                 at: folder.appendingPathComponent(preview))
         }
@@ -1213,9 +1249,12 @@ final class VMController: ObservableObject {
         guard autos.count > keep else { return }
         let folder = await store.snapshotsFolder
         for old in autos.dropFirst(keep) {
-            try? FileManager.default.removeItem(
-                at: folder.appendingPathComponent(old.fileName))
-            if let preview = old.previewFileName {
+            if Self.isPlainFileName(old.fileName) {
+                try? FileManager.default.removeItem(
+                    at: folder.appendingPathComponent(old.fileName))
+            }
+            if let preview = old.previewFileName,
+               Self.isPlainFileName(preview) {
                 try? FileManager.default.removeItem(
                     at: folder.appendingPathComponent(preview))
             }
@@ -1395,6 +1434,14 @@ final class VMController: ObservableObject {
             markBootMilestone("login",
                 "Alpine готова ко входу, XFCE запускается")
         }
+    }
+
+    /// Snapshot metadata comes from saved JSON: a fileName like
+    /// "../alpine-disk.img" must never turn restore/delete into
+    /// an operation outside the Snapshots folder.
+    private static func isPlainFileName(_ name: String) -> Bool {
+        !name.isEmpty && !name.contains("/") && !name.contains("\\")
+            && name != "." && name != ".."
     }
 
     /// APFS clone: snapshot/restore is copy-on-write, near-instant

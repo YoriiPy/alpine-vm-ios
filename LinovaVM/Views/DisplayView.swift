@@ -626,8 +626,10 @@ struct LoadingOverlayView: View {
                     JITLightning(on: vm.jitAttachedNow)
                         .padding(14)
                         .liquidGlassTinted(.green, cornerRadius: 999)
-                    Text(vm.jitWaitManualOnly
-                         ? "Образ скачан. Выключи VPN загрузки, включи LocalDevVPN + StikDebug (legacy.js) и нажми кнопку ниже — сам запуск не пойдёт."
+                    Text(vm.jitWaitCountdown > 0
+                         ? "Пауза после загрузки: \(vm.jitWaitCountdown) с. Выключи VPN загрузки, включи LocalDevVPN + StikDebug (legacy.js). Кнопка ниже продолжит раньше."
+                         : vm.jitWaitManualOnly
+                         ? "Образ скачан. Выключи VPN загрузки, включи LocalDevVPN + StikDebug (legacy.js) и нажми кнопку ниже."
                          : "Образ готов. Включи LocalDevVPN и JIT в LiveContainer — запуск продолжится сам.")
                         .font(.footnote)
                         .foregroundStyle(.primary)

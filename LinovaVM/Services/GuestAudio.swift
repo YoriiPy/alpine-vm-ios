@@ -69,11 +69,16 @@ final class GuestAudio {
         }
         self.ring = ring
         configureSession()
-        let format = AVAudioFormat(
+        guard let format = AVAudioFormat(
             commonFormat: .pcmFormatFloat32,
             sampleRate: Double(Self.sampleRate),
             channels: AVAudioChannelCount(Self.channels),
-            interleaved: false)!
+            interleaved: false) else {
+            onStatus?("Звук: формат 48 кГц стерео недоступен — гость запустится без звука")
+            core_audio_destroy(ring)
+            self.ring = nil
+            return false
+        }
         // Render callback: realtime thread. Captures only the
         // ring pointer; core_audio_render is lock-free and
         // allocation-free, silence while priming/underrun.
@@ -121,12 +126,18 @@ final class GuestAudio {
     func stop() {
         flagLock.lock(); stopFlag = true; flagLock.unlock()
         engine.stop()  // render callback stops first
+        var readerFinished = reader == nil
         if reader != nil {
-            _ = readerDone.wait(timeout: .now() + 1)
+            readerFinished =
+                readerDone.wait(timeout: .now() + 1) == .success
             reader = nil
         }
         if let ring {
-            core_audio_destroy(ring)
+            // Destroying the ring while the reader still writes
+            // into it is a use-after-free crash. If the reader
+            // did not stop in time, leak the ring on purpose:
+            // the engine runs once per process anyway.
+            if readerFinished { core_audio_destroy(ring) }
             self.ring = nil
         }
         sourceNode = nil
