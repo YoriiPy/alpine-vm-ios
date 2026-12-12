@@ -241,6 +241,21 @@ int core_input_drain_msgs(CoreInputQueue *q, uint8_t *out,
 size_t core_input_pending(const CoreInputQueue *q);
 uint64_t core_input_dropped(const CoreInputQueue *q);
 
+// ---- Perf counters (Grok low-level guide: measure first) -------------
+// Per-call (never per-row/per-sample) relaxed atomic counters so the
+// hot paths can be profiled on device without Instruments: blit /
+// CopyRect volume, audio render volume, dirty-rect traffic. Swift
+// can poll core_perf_stats() ~1/s for the diagnostics screen; the
+// increments are one relaxed fetch_add per call, not per pixel.
+typedef struct {
+    uint64_t blit_calls, blit_bytes;
+    uint64_t copy_rect_calls, copy_rect_bytes;
+    uint64_t audio_render_calls, audio_frames;
+    uint64_t dirty_add_calls;
+} CorePerfStats;
+void core_perf_stats(CorePerfStats *out);
+void core_perf_reset(void);
+
 #ifdef __cplusplus
 }
 #endif

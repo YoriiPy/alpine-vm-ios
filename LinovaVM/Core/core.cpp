@@ -36,6 +36,26 @@ inline void prefetch_read(const void *p) {
 #endif
 }
 
+// Prefetch for write: bring the destination line into L1 in a
+// writable state one row ahead, so the st1 sequence does not stall
+// on a read-for-ownership miss (Grok guide 4.1).
+inline void prefetch_write(const void *p) {
+#if defined(__aarch64__)
+    __asm__ __volatile__("prfm pstl1keep, [%0]" ::"r"(p));
+#else
+    (void)p;
+#endif
+}
+
+// Perf counters: relaxed atomics, one fetch_add per API call.
+std::atomic<uint64_t> g_perf_blit_calls{0}, g_perf_blit_bytes{0};
+std::atomic<uint64_t> g_perf_copy_calls{0}, g_perf_copy_bytes{0};
+std::atomic<uint64_t> g_perf_audio_calls{0}, g_perf_audio_frames{0};
+std::atomic<uint64_t> g_perf_dirty_calls{0};
+inline void perf_add(std::atomic<uint64_t> &a, uint64_t n) {
+    a.fetch_add(n, std::memory_order_relaxed);
+}
+
 // Wide row copy. 64 bytes per iteration with NEON ld1/st1 via
 // intrinsics; tail via memcpy. For rows >= 256 bytes memcpy's
 // own NEON loop is already optimal, so we only hand-roll the
@@ -44,6 +64,14 @@ inline void copy_row(uint8_t *dst, const uint8_t *src, size_t bytes) {
 #if CORE_NEON
     if (bytes >= 64 && bytes < 256) {
         size_t i = 0;
+        // 128-byte unroll: two independent ld1/st1 groups in flight
+        // hide load latency on medium rows (Grok guide 3.1).
+        for (; i + 128 <= bytes; i += 128) {
+            uint8x16x4_t a = vld1q_u8_x4(src + i);
+            uint8x16x4_t b = vld1q_u8_x4(src + i + 64);
+            vst1q_u8_x4(dst + i, a);
+            vst1q_u8_x4(dst + i + 64, b);
+        }
         for (; i + 64 <= bytes; i += 64) {
             uint8x16x4_t v = vld1q_u8_x4(src + i);
             vst1q_u8_x4(dst + i, v);
@@ -97,13 +125,19 @@ void core_blit(uint8_t *fb, int fb_w, int fb_h,
     // whole screen) is one contiguous block in both buffers:
     // a single memcpy instead of `rows` row copies with a
     // prefetch and call overhead each (720 calls at 720p).
+    perf_add(g_perf_blit_calls, 1);
+    perf_add(g_perf_blit_bytes, (uint64_t)rows * cw * 4);
     if (cx == 0 && ox == 0 && cw == fb_w && w == fb_w) {
         std::memcpy(fb + (size_t)cy * fb_w * 4, s0,
                     (size_t)rows * fb_w * 4);
         return;
     }
     for (int r = 0; r < rows; ++r) {
-        if (r + 1 < rows) prefetch_read(s0 + (size_t)(r + 1) * w * 4);
+        if (r + 1 < rows) {
+            prefetch_read(s0 + (size_t)(r + 1) * w * 4);
+            prefetch_write(fb + ((size_t)(cy + r + 1) * fb_w + cx) * 4);
+        }
+        if (r + 2 < rows) prefetch_read(s0 + (size_t)(r + 2) * w * 4);
         copy_row(fb + ((size_t)(cy + r) * fb_w + cx) * 4,
                  s0 + (size_t)r * w * 4, (size_t)cw * 4);
     }
@@ -125,6 +159,8 @@ void core_copy_rect(uint8_t *fb, int fb_w, int fb_h,
     sx = (int)gsx; sy = (int)gsy; dx = (int)gdx; dy = (int)gdy;
     const int row_bytes = (int)gw * 4;
     const int rows = (int)gh;
+    perf_add(g_perf_copy_calls, 1);
+    perf_add(g_perf_copy_bytes, (uint64_t)rows * row_bytes);
     // Full-width vertical scroll (terminal/log output): source
     // and destination are both contiguous, one memmove does
     // the whole shift overlap-safely.
@@ -158,6 +194,7 @@ void core_dirty_reset(CoreDirty *d) { if (d) d->valid = 0; }
 void core_dirty_add(CoreDirty *d, int fb_w, int fb_h,
                     int x, int y, int w, int h) {
     if (!d) return;
+    perf_add(g_perf_dirty_calls, 1);
     int cx, cy, cw, ch, ox, oy;
     if (!clip_rect(fb_w, fb_h, x, y, w, h, &cx, &cy, &cw, &ch, &ox, &oy))
         return;
@@ -510,6 +547,19 @@ inline void audio_convert(const int16_t *src, float *left,
     size_t i = 0;
 #if CORE_NEON
     const float32x4_t scale = vdupq_n_f32(1.0f / 32768.0f);
+    // 16-frame unroll: two independent vld2 groups (Grok 3.3).
+    for (; i + 16 <= n; i += 16) {
+        int16x8x2_t a = vld2q_s16(src + i * 2);
+        int16x8x2_t b = vld2q_s16(src + (i + 8) * 2);
+        vst1q_f32(left + i, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(a.val[0]))), scale));
+        vst1q_f32(left + i + 4, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(a.val[0]))), scale));
+        vst1q_f32(right + i, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(a.val[1]))), scale));
+        vst1q_f32(right + i + 4, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(a.val[1]))), scale));
+        vst1q_f32(left + i + 8, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(b.val[0]))), scale));
+        vst1q_f32(left + i + 12, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(b.val[0]))), scale));
+        vst1q_f32(right + i + 8, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(b.val[1]))), scale));
+        vst1q_f32(right + i + 12, vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(b.val[1]))), scale));
+    }
     for (; i + 8 <= n; i += 8) {
         int16x8x2_t v = vld2q_s16(src + i * 2);
         float32x4_t l0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(v.val[0])));
@@ -581,6 +631,8 @@ size_t core_audio_write(CoreAudioRing *r, const int16_t *frames,
 size_t core_audio_render(CoreAudioRing *r, float *left, float *right,
                          size_t frame_count) {
     if (!r || !left || !right || frame_count == 0) return 0;
+    perf_add(g_perf_audio_calls, 1);
+    perf_add(g_perf_audio_frames, frame_count);
     size_t head = r->head.load(std::memory_order_relaxed);
     const size_t tail = r->tail.load(std::memory_order_acquire);
     size_t fill = tail - head;
@@ -850,4 +902,26 @@ uint64_t core_input_dropped(const CoreInputQueue *q) {
     return q->dropped.load(std::memory_order_relaxed);
 }
 
+}  // extern "C"
+
+extern "C" {
+void core_perf_stats(CorePerfStats *out) {
+    if (!out) return;
+    out->blit_calls = g_perf_blit_calls.load(std::memory_order_relaxed);
+    out->blit_bytes = g_perf_blit_bytes.load(std::memory_order_relaxed);
+    out->copy_rect_calls = g_perf_copy_calls.load(std::memory_order_relaxed);
+    out->copy_rect_bytes = g_perf_copy_bytes.load(std::memory_order_relaxed);
+    out->audio_render_calls = g_perf_audio_calls.load(std::memory_order_relaxed);
+    out->audio_frames = g_perf_audio_frames.load(std::memory_order_relaxed);
+    out->dirty_add_calls = g_perf_dirty_calls.load(std::memory_order_relaxed);
+}
+void core_perf_reset(void) {
+    g_perf_blit_calls.store(0, std::memory_order_relaxed);
+    g_perf_blit_bytes.store(0, std::memory_order_relaxed);
+    g_perf_copy_calls.store(0, std::memory_order_relaxed);
+    g_perf_copy_bytes.store(0, std::memory_order_relaxed);
+    g_perf_audio_calls.store(0, std::memory_order_relaxed);
+    g_perf_audio_frames.store(0, std::memory_order_relaxed);
+    g_perf_dirty_calls.store(0, std::memory_order_relaxed);
+}
 }  // extern "C"

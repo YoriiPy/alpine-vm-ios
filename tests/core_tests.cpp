@@ -13,6 +13,7 @@
 #include <cstring>
 #include <vector>
 #include <thread>
+#include <chrono>
 
 namespace {
 
@@ -458,9 +459,61 @@ void test_input_queue() {
     core_input_destroy(nullptr);
 }
 
+void test_perf_counters() {
+    core_perf_reset();
+    std::vector<uint8_t> fb(64 * 64 * 4, 0), src(32 * 32 * 4, 7);
+    core_blit(fb.data(), 64, 64, src.data(), 0, 0, 32, 32);
+    core_copy_rect(fb.data(), 64, 64, 0, 0, 32, 32, 32, 32);
+    CoreDirty d{}; core_dirty_reset(&d);
+    core_dirty_add(&d, 64, 64, 0, 0, 10, 10);
+    CorePerfStats st{}; core_perf_stats(&st);
+    assert(st.blit_calls == 1 && st.blit_bytes == 32 * 32 * 4);
+    assert(st.copy_rect_calls == 1 && st.copy_rect_bytes == 32 * 32 * 4);
+    assert(st.dirty_add_calls == 1);
+    core_perf_stats(nullptr);  // must not crash
+    core_perf_reset();
+    core_perf_stats(&st);
+    assert(st.blit_calls == 0 && st.dirty_add_calls == 0);
+}
+
+// Micro-benchmarks (Grok guide 5/7): run with --bench, prints
+// ns/op so regressions in blit/dirty/audio are visible. Not part
+// of the pass/fail suite; host numbers are relative only.
+int bench() {
+    using clk = std::chrono::steady_clock;
+    auto run = [](const char *name, int iters, auto &&fn) {
+        fn();  // warmup
+        auto t0 = clk::now();
+        for (int i = 0; i < iters; ++i) fn();
+        auto t1 = clk::now();
+        double ns = std::chrono::duration<double, std::nano>(t1 - t0).count() / iters;
+        std::printf("bench %-22s %8.0f ns/op\n", name, ns);
+    };
+    std::vector<uint8_t> fb(1280 * 720 * 4), src(1280 * 720 * 4, 3);
+    run("blit full 720p", 200, [&] { core_blit(fb.data(), 1280, 720, src.data(), 0, 0, 1280, 720); });
+    run("blit 320x240", 2000, [&] { core_blit(fb.data(), 1280, 720, src.data(), 100, 100, 320, 240); });
+    run("copy_rect scroll", 200, [&] { core_copy_rect(fb.data(), 1280, 720, 0, 16, 0, 0, 1280, 704); });
+    Mask m(1280, 720); m.dirty(0, 0, 1280, 720);
+    CoreRect out[256];
+    run("dirty_runs full", 20000, [&] { volatile int n = m.runs(out, 256); (void)n; });
+    CoreAudioRing *r = core_audio_create(8192, 480);
+    std::vector<int16_t> in(512 * 2, 1000);
+    std::vector<float> l(512), rr(512);
+    core_audio_write(r, in.data(), 512);
+    run("audio_render 512", 20000, [&] {
+        core_audio_write(r, in.data(), 512);
+        volatile size_t n = core_audio_render(r, l.data(), rr.data(), 512);
+        (void)n;
+    });
+    core_audio_destroy(r);
+    run("crc32c 64KiB", 2000, [&] { volatile uint32_t c = core_crc32c(src.data(), 65536, 0xFFFFFFFFu); (void)c; });
+    return 0;
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char **argv) {
+    if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) return bench();
     test_empty();
     test_single_tile();
     test_horizontal_and_vertical_merge();
@@ -478,6 +531,7 @@ int main() {
     test_audio_ring();
     test_pacer();
     test_input_queue();
+    test_perf_counters();
     std::printf("core_tests: all passed\n");
     return 0;
 }
