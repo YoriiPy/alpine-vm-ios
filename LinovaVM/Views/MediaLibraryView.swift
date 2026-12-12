@@ -76,9 +76,17 @@ final class MediaStore: ObservableObject {
         var found: [(url: URL, size: Int64, isVideo: Bool)] = []
         for folder in folders {
             guard let walker = fm.enumerator(
-                at: folder, includingPropertiesForKeys: [.fileSizeKey],
+                at: folder,
+                includingPropertiesForKeys: [.fileSizeKey,
+                                             .isRegularFileKey],
                 options: [.skipsHiddenFiles]) else { continue }
             for case let url as URL in walker {
+                if found.count >= 5_000 { break }
+                // A folder named movie.mp4 is not media; listing
+                // it made swipe-delete recursive.
+                guard (try? url.resourceValues(
+                    forKeys: [.isRegularFileKey]).isRegularFile)
+                    == true else { continue }
                 let ext = url.pathExtension.lowercased()
                 let isVideo = videoExts.contains(ext)
                 guard isVideo || audioExts.contains(ext) else { continue }
@@ -115,7 +123,26 @@ final class MediaStore: ObservableObject {
                     ext.isEmpty ? "\(base) \(n)" : "\(base) \(n).\(ext)")
                 n += 1
             }
-            try? fm.copyItem(at: src, to: dest)
+            // Refuse imports that fill the disk under the guest
+            // disk/snapshots; copy via a temp file so a failed
+            // copy never leaves a truncated "valid" media file.
+            let srcSize = (try? src.resourceValues(
+                forKeys: [.fileSizeKey]).fileSize) ?? 0
+            let free = (try? folder.resourceValues(forKeys: [
+                .volumeAvailableCapacityForImportantUsageKey])
+                .volumeAvailableCapacityForImportantUsage) ?? 0
+            if srcSize > 0, free > 0,
+               Int64(srcSize) > free - 512_000_000 {
+                await MainActor.run { self?.reload() }
+                return
+            }
+            let tmp = folder.appendingPathComponent(
+                ".import-\(UUID().uuidString)")
+            if (try? fm.copyItem(at: src, to: tmp)) != nil {
+                if (try? fm.moveItem(at: tmp, to: dest)) == nil {
+                    try? fm.removeItem(at: tmp)
+                }
+            }
             await MainActor.run { self?.reload() }
         }
     }

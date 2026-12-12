@@ -53,7 +53,11 @@ enum Stability {
     }
 
     static func journalText() -> String {
-        (try? String(contentsOf: journalURL, encoding: .utf8)) ?? "Журнал пуст"
+        // Journal is append-only; never load it unbounded.
+        guard let handle = try? FileHandle(forReadingFrom: journalURL),
+              let data = try? handle.read(upToCount: 262_144)
+        else { return "Журнал пуст" }
+        return String(decoding: data, as: UTF8.self)
     }
 
     /// Free bytes on the volume holding app data.

@@ -716,10 +716,12 @@ struct SettingsView: View {
             defer {
                 if scoped { url.stopAccessingSecurityScopedResource() }
             }
-            let size: Int = (try? url.resourceValues(
-                forKeys: [.fileSizeKey]).fileSize) ?? 0
-            if size <= 1_000_000,
-               let data = try? Data(contentsOf: url),
+            // Cap by bytes actually read, not metadata: some
+            // providers report no fileSize, and the file can
+            // change between stat and read (TOCTOU).
+            let data = (try? FileHandle(forReadingFrom: url))
+                .flatMap { try? $0.read(upToCount: 1_000_001) }
+            if let data, data.count <= 1_000_000,
                let name = vm.importProfile(data: data) {
                 importStatus = "Импортирован профиль «\(name)»"
             } else {
@@ -806,7 +808,9 @@ private struct SnapshotPreview: View {
         .task(id: snap.id) {
             image = nil
             if let url = await vm.snapshotPreviewURL(snap),
-               let data = try? Data(contentsOf: url) {
+               let handle = try? FileHandle(forReadingFrom: url),
+               let data = try? handle.read(upToCount: 4_000_001),
+               data.count <= 4_000_000 {
                 image = UIImage(data: data)
             }
         }

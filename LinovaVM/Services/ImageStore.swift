@@ -189,7 +189,10 @@ actor ImageStore {
         guard isReady(pack) else { throw ImageStoreError.notInstalled }
         let manifestURL = folder(for: pack)
             .appendingPathComponent("image-manifest.json")
-        guard let data = try? Data(contentsOf: manifestURL),
+        guard let handle = try? FileHandle(
+                forReadingFrom: manifestURL),
+              let data = try? handle.read(upToCount: 1_000_001),
+              data.count <= 1_000_000,
               let manifest = try? JSONDecoder().decode(Manifest.self,
                                                        from: data),
               manifest.packID == pack.id else {

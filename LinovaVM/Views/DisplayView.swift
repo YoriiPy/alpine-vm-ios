@@ -574,6 +574,9 @@ struct DisplayView: View {
     /// aspect-fill in fullscreen (matching MetalDisplayView), so
     /// touches land where the cropped/filled image actually is.
     private func guestPoint(_ point: CGPoint, in size: CGSize) -> (x: Int, y: Int) {
+        guard size.width > 0, size.height > 0,
+              size.width.isFinite, size.height.isFinite
+        else { return (0, 0) }
         let gw = CGFloat(max(vnc.guestWidth, 1)), gh = CGFloat(max(vnc.guestHeight, 1))
         let scale = fullscreen ? max(size.width / gw, size.height / gh)
                                : min(size.width / gw, size.height / gh)

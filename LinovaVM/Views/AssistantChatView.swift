@@ -204,7 +204,10 @@ struct AssistantChatView: View {
     }
 
     private func send(_ raw: String) {
-        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Cap pasted megabytes and history growth: layout of a
+        // giant bubble froze the chat.
+        let text = String(raw.trimmingCharacters(
+            in: .whitespacesAndNewlines).prefix(8_000))
         guard !text.isEmpty, !busy, pending == nil else { return }
         input = ""
         messages.append(Message(fromUser: true, text: text))
@@ -289,5 +292,8 @@ struct AssistantChatView: View {
 
     private func appendResult(_ text: String) {
         messages.append(Message(fromUser: false, text: text))
+        if messages.count > 200 {
+            messages.removeFirst(messages.count - 200)
+        }
     }
 }

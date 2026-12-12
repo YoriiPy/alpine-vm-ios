@@ -77,7 +77,9 @@ if [ -n "${UTM_IPA_FILE:-}" ] && [ -f "$UTM_IPA_FILE" ]; then
   cp "$UTM_IPA_FILE" "$TMP/UTM-SE.ipa"
 else
   echo "Downloading UTM SE $UTM_VERSION IPA..."
-  curl -fL --retry 3 -o "$TMP/UTM-SE.ipa" "$UTM_IPA_URL"
+  curl -fL --retry 3 --proto '=https' --proto-redir '=https' \
+    --connect-timeout 15 --max-time 900 \
+    --max-filesize 1073741824 -o "$TMP/UTM-SE.ipa" "$UTM_IPA_URL"
 fi
 
 echo "Verifying SHA-256..."

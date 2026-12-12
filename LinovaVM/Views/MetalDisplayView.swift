@@ -203,6 +203,13 @@ struct MetalDisplayView: UIViewRepresentable {
             }
             guard let texture else { return false }
             for region in regions {
+                // Metal aborts on a region outside the texture;
+                // never trust the caller alone.
+                guard region.x >= 0, region.y >= 0,
+                      region.w > 0, region.h > 0,
+                      Int(region.x) + Int(region.w) <= w,
+                      Int(region.y) + Int(region.h) <= h
+                else { continue }
                 texture.replace(
                     region: MTLRegionMake2D(Int(region.x), Int(region.y),
                                             Int(region.w), Int(region.h)),

@@ -19,6 +19,12 @@ struct PadOverlayView: View {
     /// keysym -> how many elements currently hold it.
     @State private var heldCounts: [UInt32: Int] = [:]
     @State private var turboTasks: [String: Task<Void, Never>] = [:]
+    /// Bumped on every turbo start/stop: a cancelled task that
+    /// wakes late must not release a newer press of the element.
+    @State private var turboGeneration: [String: Int] = [:]
+    /// Elements whose turbo task currently holds a press, so
+    /// finger-up releases exactly that press and no other's.
+    @State private var turboPressed: Set<String> = []
 
     var body: some View {
         GeometryReader { geo in
@@ -112,8 +118,12 @@ struct PadOverlayView: View {
             guard active.remove(element.id) != nil else { return }
             // The task releases its current press itself; if it
             // is between repeats there is nothing held.
+            turboGeneration[element.id, default: 0] += 1
             turboTasks[element.id]?.cancel()
             turboTasks[element.id] = nil
+            if turboPressed.remove(element.id) != nil {
+                release(element)
+            }
         case .hold:
             if active.remove(element.id) != nil {
                 release(element)
@@ -127,10 +137,17 @@ struct PadOverlayView: View {
 
     private func startTurbo(_ element: PadElement) {
         let halfNs = UInt64(500_000_000 / max(element.turboHz, 1))
+        turboGeneration[element.id, default: 0] += 1
+        let generation = turboGeneration[element.id, default: 0]
         turboTasks[element.id] = Task { @MainActor in
-            while !Task.isCancelled {
+            while !Task.isCancelled,
+                  turboGeneration[element.id] == generation {
                 press(element)
+                turboPressed.insert(element.id)
                 try? await Task.sleep(nanoseconds: halfNs)
+                guard turboGeneration[element.id] == generation
+                else { break }
+                turboPressed.remove(element.id)
                 release(element)
                 if Task.isCancelled { break }
                 try? await Task.sleep(nanoseconds: halfNs)
@@ -162,10 +179,14 @@ struct PadOverlayView: View {
     }
 
     private func releaseAll() {
+        for id in turboTasks.keys {
+            turboGeneration[id, default: 0] += 1
+        }
         for task in turboTasks.values { task.cancel() }
         turboTasks.removeAll()
         for keysym in heldCounts.keys { vnc.key(keysym, down: false) }
         heldCounts.removeAll()
+        turboPressed.removeAll()
         active.removeAll()
     }
 

@@ -104,6 +104,13 @@ echo "== Sync project.yml framework list =="
 python3 - <<'PYEOF'
 import pathlib, re
 present = sorted(p.name[:-len(".framework")] for p in pathlib.Path("Frameworks").glob("*.framework"))
+# Framework names land in project.yml verbatim: a poisoned cache
+# dir with a newline/colon in its name would inject YAML keys
+# (XcodeGen build scripts = code exec on the runner).
+bad = [fw for fw in present
+       if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", fw)]
+if bad:
+    raise SystemExit(f"unsafe framework names: {bad}")
 # qemu-tci-* is embed-only: it exports the same qemu_*
 # symbols as the linked JIT engine, linking both would
 # duplicate-symbol the app. Runtime dlopens it for no-JIT.

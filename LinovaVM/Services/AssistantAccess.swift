@@ -488,8 +488,12 @@ enum AssistantAccess {
     }
 
     private static func readFile(named name: String) -> String {
+        // Read only the cap: reading a multi-GB disk image
+        // whole, then prefixing 64 KB, was a jetsam button.
         guard let url = resolve(name),
-              let data = try? Data(contentsOf: url) else {
+              let handle = try? FileHandle(forReadingFrom: url),
+              let data = try? handle.read(upToCount: 65_537)
+        else {
             return "Файл не найден: \(name)"
         }
         let capped = data.prefix(65_536)
