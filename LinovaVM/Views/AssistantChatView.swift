@@ -337,6 +337,12 @@ struct AssistantChatView: View {
             } else {
                 appendResult("Записанного диагноза пока нет — фидбек применять не к чему.")
             }
+        case .resetLearning:
+            CrashDoctor.resetLearning()
+            appendResult("Обучение сброшено: веса гипотез и история маркеров очищены.")
+        case .clearChat:
+            messages = []
+            appendResult("Чат очищен. Спроси «статус» или «что сделать, чтобы не вылетало».")
         case .copyDiagnostics:
             UIPasteboard.general.string =
                 LocalAssistant.diagnostics(context)

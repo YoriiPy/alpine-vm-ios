@@ -604,6 +604,15 @@ def contract_results(texts):
         and "Пошаговый гайд" in chat
         and "Помогло" in chat,
         "deep guide: breaker->TCI, pattern, journal signals, personal guide, deep context, feedback buttons")
+    sr = strip_comments(texts.get(
+        "LinovaVM/Services/ShopiErrorReport.swift", ""))
+    add("ai-guides100",
+        "resetLearning" in cd and "metricsText" in cd
+        and "privacyText" in cd
+        and "resetLearning" in la and "clearChat" in la
+        and "CrashDoctor.resetLearning()" in chat
+        and "text: shortMessage()" in sr,
+        "100 guides: reset learning, metrics, privacy, clear chat, short auto-report")
     add("ai-100-no-cloud-confirm",
         "URLSession" not in localai
         and "URLSession" not in la
@@ -664,6 +673,10 @@ def mutant_results(texts):
          "LinovaVM/Services/CrashDoctor.swift",
          "personalGuide", "guideRemoved",
          "ai-deep-guide"),
+        ("ai reset learning removed",
+         "LinovaVM/Services/CrashDoctor.swift",
+         "resetLearning", "resetRemoved",
+         "ai-guides100"),
         ("ai survival plan removed",
          "LinovaVM/Services/LocalAssistant.swift",
          "survivalMode", "survivalRemoved",

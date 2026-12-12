@@ -103,6 +103,47 @@ enum CrashDoctor {
         return next
     }
 
+    /// Reset learning (100-guides topics 095/098): feedback
+    /// weights and marker history go; the last report stays
+    /// so a Shopi report is not lost by resetting.
+    static func resetLearning() {
+        for kind in feedbackKinds {
+            UserDefaults.standard.removeObject(
+                forKey: "crashDoctorFeedback.\(kind)")
+        }
+        UserDefaults.standard.removeObject(
+            forKey: "crashMarkerHistory")
+    }
+
+    /// AI metrics (topics 037/038): honest counts from this
+    /// device only — no invented top-1 accuracy without
+    /// labelled outcomes.
+    static func metricsText() -> String {
+        let tuned = feedbackKinds
+            .map { ($0, feedbackAdjustment(kind: $0)) }
+            .filter { $0.1 != 0 }
+            .sorted { abs($0.1) > abs($1.1) }
+        var lines = ["Метрики локального ИИ (только это устройство):",
+                     "· маркеров вылетов в истории: \(markerHistory().count) из 10",
+                     "· гипотез с поправкой фидбека: \(tuned.count)"]
+        for (kind, adj) in tuned.prefix(5) {
+            lines.append("· \(kind): \(adj > 0 ? "+" : "")\(adj) из ±12")
+        }
+        lines.append("Точность топ-1 честно не считаю: нет размеченных исходов, только твой фидбек «помогло / не то».")
+        return lines.joined(separator: "\n")
+    }
+
+    /// What the AI stores (topics 096/097): local only.
+    static func privacyText() -> String {
+        """
+        Что хранит локальный ИИ — всё только на этом iPhone, облака нет:
+        · последние 10 маркеров вылетов и последний диагноз;
+        · поправки весов гипотез от твоего фидбека (±12);
+        · журнал аварий и хвост stderr QEMU для отчёта Шопи.
+        Отчёт Шопи уходит только по твоей кнопке или в адрес, который ты сам ввёл и включил. Сбросить обучение: скажи «сбрось обучение» или кнопка в Настройки → Стабильность.
+        """
+    }
+
     /// Top hypothesis kind of the last recorded crash —
     /// the target of chat feedback («помогло» / «не то»).
     static func lastTopKind() -> String? {

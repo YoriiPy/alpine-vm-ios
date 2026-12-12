@@ -408,6 +408,12 @@ struct SettingsView: View {
             Button("📨 Отчёт Шопи: ошибка и устранение") {
                 shareText = ShopiErrorReport.message()
             }
+            Button("🤖 Сбросить обучение ИИ") {
+                CrashDoctor.resetLearning()
+            }
+            Button("📨 Короткий отчёт Шопи") {
+                shareText = ShopiErrorReport.shortMessage()
+            }
             Button("📋 Копировать отчёт Шопи") {
                 ShopiErrorReport.copyToPasteboard()
             }

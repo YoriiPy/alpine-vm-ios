@@ -19,7 +19,8 @@ enum ShopiErrorReport {
         let text = build()
         if let stage = lastStage(), !stage.isEmpty,
            stage != "нет записанного вылета" {
-            ShopiAutoReport.enqueue(stage: stage, text: text)
+            ShopiAutoReport.enqueue(stage: stage,
+                                   text: shortMessage())
         }
         UserDefaults.standard.set(text, forKey: key)
         UserDefaults.standard.set(Date(), forKey: dateKey)

@@ -61,6 +61,8 @@ enum LocalAssistant {
         case survivalMode
         case prepareGames
         case feedback(Bool)
+        case resetLearning
+        case clearChat
         /// 🔓 Full access (AssistantAccess): any setting, file,
         /// journal letter, guest command, snapshot, preset,
         /// shortcut or image pack, by chat command.
@@ -177,6 +179,28 @@ enum LocalAssistant {
                            "экран чёрный", "черный экран",
                            "чёрный экран", "рабочий стол появился"]) {
             return Reply(text: screenText(c))
+        }
+        if contains(text, ["метрики ии", "метрик", "точность ии",
+                           "как учишься"]) {
+            return Reply(text: CrashDoctor.metricsText())
+        }
+        if contains(text, ["что ты хранишь", "что хранится",
+                           "приватност", "куда уходят данные",
+                           "мои данные"]) {
+            return Reply(text: CrashDoctor.privacyText())
+        }
+        if contains(text, ["сбрось обучение", "сбросить обучение",
+                           "очисти историю вылетов",
+                           "забудь обучение"]) {
+            return Reply(
+                text: "Сброшу поправки весов гипотез и историю маркеров вылетов. Последний отчёт для Шопи останется.",
+                action: .resetLearning,
+                needsConfirmation: true,
+                confirmationTitle: "Сбросить обучение ИИ")
+        }
+        if contains(text, ["очисти чат", "очистить чат",
+                           "очисти контекст", "забудь разговор"]) {
+            return Reply(text: "Очищаю чат.", action: .clearChat)
         }
         if let knowledge = knowledgeAnswer(text) {
             return Reply(text: knowledge)
