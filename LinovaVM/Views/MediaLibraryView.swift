@@ -469,7 +469,7 @@ private struct MediaRow: View {
         guard item.isVideo, thumbnail == nil,
               !Task.isCancelled else { return }
         let url = item.url
-        let loaded = await Task.detached(priority: .utility) {
+        let loaded = await Task.detached(priority: .utility) { () -> UIImage? in
             let generator = AVAssetImageGenerator(asset: AVURLAsset(url: url))
             generator.appliesPreferredTrackTransform = true
             generator.maximumSize = CGSize(width: 216, height: 132)

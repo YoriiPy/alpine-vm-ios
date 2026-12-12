@@ -37,12 +37,12 @@ struct GuestShortcut: Codable, Identifiable, Equatable {
     mutating func sanitize() {
         // Strip control/bidi scalars from the name too: they can
         // visually reorder or hide text in lists and journals.
-        name = String(String.UnicodeScalarView(
+        name = String(String(String.UnicodeScalarView(
             name.unicodeScalars.filter {
                 $0.value >= 0x20 && $0.value != 0x7F
                     && !(0x202A...0x202E).contains($0.value)
                     && !(0x2066...0x2069).contains($0.value)
-            }).trimmingCharacters(in: .whitespaces).prefix(40))
+            })).trimmingCharacters(in: .whitespaces).prefix(40))
         command = String(command
             .components(separatedBy: .newlines).first ?? "")
             .trimmingCharacters(in: .whitespaces)
