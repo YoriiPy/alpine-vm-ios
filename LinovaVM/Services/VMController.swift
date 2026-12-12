@@ -578,22 +578,51 @@ final class VMController: ObservableObject {
             append("[Лестница восстановления после вылета qemu_init: ступень \(ladderLevel)/3]\n")
         }
         if mode == .tci {
-            // Interpreter plan: threaded TCI still benefits
-            // from a second vCPU thread for guest background
-            // work, but 4 interpreted cores mostly heat the
-            // phone. Cap 2 cores / 768 MB / software GPU /
-            // 960x540 — XFCE stays usable, boot is minutes.
+            // Maximal interpreter plan (1.4.4). Threaded TCI
+            // runs one interpreter thread per vCPU, so a cool
+            // 6-core phone (iPhone 16: 2P+4E) gets 3 vCPUs:
+            // XFCE foreground + background services + kernel
+            // work in parallel, while 3 host cores stay free
+            // for VNC/UI/IO and sustained clocks. Hot, low-power
+            // or explicitly cold/battery/safe launches keep the
+            // thermal plan's 1-2 cores — heat, not core count,
+            // is what collapses interpreted speed over minutes.
+            // RAM: profiles that asked for >=768 MB get 1024 MB
+            // (diskless root is tmpfs: page cache + XFCE stop
+            // evicting each other); light profiles keep theirs.
+            // tb-size 64 MB: TCI stores TB bytecode there, and
+            // unlike JIT there is no debugger preparing pages,
+            // so the old 16 MB only bought TB flushes. Display
+            // capped at 854x480 = 410k px, 21% fewer than
+            // 960x540 and 56% fewer than 1280x720 for the
+            // software-rendered guest + Raw VNC path.
             var slow = plan.config
-            slow.cpuOverride = min(slow.effectiveCores, 2)
-            slow.memoryMB = min(slow.memoryMB, 768)
-            slow.jitCacheOverrideMB = 16
+            let thermal = ProcessInfo.processInfo.thermalState
+            let coolEnough = thermal == .nominal || thermal == .fair
+            let lightProfile = config.safeMode
+                || config.profile == .cold
+                || config.profile == .battery
+            if coolEnough, !lightProfile,
+               !ProcessInfo.processInfo.isLowPowerModeEnabled,
+               ProcessInfo.processInfo.processorCount >= 6 {
+                // effectiveCores is min(cpuCores, override, host):
+                // raising a 2-core profile needs both fields.
+                slow.cpuCores = max(slow.cpuCores, 3)
+                slow.cpuOverride = 3
+            } else {
+                slow.cpuOverride = min(slow.effectiveCores, 2)
+            }
+            if slow.memoryMB >= 768 {
+                slow.memoryMB = 1024
+            }
+            slow.jitCacheOverrideMB = 64
             slow.graphicsMode = .software
-            if slow.displayWidth > 960 {
-                slow.displayOverrideWidth = 960
-                slow.displayOverrideHeight = 540
+            if slow.displayWidth > 854 {
+                slow.displayOverrideWidth = 854
+                slow.displayOverrideHeight = 480
             }
             plan = (config: slow,
-                    reason: "без JIT (TCI): до 2 ядер, до 768 МБ, 960×540, программная графика — в разы медленнее JIT")
+                    reason: "без JIT (TCI, максимум): \(slow.effectiveCores) ядра, \(slow.memoryMB) МБ, tb-size 64 МБ, до 854×480, программная графика, кап 20 FPS — в разы медленнее JIT")
         }
         append("[JIT/тепло: \(plan.reason)]\n")
         // Preflight the *planned* config: checking the full
@@ -768,7 +797,7 @@ final class VMController: ObservableObject {
     /// Recompute the FPS cap from JIT/thermal/battery and apply it
     /// live; called on start and on thermal/power notifications.
     func applyGovernor() {
-        let decision = DeviceGovernor.decide(userLimit: config.fpsLimit, config: config)
+        let decision = DeviceGovernor.decide(userLimit: config.fpsLimit, config: config, engineMode: engineMode)
         vnc.fpsLimit = decision.fpsCap
         let text = "\(decision.fpsCap) FPS · \(decision.reason)"
         if governorText != text { governorText = text }

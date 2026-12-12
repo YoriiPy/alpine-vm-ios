@@ -327,7 +327,7 @@ struct SettingsView: View {
         Section(header: SectionTitle(text: "Стабильность", icon: "shield.fill", color: .green)) {
             Toggle("Безопасный режим запуска", isOn: $vm.config.safeMode)
             Toggle("Всегда без JIT (TCI, медленно)", isOn: $vm.config.allowNoJITLaunch)
-            Text("По умолчанию движок выбирается сам: JIT включён — полная скорость, JIT выключен — Linux всё равно запустится на медленном TCI-интерпретаторе (до 2 ядер, 768 МБ, 960×540). Тоггл выше заставляет всегда идти без JIT. Безопасный режим: 1 ядро, 512 МБ, программная графика.")
+            Text("По умолчанию движок выбирается сам: JIT включён — полная скорость, JIT выключен — Linux всё равно запустится на медленном TCI-интерпретаторе (холодный телефон: 3 ядра, 1024 МБ, tb-size 64 МБ, до 854×480, 20 FPS). Тоггл выше заставляет всегда идти без JIT. Безопасный режим: 1 ядро, 512 МБ, программная графика.")
                 .font(.footnote).foregroundStyle(.secondary)
             Button("Экспорт журнала аварий") {
                 shareText = Stability.journalText()

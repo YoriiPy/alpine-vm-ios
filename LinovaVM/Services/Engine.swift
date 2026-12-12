@@ -379,12 +379,18 @@ final class Engine {
                          mode: EngineMode = .jit) -> String {
         if mode == .tci {
             // Threaded interpreter (--enable-tcg-threaded-
-            // interpreter, as UTM SE ships): no code cache to
-            // prepare, no debugger brk. It is built for MTTCG
-            // (one interpreter thread per vCPU, plan caps at
-            // 2 cores); thread=single was the 1.4.2 qemu_init
-            // crash config (tb16, 2 cores, 768 MB, no debugger).
-            return "tcg,thread=multi,tb-size=16"
+            // interpreter, as UTM SE ships): no executable code
+            // cache to prepare, no debugger brk. It is built
+            // for MTTCG (one interpreter thread per vCPU, plan
+            // caps at 3 cores on a cool 6-core phone);
+            // thread=single was the 1.4.2 qemu_init crash
+            // config (tb16, 2 cores, 768 MB, no debugger).
+            // tb-size still holds TB bytecode: 64 MB (plan
+            // override) cuts TB flush/re-translation of hot
+            // XFCE code; no debugger page-prep cost exists
+            // here, unlike the JIT path's 32 MB cap.
+            let tb = min(max(config.effectiveTBSizeMB, 32), 64)
+            return "tcg,thread=multi,tb-size=\(tb)"
         }
         // iOS 26/27 TXM + legacy.js: the code-cache region is
         // prepared through the debugger breakpoint protocol.
@@ -425,10 +431,22 @@ final class Engine {
         // every name here exists in the netboot initramfs (verified by
         // unpacking initramfs-virt: virtio_blk, virtio_net, virtio-gpu,
         // xhci-hcd, usbhid, hid-generic, squashfs, loop, overlay, vfat).
+        // Only load initramfs modules for devices this launch
+        // actually has: a headless/no-network TCI boot should
+        // not spend interpreted cycles probing GPU/USB/net.
+        // Everything else stays reachable via modloop after
+        // setup links /lib/modules.
+        var modules = ["virtio_blk", "squashfs", "loop",
+                       "overlay", "vfat"]
+        if config.enableNetwork { modules.append("virtio_net") }
+        if config.enableGraphics {
+            modules += ["virtio-gpu", "xhci-hcd", "usbhid",
+                        "hid-generic"]
+        }
         var bootargsList = [
             "console=ttyAMA0,115200",
             "earlycon=pl011,0x9000000",
-            "modules=virtio_blk,virtio_net,virtio-gpu,xhci-hcd,usbhid,hid-generic,squashfs,loop,overlay,vfat",
+            "modules=" + modules.joined(separator: ","),
             "pkgs=alpine-base",
             // Less guest work for the JIT to translate: quieter
             // boot logging, no CPU mitigations (meaningless under
@@ -446,6 +464,15 @@ final class Engine {
             "init_on_alloc=0",
             "init_on_free=0",
         ]
+        if mode == .tci {
+            // Interpreter-only guest cuts: THP compaction and
+            // entropy waits are pure interpreted overhead in a
+            // 1 GB diskless VM; trust the emulated CPU RNG and
+            // drop the virtio-rng device below.
+            bootargsList += ["transparent_hugepage=never",
+                             "random.trust_cpu=on",
+                             "printk.time=0"]
+        }
         if config.enableNetwork {
             bootargsList += ["ip=dhcp",
                 "alpine_repo=https://dl-cdn.alpinelinux.org/alpine/v3.21/main"]
@@ -499,7 +526,7 @@ final class Engine {
             "-nodefaults",
             "-no-reboot",
         ]
-        if !config.minimalDevices {
+        if !config.minimalDevices, mode != .tci {
             // Entropy, throttled: unthrottled virtio-rng can wake
             // the host constantly; 1 KB/s is plenty for a desktop.
             a += ["-device", "virtio-rng-pci,max-bytes=1024,period=1000"]

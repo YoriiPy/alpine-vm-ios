@@ -23,7 +23,8 @@ enum DeviceGovernor {
     /// Gentle+performance (speed profile) tolerates heat for FPS;
     /// aggressive+cool (battery/cold profiles) cuts early and hard.
     /// Critical heat is always respected — no setting cooks the phone.
-    static func decide(userLimit: Int, config: VMConfig) -> Decision {
+    static func decide(userLimit: Int, config: VMConfig,
+                       engineMode: EngineMode? = nil) -> Decision {
         let thermal = ProcessInfo.processInfo.thermalState
         let lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
         if !UIDevice.current.isBatteryMonitoringEnabled {
@@ -68,12 +69,16 @@ enum DeviceGovernor {
         if !charging, battery >= 0, battery < 0.15 {
             return Decision(fpsCap: saverCap, reason: "батарея ниже 15%")
         }
-        if !JITManager.isAvailable {
-            // Without JIT the guest is interpreted; presenting at
-            // 60 fps only burns battery re-showing stale frames.
-            let cap = config.governorAggressiveness == .gentle ? 45
-                : config.governorAggressiveness == .aggressive ? 20 : 30
-            return Decision(fpsCap: cap, reason: "без JIT гость не даёт 60 кадров")
+        if engineMode == .tci || !JITManager.isAvailable {
+            // Interpreted guest: every presented frame costs
+            // guest software rendering + Raw VNC rects on host
+            // cores the interpreter threads need. 20 FPS
+            // balanced (30 gentle / 15 aggressive) leaves those
+            // cores to TCI; a forced-TCI launch with JIT live
+            // must not present at the JIT 60 FPS cap either.
+            let cap = config.governorAggressiveness == .gentle ? 30
+                : config.governorAggressiveness == .aggressive ? 15 : 20
+            return Decision(fpsCap: cap, reason: "без JIT: кадры уступают ядра интерпретатору")
         }
         return Decision(fpsCap: caps[0], reason: "JIT включён, устройство холодное")
     }
