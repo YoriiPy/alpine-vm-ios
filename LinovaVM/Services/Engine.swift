@@ -514,7 +514,8 @@ final class Engine {
             // swapped back <2.5 s ago (same threshold as readyStable) = debugserver may not
             // answer the brk yet (Grok root-cause report).
             let tunnelAge = JITManager.tunnelAgeSeconds
-            let tunnelFresh = tunnelAge < 2.5
+            let tunnelFresh = tunnelAge
+                < LaunchConstants.tunnelStabilizationSeconds
             if mode == .jit, #available(iOS 26.0, *),
                JITManager.engineKind != "extract",
                !JITManager.isDebuggerAttachedNow || tunnelDead

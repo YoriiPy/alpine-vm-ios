@@ -539,6 +539,24 @@ final class VMController: ObservableObject {
         jitMonitorTimer?.tolerance = 0.1
     }
 
+    /// Resume gate for a paused JIT guest: same freshness
+    /// rule as launch (LaunchDecider wait-tunnel-fresh).
+    /// isReadyNow alone is live-at-an-instant: a tunnel
+    /// swapped in background and risen <2.5 s ago passes
+    /// it, and resuming sends the first TCG translation's
+    /// brk into a debugserver that may not answer yet —
+    /// the launch crash class, through the resume door.
+    /// TCI and pre-TXM entitlement JIT need no tunnel.
+    private var jitResumeGateOpen: Bool {
+        guard engineMode == .jit else { return true }
+        if #available(iOS 26.0, *),
+           JITManager.engineKind != "extract" {
+            let snap = TunnelMonitor.snapshot()
+            return snap.attached && snap.stable
+        }
+        return JITManager.isReadyNow
+    }
+
     private func refreshJITLive() {
         // One TunnelMonitor snapshot: attached and tunnel
         // from the same instant, one interface walk.
@@ -1210,9 +1228,12 @@ final class VMController: ObservableObject {
         // Keep the tunnel pause until JIT is live again;
         // refreshJITLive resumes it then.
         refreshJITLive()
-        if engineMode == .jit, !JITManager.isReadyNow {
+        if !jitResumeGateOpen {
+            // Dead OR fresh (<2.5 s) tunnel: keep the pause;
+            // the JIT monitor resumes by itself once the
+            // tunnel is stable, no second tap needed.
             jitPausedForTunnel = true
-            append("\n[JIT выключен, пауза.]\n")
+            append("\n[JIT-туннель не стабилен, пауза — продолжу сам.]\n")
             return
         }
         jitPausedForTunnel = false
@@ -1774,12 +1795,19 @@ final class VMController: ObservableObject {
         case .active:
             refreshJITLive()
             if state == .running, autoPaused {
-                if engineMode == .jit, !JITManager.isReadyNow {
-                    // Tunnel died in background: stay paused,
-                    // monitor resumes when JIT returns.
+                if !jitResumeGateOpen {
+                    // Tunnel died OR was swapped in background
+                    // and is still fresh (<2.5 s): stay paused.
+                    // Transfer pause ownership to the tunnel
+                    // pause — keeping autoPaused set deadlocked
+                    // the monitor's stable-resume branch (it
+                    // cleared jitPausedForTunnel but refused to
+                    // resume over autoPaused, which nothing
+                    // cleared until the next bg/fg cycle).
+                    autoPaused = false
                     jitPausedForTunnel = true
-                    bootStatus = "JIT выключен, гость на паузе."
-                    append("\n[JIT выключен в фоне, пауза.]\n")
+                    bootStatus = "Жду стабильный JIT-туннель, гость на паузе."
+                    append("\n[JIT в фоне не стабилен, пауза — продолжу сам.]\n")
                 } else {
                     autoPaused = false
                     if !jitPausedForTunnel { engine.resume() }

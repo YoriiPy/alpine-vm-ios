@@ -322,8 +322,8 @@ def contract_results(texts):
         "second JIT-lost is an honest error, not a hang")
     add("rc-failure-counted-once",
         "Counted once here" in eng
-        and "tunnelAge < 2.5" in eng,
-        "rc!=0 crash counted once, freshness threshold 2.5 everywhere")
+        and "< LaunchConstants.tunnelStabilizationSeconds" in eng,
+        "rc!=0 crash counted once, freshness threshold single-sourced")
     gov = texts.get("LinovaVM/Services/DeviceGovernor.swift", "")
     add("governor-min-caps-idle",
         "Every cap applies at once" in gov
@@ -514,6 +514,21 @@ def contract_results(texts):
         and "kernel_tests.cpp" in texts.get(
             ".github/workflows/build-ipa.yml", ""),
         "tunnel gap threshold above 2s poll, pause reason real, C++ tests in CI")
+    # Resume doors must apply the launch freshness rule:
+    # .active after background and manual resume() used
+    # isReadyNow (live instant, no tunnel age), so a tunnel
+    # swapped in background and risen <2.5 s ago resumed the
+    # JIT guest into a half-alive debugserver; and the dead-
+    # tunnel branch kept autoPaused set, deadlocking the
+    # monitor's stable-resume until the next bg/fg cycle.
+    add("resume-stable-gate",
+        vm.count("jitResumeGateOpen") >= 3
+        and "snap.attached && snap.stable" in vm
+        and re.search(r"autoPaused = false\s*\n\s*jitPausedForTunnel = true",
+                      vm) is not None
+        and "< LaunchConstants.tunnelStabilizationSeconds" in eng
+        and "tunnelAge < 2.5" not in eng,
+        "resume (bg return + manual) needs stable tunnel; pause ownership transfers; Engine threshold single-sourced")
     add("compat-memory-observer-once",
         "guard memoryPressureSource == nil" in vm
         and "memoryPaused" in vm,
@@ -912,6 +927,14 @@ def mutant_results(texts):
          "LaunchConstants.tunnelObservationGapNs",
          "1_000_000_000",
          "tunnel-observation-gap"),
+        ("resume gate stable dropped",
+         "LinovaVM/Services/VMController.swift",
+         "snap.attached && snap.stable", "snap.attached",
+         "resume-stable-gate"),
+        ("resume gate bypassed",
+         "LinovaVM/Services/VMController.swift",
+         "jitResumeGateOpen", "jitGateGone",
+         "resume-stable-gate"),
         ("gh recursive sign removed",
          ".github/workflows/build-ipa.yml",
          "Mach-O", "MachX", "ci-packaging-parity"),
