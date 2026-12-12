@@ -143,16 +143,24 @@ final class Engine {
         // JIT engine (same exported names). If dyld handed us
         // the JIT copy, entering it without a debugger is the
         // exact qemu_init crash — refuse with a clear error.
-        var info = Dl_info()
-        guard dladdr(i, &info) != 0, let fname = info.dli_fname
-        else {
-            throw EngineError.tciLoadFailed(
-                "qemu_init: образ не проверен, запуск отменён")
-        }
-        let image = String(cString: fname)
-        guard image.contains("qemu-tci-aarch64-softmmu") else {
-            throw EngineError.tciLoadFailed(
-                "qemu_init разрешился в чужой образ \(image), а не в TCI-движок")
+        // Check ALL THREE symbols, not just qemu_init: a
+        // mixed resolution (init from twin, main_loop from
+        // linked JIT) would enter JIT code on the second call.
+        for (sym, name) in [(i, "qemu_init"),
+                            (m, "qemu_main_loop"),
+                            (c, "qemu_cleanup")] {
+            var info = Dl_info()
+            guard dladdr(sym, &info) != 0,
+                  let fname = info.dli_fname else {
+                throw EngineError.tciLoadFailed(
+                    "\(name): образ не проверен, запуск отменён")
+            }
+            let image = String(cString: fname)
+            guard image.contains("qemu-tci-aarch64-softmmu")
+            else {
+                throw EngineError.tciLoadFailed(
+                    "\(name) разрешился в чужой образ \(image), а не в TCI-движок")
+            }
         }
         fnInit = unsafeBitCast(i, to: QemuInit.self)
         fnMainLoop = unsafeBitCast(m, to: QemuVoid.self)
@@ -195,6 +203,29 @@ final class Engine {
                 Stability.journalNow("engine downgraded JIT->TCI: JIT not live at start")
             } else {
                 throw EngineError.jitNotLive
+            }
+        }
+        if mode == .tci {
+            // Normalize HERE too: a JIT->TCI downgrade above
+            // carries the JIT launch plan (sound on, JIT tb,
+            // profile RAM/cores) into the interpreter — the
+            // 1.5.17 report (mode=tci, sound=true, ladder=3
+            // recorded but never applied, same crash attempt
+            // 5/6/7). After any qemu_init crash the ladder
+            // applies to TCI exactly as to JIT: sound off,
+            // 1 core, shrunk RAM/tb, minimal devices at 3.
+            let level = Stability.crashLadderLevel(
+                crashCount: JITManager.qemuInitCrashCount)
+            if level > 0 {
+                config = Stability.crashLadderConfig(
+                    config, level: level).config
+                Stability.journalNow(
+                    "tci crash ladder level \(level): sound off, shrunk plan")
+            } else {
+                config.cpuOverride = min(config.effectiveCores, 2)
+                config.memoryMB = min(config.memoryMB, 1024)
+                config.jitCacheOverrideMB = 64
+                config.graphicsMode = .software
             }
         }
         if mode == .tci, JITManager.engineKind != "extract",
@@ -431,7 +462,9 @@ final class Engine {
             // override) cuts TB flush/re-translation of hot
             // XFCE code; no debugger page-prep cost exists
             // here, unlike the JIT path's 32 MB cap.
-            let tb = min(max(config.effectiveTBSizeMB, 32), 64)
+            let tb = config.jitCacheOverrideMB != nil
+                ? min(max(config.effectiveTBSizeMB, 8), 64)
+                : min(max(config.effectiveTBSizeMB, 32), 64)
             return "tcg,thread=multi,tb-size=\(tb)"
         }
         // iOS 26/27 TXM + legacy.js: the code-cache region is

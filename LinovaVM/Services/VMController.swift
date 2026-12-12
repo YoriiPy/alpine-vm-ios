@@ -659,19 +659,6 @@ final class VMController: ObservableObject {
                     reason: "безопасный режим: 1 ядро, до 512 МБ, программная графика")
             append("[Безопасный режим включён]\n")
         }
-        let ladderLevel = mode == .jit
-            ? Stability.crashLadderLevel(
-                crashCount: JITManager.qemuInitCrashCount) : 0
-        if ladderLevel > 0 {
-            // Crash-recovery ladder after qemu_init crashes:
-            // each consecutive crash shrinks the next launch
-            // further instead of repeating one fixed safe config
-            // forever. Saved profile untouched; counter resets
-            // on first qemu_init success.
-            plan = Stability.crashLadderConfig(plan.config,
-                                               level: ladderLevel)
-            append("[Лестница восстановления после вылета qemu_init: ступень \(ladderLevel)/3]\n")
-        }
         if mode == .tci {
             // Maximal interpreter plan (1.4.4). Threaded TCI
             // runs one interpreter thread per vCPU, so a cool
@@ -718,6 +705,19 @@ final class VMController: ObservableObject {
             }
             plan = (config: slow,
                     reason: "TCI: \(slow.effectiveCores) ядра, \(slow.memoryMB) МБ")
+        }
+        // Crash ladder LAST, for BOTH modes: it used to run
+        // only for JIT and before the TCI plan, so a TCI
+        // qemu_init crash repeated the identical config
+        // (sound on, same RAM/cores) attempt after attempt
+        // while the marker claimed ladder=3. Now each crash
+        // shrinks the next launch whichever engine runs.
+        let ladderLevel = Stability.crashLadderLevel(
+            crashCount: JITManager.qemuInitCrashCount)
+        if ladderLevel > 0 {
+            plan = Stability.crashLadderConfig(plan.config,
+                                               level: ladderLevel)
+            append("[Лестница восстановления после вылета qemu_init: ступень \(ladderLevel)/3, звук выкл]\n")
         }
         append("[JIT/тепло: \(plan.reason)]\n")
         // Preflight the *planned* config: checking the full
