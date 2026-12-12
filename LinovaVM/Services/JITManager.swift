@@ -210,6 +210,9 @@ enum JITManager {
                 : "Туннель был (\(tunnel)): движок говорит legacy brk #0x69 и сам переходит на universal brk #0xf00d, если universal.js отклонил первый, поэтому дело вероятнее не в выборе скрипта, а в том, что скрипт не запустился/не дожил до нажатия «Продолжить» (Silent Audio и Always Run Scripts в StikDebug, скрипт выбран в LiveContainer, Use LiveContainer Bundle ID включён)."
             return "Вылет внутри qemu_init, хотя отладчик БЫЛ подключён (\(facts)). \(tunnelHint) Имя скрипта приложению не видно. Следующий запуск сам пойдёт по лестнице восстановления (ступень \(min(3, Int(field("attempt") ?? "1") ?? 1)) из 3: tb-size и устройства урезаются сильнее с каждым вылетом, профиль не трогается). Проверь: другой VPN выключен, LocalDevVPN включён, в LiveContainer для LinovaVM Launch with JIT + legacy.js (или universal.js) + Use LiveContainer Bundle ID, в StikDebug Silent Audio и Always Run Scripts, затем сразу «Запуск» без долгой паузы."
         }
+        if field("mode") == "tci" {
+            return "Вылет внутри qemu_init на TCI-движке без JIT (\(facts)): интерпретатору отладчик не нужен, дело не в StikDebug. Следующий запуск сам урежет план ещё сильнее; если повторяется — включи JIT (LocalDevVPN + StikDebug legacy.js) для запуска на JIT-движке."
+        }
         if traced == "false" {
             return "Вылет внутри qemu_init без отладчика (\(facts)): StikDebug отвалился между проверкой JIT и стартом движка. Включи LocalDevVPN + StikDebug (legacy.js) и нажми «Запуск»."
         }

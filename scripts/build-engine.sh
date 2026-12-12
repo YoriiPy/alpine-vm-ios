@@ -254,7 +254,12 @@ sub(
     # NOT $(case ...): macOS /bin/bash 3.2 cannot parse a case
     # pattern ")" inside $() in double quotes (CI aee9498:
     # build_dependencies.sh line 998 syntax error near newline).
-    '$(if [ "${PLATFORM%-tci}" != "$PLATFORM" ]; then echo --enable-tcg-threaded-interpreter; fi) '
+    # TCI flags must match UTM's TCI_BUILD_FLAGS exactly: the
+    # threaded interpreter's computed-goto handlers break under
+    # linker dedup/compact-unwind, hence -no_deduplicate,
+    # -random_uuid, -no_compact_unwind. 1.4.2 dropped them and
+    # the TCI twin crashed in qemu_init with no debugger.
+    '$(if [ "${PLATFORM%-tci}" != "$PLATFORM" ]; then echo --enable-tcg-threaded-interpreter --extra-cflags=-Wno-unused-command-line-argument --extra-ldflags=-Wl,-no_deduplicate --extra-ldflags=-Wl,-random_uuid --extra-ldflags=-Wl,-no_compact_unwind; fi) '
     '--target-list=aarch64-softmmu '
     '--enable-vnc --enable-vnc-jpeg --enable-slirp --disable-slirp-smbd '
     '--enable-ucontext --with-coroutine=libucontext '

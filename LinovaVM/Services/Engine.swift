@@ -70,11 +70,14 @@ final class Engine {
 
     enum EngineError: LocalizedError {
         case alreadyRan
+        case jitNotLive
         case tciLoadFailed(String)
         var errorDescription: String? {
             switch self {
             case .alreadyRan:
                 return "QEMU уже запускался в этом процессе. Закрой и снова открой приложение, чтобы запустить Linux ещё раз (ограничение движка, как в UTM)."
+            case .jitNotLive:
+                return "JIT не живой (нет отладчика или туннеля LocalDevVPN), а TCI-движка в этой сборке нет — запуск остановлен, чтобы приложение не вылетело в qemu_init. Включи LocalDevVPN + StikDebug (legacy.js) и запусти ещё раз."
             case .tciLoadFailed(let why):
                 return "TCI-движок без JIT не загрузился: \(why). Включи JIT (LocalDevVPN + StikDebug legacy.js) и запусти с JIT, либо переустанови приложение."
             }
@@ -100,14 +103,14 @@ final class Engine {
 
     private func resolveEngine(_ mode: EngineMode) throws {
         self.mode = mode
-        // Pre-iOS 26 JIT-only build: the linked engine itself
-        // falls back to interpretation without a debugger.
-        var linkedFallback = false
-        if #available(iOS 26.0, *) {} else { linkedFallback = true }
-        if mode == .jit || JITManager.engineKind == "extract"
-            || (linkedFallback && JITManager.tciEngineURL == nil) {
-            // Linked framework: JIT engine in dual/source/gpu
-            // builds, the TCI engine itself in extract builds.
+        // Hard rule (1.4.2 crash, attempt 6): a no-JIT launch
+        // NEVER runs the linked JIT engine, on any iOS. The
+        // linked framework is used only for a live-JIT launch,
+        // or in extract builds where the linked framework IS
+        // the TCI interpreter. .tci in a dual build always
+        // dlopens the interpreter twin; any failure is a clean
+        // on-screen error, never a qemu_init crash.
+        if mode == .jit || JITManager.engineKind == "extract" {
             fnInit = { qemu_init($0, $1, $2) }
             fnMainLoop = { qemu_main_loop() }
             fnCleanup = { qemu_cleanup() }
@@ -123,7 +126,8 @@ final class Engine {
                                   RTLD_LOCAL | RTLD_LAZY | RTLD_FIRST)
         else {
             throw EngineError.tciLoadFailed(
-                String(cString: dlerror()))
+                dlerror().map { String(cString: $0) }
+                    ?? "dlopen вернул NULL без причины")
         }
         // Intentionally never dlclose: QEMU runs once per
         // process and its threads/globals outlive the guest.
@@ -132,7 +136,20 @@ final class Engine {
               let c = dlsym(handle, "qemu_cleanup") else {
             throw EngineError.tciLoadFailed(
                 "нет qemu_init/qemu_main_loop/qemu_cleanup: "
-                + String(cString: dlerror()))
+                + (dlerror().map { String(cString: $0) } ?? "?"))
+        }
+        // Identity check: the resolved qemu_init must live in
+        // the TCI twin image, not in the already-loaded linked
+        // JIT engine (same exported names). If dyld handed us
+        // the JIT copy, entering it without a debugger is the
+        // exact qemu_init crash — refuse with a clear error.
+        var info = Dl_info()
+        if dladdr(i, &info) != 0, let fname = info.dli_fname {
+            let image = String(cString: fname)
+            guard image.contains("qemu-tci-aarch64-softmmu") else {
+                throw EngineError.tciLoadFailed(
+                    "qemu_init разрешился в чужой образ \(image), а не в TCI-движок")
+            }
         }
         fnInit = unsafeBitCast(i, to: QemuInit.self)
         fnMainLoop = unsafeBitCast(m, to: QemuVoid.self)
@@ -149,6 +166,29 @@ final class Engine {
         config.sanitize()
         guard !running else { return }
         guard !hasRun else { throw EngineError.alreadyRan }
+        // Re-decide HERE, not only in the controller: snapshot/
+        // preflight delays sit between the controller's choice
+        // and this call, and JIT can die in between (LocalDevVPN
+        // toggled, StikDebug detached). Without live JIT the
+        // launch always goes to TCI; with no TCI in the bundle
+        // it refuses cleanly. The JIT engine is never entered
+        // without a live debugger+tunnel on iOS 26/27.
+        var mode = mode
+        if mode == .jit, #available(iOS 26.0, *),
+           JITManager.engineKind != "extract",
+           !JITManager.isReadyNow {
+            if JITManager.hasTCIEngine {
+                mode = .tci
+                Stability.journalNow("engine downgraded JIT->TCI: JIT not live at start")
+            } else {
+                throw EngineError.jitNotLive
+            }
+        }
+        if mode == .tci, JITManager.engineKind != "extract",
+           !JITManager.hasTCIEngine {
+            throw EngineError.tciLoadFailed(
+                "qemu-tci-aarch64-softmmu.framework нет в бандле")
+        }
         // Resolve before hasRun: a dlopen failure is a clean,
         // retryable error (enable JIT and launch again), not
         // a spent one-shot engine.
@@ -338,11 +378,13 @@ final class Engine {
     static func accelArg(_ config: VMConfig,
                          mode: EngineMode = .jit) -> String {
         if mode == .tci {
-            // Threaded interpreter: no code cache to prepare,
-            // no debugger brk. Single TCG thread — extra vCPU
-            // threads only contend in the interpreter; the
-            // launch plan already caps cores/RAM for TCI.
-            return "tcg,thread=single,tb-size=16"
+            // Threaded interpreter (--enable-tcg-threaded-
+            // interpreter, as UTM SE ships): no code cache to
+            // prepare, no debugger brk. It is built for MTTCG
+            // (one interpreter thread per vCPU, plan caps at
+            // 2 cores); thread=single was the 1.4.2 qemu_init
+            // crash config (tb16, 2 cores, 768 MB, no debugger).
+            return "tcg,thread=multi,tb-size=16"
         }
         // iOS 26/27 TXM + legacy.js: the code-cache region is
         // prepared through the debugger breakpoint protocol.

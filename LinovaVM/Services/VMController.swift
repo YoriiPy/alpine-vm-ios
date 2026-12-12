@@ -519,10 +519,6 @@ final class VMController: ObservableObject {
             startJITWaitPoll()
             return
         }
-        let mode: EngineMode = (jitReady && !forceTCI
-            && JITManager.hasJITEngine) ? .jit : .tci
-        forceTCINextLaunch = false
-        engineMode = mode
         UserDefaults.standard.removeObject(forKey: "imageJustDownloaded")
         jitWaitManualOnly = false
         jitWaitCountdown = 0
@@ -534,6 +530,16 @@ final class VMController: ObservableObject {
         if config.ghostMode {
             await makeGhostBackup()
         }
+        // Engine choice LAST, after every await above: JIT can
+        // die during snapshot/ghost delays, and a stale
+        // jitReady must never send a dead tunnel into the JIT
+        // engine (1.4.2 qemu_init crash). Live JIT now -> JIT
+        // engine; anything else -> TCI, always. Engine.start
+        // re-checks once more and downgrades/refuses itself.
+        let mode: EngineMode = (JITManager.isReadyNow && !forceTCI
+            && JITManager.hasJITEngine) ? .jit : .tci
+        forceTCINextLaunch = false
+        engineMode = mode
         state = .booting
         bootStatus = mode == .jit
             ? "Запуск движка QEMU с JIT…"
