@@ -144,10 +144,81 @@ enum CrashDoctor {
     /// RAM/cores would fragment history into singletons.
     static func signature(_ stage: String) -> String {
         let f = parse(stage)
-        let tunnel = f["tunnel"] ?? "?"
-        let tclass = tunnel.hasPrefix("10.7.") ? "localdev"
-            : (tunnel == "none" ? "none" : "other")
-        return "crash.\(f["mode"] ?? "?").\(tclass).\(f["engine"] ?? "?")"
+        return signature(mode: f["mode"] ?? "?",
+                         tunnel: f["tunnel"] ?? "?",
+                         engine: f["engine"] ?? "?")
+    }
+
+    /// Same signature from live signals, for pre-launch
+    /// forecast (AutoPilot) where no marker exists yet.
+    static func signature(mode: String, tunnel: String,
+                          engine: String) -> String {
+        // Tunnel is irrelevant for TCI (no script to answer
+        // brk): bucketing by it would fragment TCI outcomes
+        // across VPN states and starve the forecast.
+        let tclass = mode == "tci" ? "any"
+            : (tunnel.hasPrefix("10.7.") ? "localdev"
+                : (tunnel == "none" ? "none" : "other"))
+        return "crash.\(mode).\(tclass).\(engine)"
+    }
+
+    /// Prior for the outcome forecast: TCI generates no
+    /// code and needs no script, so it starts optimistic;
+    /// JIT depends on an invisible StikDebug script, so it
+    /// starts neutral and must earn trust from outcomes.
+    private static func prior(mode: String)
+        -> (ok: Double, bad: Double) {
+        mode == "tci" ? (8, 1) : (2, 2)
+    }
+
+    /// Learned probability that THIS launch context
+    /// (mode × tunnel class × engine) passes qemu_init
+    /// cleanly, from recorded successes AND failures.
+    static func launchForecast(mode: String, tunnel: String,
+                               engine: String)
+        -> LocalAI.OutcomeForecast {
+        let p = prior(mode: mode)
+        return LocalAI.outcomeForecast(
+            signature(mode: mode, tunnel: tunnel, engine: engine),
+            priorSuccess: p.ok, priorFailure: p.bad)
+    }
+
+    static func launchForecast(stage: String)
+        -> LocalAI.OutcomeForecast {
+        let f = parse(stage)
+        return launchForecast(mode: f["mode"] ?? "?",
+                              tunnel: f["tunnel"] ?? "?",
+                              engine: f["engine"] ?? "?")
+    }
+
+    /// Explainable one-liner: estimate, uncertainty and
+    /// how much device history backs it. Thin data is
+    /// said out loud instead of dressed up as knowledge.
+    static func forecastLine(stage: String) -> String {
+        guard parse(stage)["mode"] != nil else {
+            return "Прогноз чистого qemu_init: нет маркера запуска, оценивать нечего"
+        }
+        let fc = launchForecast(stage: stage)
+        let pct = Int((fc.probability * 100).rounded())
+        let lo = Int((fc.lower * 100).rounded())
+        let hi = Int((fc.upper * 100).rounded())
+        let n = Int(fc.samples.rounded())
+        let basis = n < 3
+            ? "данных мало, оценка в основном априорная"
+            : "по \(n) исходам этого устройства"
+        return "Прогноз чистого qemu_init для этого контекста: ≈\(pct)% (90% интервал \(lo)–\(hi)%, \(basis); подпись \(signature(stage)))"
+    }
+
+    /// Record a real launch outcome. Success is recorded
+    /// by Engine at qemu_init rc=0, failure here / at rc!=0;
+    /// a gate refusal is NOT an outcome and records nothing.
+    static func recordLaunchOutcome(stage: String,
+                                    success: Bool) {
+        let f = parse(stage)
+        let p = prior(mode: f["mode"] ?? "?")
+        LocalAI.recordOutcome(signature(stage), success: success,
+                              priorSuccess: p.ok,
+                              priorFailure: p.bad)
     }
 
     /// Call once per real crash recovery (VMController).
@@ -155,6 +226,12 @@ enum CrashDoctor {
     /// report never inflates the learned prior.
     static func recordCrash(stage: String) {
         _ = LocalAI.recordPattern(signature(stage))
+        // Only a qemu_init death is a launch outcome; a kill
+        // while running (stage="running") must not poison
+        // the launch forecast of a context it never tested.
+        if stage.hasPrefix("qemu_init") {
+            recordLaunchOutcome(stage: stage, success: false)
+        }
     }
 
     /// Softmax confidence over hypotheses: scores become
@@ -383,6 +460,7 @@ enum CrashDoctor {
         lines.append("🩺 CrashDoctor: разбор вылета (локальная модель, без облака)")
         let risk = Stability.crashRisk()
         lines.append("Риск повторного вылета: \(risk)/100 (\(LocalAI.riskLabel(risk)))")
+        lines.append(forecastLine(stage: stage))
         lines.append("Маркер: \(stage)")
         if !f.isEmpty {
             lines.append("Поля: " + f.keys.sorted()

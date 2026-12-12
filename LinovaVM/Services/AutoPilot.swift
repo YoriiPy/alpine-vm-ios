@@ -263,19 +263,36 @@ enum AutoPilot {
         let charging = UIDevice.current.batteryState == .charging
             || UIDevice.current.batteryState == .full
         let host = ProcessInfo.processInfo.processorCount
+        // 🧠 Learned launch-risk forecast for this exact
+        // context (mode × tunnel × engine) from recorded
+        // qemu_init outcomes. Advisory only: it never
+        // changes the plan or overrides a safety shrink,
+        // it warns in the shown reason when this context
+        // has repeatedly failed on this device.
+        let fc = CrashDoctor.launchForecast(
+            mode: engineMode.rawValue,
+            tunnel: JITManager.tunnelState,
+            engine: JITManager.engineKind)
+        let forecastNote = fc.samples.rounded() >= 3
+            && fc.probability < 0.5
+            ? " · ⚠️ прогноз ИИ: чистый старт"
+                + " ≈\(Int((fc.probability * 100).rounded()))%"
+                + " по \(Int(fc.samples.rounded())) исходам"
+                + " этого устройства — без JIT надёжнее"
+            : ""
 
         if thermal == .critical || thermal == .serious || lowPower
             || (!charging && battery >= 0 && battery < 0.15) {
             // Eco launch: the governor launch plan already
             // shrank; auto mode agrees and says so.
             return (c, plan.reason
-                + " · 🤖 авто: экономия при запуске")
+                + " · 🤖 авто: экономия при запуске" + forecastNote)
         }
         if engineMode == .tci {
             // The maximal TCI plan (1.4.4) is already the auto
             // answer for the interpreter; do not fight it.
             return (c, plan.reason
-                + " · 🤖 авто: TCI-план по нагрузке устройства")
+                + " · 🤖 авто: TCI-план по нагрузке устройства" + forecastNote)
         }
         if thermal == .nominal, charging || battery < 0 || battery >= 0.5 {
             // Cool + JIT + power: performance launch. Cap cores
@@ -286,8 +303,8 @@ enum AutoPilot {
             c.cpuOverride = cores
             if c.memoryMB < 1024 { c.memoryMB = 1024 }
             return (c, plan.reason
-                + " · 🤖 авто: производительность (\(cores) ядра, \(c.memoryMB) МБ) — холодно, JIT, питание в норме")
+                + " · 🤖 авто: производительность (\(cores) ядра, \(c.memoryMB) МБ) — холодно, JIT, питание в норме" + forecastNote)
         }
-        return (c, plan.reason + " · 🤖 авто: баланс при запуске")
+        return (c, plan.reason + " · 🤖 авто: баланс при запуске" + forecastNote)
     }
 }

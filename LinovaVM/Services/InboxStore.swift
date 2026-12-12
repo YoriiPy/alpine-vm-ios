@@ -53,12 +53,19 @@ final class InboxStore: ObservableObject {
         defer { if scoped { src.stopAccessingSecurityScopedResource() } }
         // Never import a file bigger than free space: filling
         // the disk to zero breaks the guest disk and snapshots.
-        let srcSize = (try? src.resourceValues(
-            forKeys: [.fileSizeKey]).fileSize) ?? 0
+        // Regular files only: a folder/symlink reports size 0 or
+        // nil and copyItem would recurse unbounded past the guard.
+        let values = try? src.resourceValues(
+            forKeys: [.fileSizeKey, .isRegularFileKey])
+        guard values?.isRegularFile == true,
+              let srcSize = values?.fileSize else { return }
         let free = (try? folder.resourceValues(forKeys: [
             .volumeAvailableCapacityForImportantUsageKey])
             .volumeAvailableCapacityForImportantUsage) ?? 0
-        guard Int64(srcSize) <= free else { return }
+        // Keep a reserve: filling exactly to zero breaks the
+        // guest disk and snapshots just as surely as overflow.
+        let reserve: Int64 = 64 * 1024 * 1024
+        guard Int64(srcSize) + reserve <= free else { return }
         var dest = folder.appendingPathComponent(src.lastPathComponent)
         var n = 1
         while fm.fileExists(atPath: dest.path) {
@@ -87,9 +94,13 @@ final class InboxStore: ObservableObject {
     /// guest. Base64 in 512-char chunks over serial; the guest
     /// only needs coreutils/busybox base64, present in Alpine.
     func guestTransferLines(for item: Item) -> [String]? {
+        // Capped read: metadata size can lie (file grew, symlink),
+        // so never allocate the whole file before checking length.
         guard item.size <= Self.serialLimit,
               !item.name.contains("\n"), !item.name.contains("\r"),
-              let data = try? Data(contentsOf: item.url),
+              let handle = try? FileHandle(forReadingFrom: item.url),
+              let data = try? handle.read(
+                  upToCount: Int(Self.serialLimit) + 1),
               Int64(data.count) <= Self.serialLimit else { return nil }
         let b64 = data.base64EncodedString()
         let safeName = item.name.replacingOccurrences(of: "'", with: "_")

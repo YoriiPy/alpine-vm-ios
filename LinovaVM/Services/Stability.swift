@@ -36,7 +36,11 @@ enum Stability {
     private static func journalSync(_ event: String) {
         journalLock.lock()
         defer { journalLock.unlock() }
-        let line = "\(isoFormatter.string(from: Date())) \(event)\n"
+        // One event = one line: embedded newlines in file names
+        // must not forge journal entries or crash-risk signals.
+        let flat = event.components(separatedBy: .newlines)
+            .joined(separator: " ")
+        let line = "\(isoFormatter.string(from: Date())) \(flat)\n"
         let url = journalURL
         if let fh = try? FileHandle(forWritingTo: url) {
             defer { try? fh.close() }

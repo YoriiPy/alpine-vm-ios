@@ -219,6 +219,82 @@ enum LocalAI {
         return fast - slow
     }
 
+    // MARK: - Outcome forecast (Beta-Bernoulli, calibrated)
+
+    /// Forecast of a binary outcome (e.g. clean qemu_init)
+    /// learned from this device's real outcomes. Unlike
+    /// crashRisk (dates only, no context) and patternCount
+    /// (failures only, no denominator), this knows how often
+    /// the same context SUCCEEDED, so "crashed 3 times" is
+    /// distinguished from "crashed 3 of 30". The interval
+    /// keeps the model honest when data is thin: few samples
+    /// -> wide interval, estimate stays near the prior.
+    struct OutcomeForecast {
+        var probability: Double  // posterior mean, 0...1
+        var lower: Double        // approx. 90% interval
+        var upper: Double
+        var samples: Double      // effective observations
+    }
+
+    private static func outcomeCounts(
+        _ key: String, priorSuccess: Double,
+        priorFailure: Double) -> (ok: Double, bad: Double) {
+        let ok = UserDefaults.standard.object(
+            forKey: prefix + "out.ok." + key) as? Double
+        let bad = UserDefaults.standard.object(
+            forKey: prefix + "out.bad." + key) as? Double
+        // Corrupt/legacy values must not poison the posterior
+        // forever (same lesson as the NaN EMA above).
+        func sane(_ v: Double?, _ prior: Double) -> Double {
+            guard let v, v.isFinite, v >= 0 else { return prior }
+            return v
+        }
+        return (sane(ok, priorSuccess), sane(bad, priorFailure))
+    }
+
+    /// Record one real outcome. Stored counts decay 3% per
+    /// new outcome toward the prior, so history from an old
+    /// engine build/script gradually stops anchoring the
+    /// forecast after the setup changes — but never vanishes
+    /// in one step.
+    static func recordOutcome(_ key: String, success: Bool,
+                              priorSuccess: Double = 1,
+                              priorFailure: Double = 1) {
+        lock.lock()
+        defer { lock.unlock() }
+        let c = outcomeCounts(key, priorSuccess: priorSuccess,
+                              priorFailure: priorFailure)
+        let decay = 0.97
+        let ok = priorSuccess
+            + (c.ok - priorSuccess) * decay + (success ? 1 : 0)
+        let bad = priorFailure
+            + (c.bad - priorFailure) * decay + (success ? 0 : 1)
+        UserDefaults.standard.set(ok, forKey: prefix + "out.ok." + key)
+        UserDefaults.standard.set(bad, forKey: prefix + "out.bad." + key)
+    }
+
+    static func outcomeForecast(_ key: String,
+                                priorSuccess: Double = 1,
+                                priorFailure: Double = 1)
+        -> OutcomeForecast {
+        lock.lock()
+        defer { lock.unlock() }
+        let c = outcomeCounts(key, priorSuccess: priorSuccess,
+                              priorFailure: priorFailure)
+        let total = c.ok + c.bad
+        let mean = total > 0 ? c.ok / total : 0.5
+        // Beta variance; normal approx. is fine for a
+        // displayed interval, clamped to 0...1.
+        let variance = total > 0
+            ? (c.ok * c.bad) / (total * total * (total + 1)) : 0.25
+        let margin = 1.64 * sqrt(max(0, variance))
+        return OutcomeForecast(
+            probability: max(0, min(1, mean)),
+            lower: max(0, mean - margin),
+            upper: min(1, mean + margin),
+            samples: max(0, total - priorSuccess - priorFailure))
+    }
+
     // MARK: - Pattern memory (crash signatures)
 
     /// Count of a repeated pattern (e.g. crash signature).
