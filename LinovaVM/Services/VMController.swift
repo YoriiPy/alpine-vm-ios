@@ -195,6 +195,12 @@ final class VMController: ObservableObject {
     private var otherPauseOwnersHold: Bool {
         manualPaused || memoryPaused || jitPausedForTunnel
     }
+    /// Shutdown in progress: every pause-adding door
+    /// (manual/background/memory/tunnel) must stay shut
+    /// until exit/error, or the guest is paused mid-
+    /// poweroff and graceful stop degrades to the 15 s
+    /// unclean force-quit. Reset on exit/error/start.
+    private var shuttingDown = false
     private var lastInputAt = Date()
     private var idleTimer: Timer?
     // BOOST dynamic resolution state (Games profile only).
@@ -466,11 +472,13 @@ final class VMController: ObservableObject {
                 self?.firstFrameTimedOut = false
                 self?.firstFrameDeadline = nil
                 if self?.engineFailed == true {
+                    self?.shuttingDown = false
                     self?.state = .error
                     return
                 }
                 self?.vncWatchdog?.invalidate()
                 self?.resetThermalLadder()
+                self?.shuttingDown = false
                 self?.clearPauseOwners()
                 self?.append("\n[Alpine выключилась.]\n")
                 self?.vnc.disconnect()
@@ -499,6 +507,7 @@ final class VMController: ObservableObject {
                     object: nil)
                 self.vncWatchdog?.invalidate()
                 self.resetThermalLadder()
+                self.shuttingDown = false
                 self.clearPauseOwners()
                 self.vnc.disconnect()
                 self.usage.sessionStopped()
@@ -592,6 +601,16 @@ final class VMController: ObservableObject {
         Stability.journal("jit live \(wasLive) -> \(live) tunnel=\(tunnel)")
         guard state == .running, engineMode == .jit else { return }
         if wasLive, !live, !jitPausedForTunnel {
+            if shuttingDown {
+                // Tunnel died mid-poweroff: pausing would
+                // strand the shutdown until the 15 s timer,
+                // resuming/poweroff would brk into the dead
+                // debugger. Quit now — the same unclean exit
+                // the timer would force, without the hang.
+                append("\n[JIT-туннель умер при выключении — принудительная остановка.]\n")
+                engine.forceStop()
+                return
+            }
             // Tunnel/debugger died mid-run: pause the guest
             // instead of letting QEMU die on the next legacy
             // brk. The app stays open, JIT shows as off.
@@ -990,6 +1009,7 @@ final class VMController: ObservableObject {
                 engineMode = launched.mode
                 append("[Движок сам ушёл в \(launched.mode.label): JIT не живой на входе.]\n")
             }
+            shuttingDown = false
             markBootMilestone("engine", "Движок QEMU запущен")
             Stability.journal("guest started mode=\(engineMode.rawValue) profile=\(config.profile.rawValue) gpu=\(plan.config.graphicsMode.rawValue) safe=\(config.safeMode)")
             state = .running
@@ -1207,7 +1227,27 @@ final class VMController: ObservableObject {
     /// ACPI disabled, so the guest may never answer powerdown:
     /// fall back to QMP quit after 15 s instead of hanging forever.
     func stop() {
-        guard state == .running else { return }
+        guard state == .running, !shuttingDown else { return }
+        shuttingDown = true
+        if jitPausedForTunnel {
+            // Cannot resume to power off: the first TCG
+            // translation would brk into the dead debugger
+            // and crash the app. Serial poweroff into a
+            // paused guest is a dead letter too, so the old
+            // path just waited 15 s for the same unclean
+            // quit. Quit now, honestly labelled.
+            append("\n[JIT-туннель мёртв, гость на паузе — принудительная остановка без poweroff.]\n")
+            engine.forceStop()
+            return
+        }
+        if manualPaused || autoPaused || memoryPaused {
+            // poweroff/ACPI into a paused guest never runs:
+            // stop from pause used to hang 15 s and end in
+            // the unclean force-quit (snapshotAndRestart
+            // then cloned an unclean disk). Wake first.
+            clearPauseOwners()
+            engine.resume()
+        }
         append("\n[Выключение Alpine…]\n")
         engine.stop()
         Task { @MainActor [weak self] in
@@ -1220,19 +1260,21 @@ final class VMController: ObservableObject {
 
     func forceStop() {
         guard state == .running else { return }
+        // Escalation after a graceful stop stays allowed.
+        shuttingDown = true
         append("\n[Принудительная остановка]\n")
         engine.forceStop()
     }
 
     func pause() {
-        guard state == .running else { return }
+        guard state == .running, !shuttingDown else { return }
         manualPaused = true
         engine.pause()
         append("\n[Пауза]\n")
     }
 
     func resume() {
-        guard state == .running else { return }
+        guard state == .running, !shuttingDown else { return }
         manualPaused = false
         memoryPaused = false
         autoPaused = false
@@ -1773,7 +1815,8 @@ final class VMController: ObservableObject {
             // was meant to avoid, because this branch
             // refused to set memoryPaused over autoPaused.
             if event.contains(.critical),
-               self.state == .running, !self.memoryPaused {
+               self.state == .running, !self.memoryPaused,
+               !self.shuttingDown {
                 self.memoryPaused = true
                 self.engine.pause()
                 self.bootStatus =
@@ -1800,7 +1843,7 @@ final class VMController: ObservableObject {
                 UIApplication.shared.endBackgroundTask(bgID)
             }
             if state == .running, config.autoPauseEnabled,
-               !autoPaused {
+               !autoPaused, !shuttingDown {
                 autoPaused = true
                 engine.pause()
                 append("\n[Авто-пауза: приложение свёрнуто]\n")

@@ -538,10 +538,26 @@ def contract_results(texts):
     add("pause-owners-stack",
         vm.count("clearPauseOwners()") >= 3
         and "if !otherPauseOwnersHold" in vm
-        and "self.state == .running, !self.memoryPaused {" in vm
+        and "self.state == .running, !self.memoryPaused," in vm
         and "!self.autoPaused, !self.memoryPaused" not in vm
         and "if !jitPausedForTunnel { engine.resume() }" not in vm,
         "pause owners stack; fg return respects manual/memory; exit/error clear all owners")
+    # Shutdown vs pause: stop() from any pause sent serial
+    # poweroff into a paused guest (never runs), hung 15 s
+    # and ended in unclean force-quit; snapshotAndRestart
+    # cloned that unclean disk. Tunnel pause cannot resume
+    # to power off (brk into dead debugger) — quit at once.
+    # Pause doors (manual/bg/memory/tunnel-death) during
+    # shutdown re-stranded the poweroff the same way.
+    add("shutdown-vs-pause",
+        "guard state == .running, !shuttingDown else { return }" in vm
+        and vm.count("!shuttingDown") >= 4
+        and "!self.shuttingDown" in vm
+        and vm.count("shuttingDown = false") >= 4
+        and "if jitPausedForTunnel {" in vm
+        and "clearPauseOwners()\n            engine.resume()" in vm
+        and "JIT-туннель умер при выключении" in vm,
+        "stop wakes non-tunnel pause, tunnel pause quits at once, no pause door opens mid-shutdown")
     add("compat-memory-observer-once",
         "guard memoryPressureSource == nil" in vm
         and "memoryPaused" in vm,
@@ -952,6 +968,15 @@ def mutant_results(texts):
          "LinovaVM/Services/VMController.swift",
          "clearPauseOwners()", "clearOwnersGone()",
          "pause-owners-stack"),
+        ("shutdown pause doors reopened",
+         "LinovaVM/Services/VMController.swift",
+         "!shuttingDown", "true",
+         "shutdown-vs-pause"),
+        ("stop from pause not woken",
+         "LinovaVM/Services/VMController.swift",
+         "clearPauseOwners()\n            engine.resume()",
+         "engine.resume()",
+         "shutdown-vs-pause"),
         ("fg resume over other owners",
          "LinovaVM/Services/VMController.swift",
          "if !otherPauseOwnersHold", "if true",
