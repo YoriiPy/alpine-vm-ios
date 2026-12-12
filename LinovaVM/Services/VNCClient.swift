@@ -60,6 +60,23 @@ final class VNCClient: ObservableObject {
     private let fdLock = NSLock()
     private let publishLock = NSLock()
     private var thread: Thread?
+    /// Attempt bookkeeping for the VMController watchdog
+    /// (guarded by fdLock), from LinovaVM_fixed.zip: the
+    /// watchdog must never restart a connect/handshake that
+    /// is still making progress — connect() tears the live
+    /// attempt down, and a TCI guest keeps QEMU's main loop
+    /// busy so the RFB greeting can take far longer than
+    /// the old 5 s tick (stuck at 42%). Spaced reconnects
+    /// (1.5.42) plus this in-flight guard close both sides.
+    private var attemptInFlight = false
+    private var attemptStartedAt = Date.distantPast
+    private var attemptStage = ""
+    private var attemptFailure = ""
+    /// A healthy attempt gets this long (connect retries
+    /// 20 s + handshake timeout 20 s) before it counts
+    /// as stuck and the watchdog may replace it.
+    private static let attemptBudget: TimeInterval = 45
+    private static let handshakeTimeoutSec = 20
     private var width = 0
     private var height = 0
     private var pixels: [UInt8] = []   // BGRA
@@ -134,6 +151,10 @@ final class VNCClient: ObservableObject {
         fdLock.lock()
         generation += 1
         let gen = generation
+        attemptInFlight = true
+        attemptStartedAt = Date()
+        attemptStage = "подключаюсь к порту \(port)"
+        attemptFailure = ""
         fdLock.unlock()
         let t = Thread { [weak self] in self?.run(port: port, generation: gen) }
         t.name = "vnc-client"
@@ -148,6 +169,7 @@ final class VNCClient: ObservableObject {
     func disconnect() {
         fdLock.lock()
         generation += 1
+        attemptInFlight = false
         let old = fd
         fd = -1
         fdLock.unlock()
@@ -183,6 +205,48 @@ final class VNCClient: ObservableObject {
         fdLock.lock()
         defer { fdLock.unlock() }
         return generation == gen
+    }
+
+    /// True while a connect/handshake is still making
+    /// progress; older than `attemptBudget` = stuck.
+    var isAttemptInFlight: Bool {
+        fdLock.lock()
+        defer { fdLock.unlock() }
+        return attemptInFlight
+            && Date().timeIntervalSince(attemptStartedAt)
+                < Self.attemptBudget
+    }
+
+    /// Human phase / last failure for the boot screen and
+    /// journal: which RFB step is waiting or failed.
+    var attemptSummary: String {
+        fdLock.lock()
+        defer { fdLock.unlock() }
+        return attemptFailure.isEmpty
+            ? attemptStage : attemptFailure
+    }
+
+    private func setStage(_ gen: Int, _ text: String) {
+        fdLock.lock()
+        if generation == gen { attemptStage = text }
+        fdLock.unlock()
+    }
+
+    private func failAttempt(_ gen: Int, _ text: String) {
+        fdLock.lock()
+        if generation == gen {
+            attemptFailure = text
+            attemptInFlight = false
+        }
+        fdLock.unlock()
+        Stability.journal("vnc attempt failed: \(text)")
+    }
+
+    private func setReceiveTimeout(_ socketFD: Int32,
+                                   seconds: Int) {
+        var tv = timeval(tv_sec: seconds, tv_usec: 0)
+        setsockopt(socketFD, SOL_SOCKET, SO_RCVTIMEO, &tv,
+                   socklen_t(MemoryLayout<timeval>.size))
     }
 
     /// Live FPS that decays when frames stop arriving (the stored
@@ -289,14 +353,7 @@ final class VNCClient: ObservableObject {
         fdLock.lock()
         let socketFD = fd
         fdLock.unlock()
-        guard socketFD >= 0 else {
-            if isCurrent(gen) {
-                Stability.journal(
-                    "vnc tcp connect exhausted port=\(port)")
-            }
-            return
-        }
-        Stability.journal("vnc tcp connected port=\(port)")
+        guard socketFD >= 0 else { return }
         sendQueue.async { [weak self] in
             guard let self else { return }
             let bytes = Array(text.utf8.prefix(Self.clipboardCap))
@@ -349,12 +406,17 @@ final class VNCClient: ObservableObject {
 
     private func run(port: Int, generation gen: Int) {
         var socketFD: Int32 = -1
+        var lastErrno: Int32 = 0
         // QEMU starts listening during init; retry for a while.
         for _ in 0..<100 {
             guard isCurrent(gen) else { return }
             let s = socket(AF_INET, SOCK_STREAM, 0)
-            guard s >= 0 else { return }
+            guard s >= 0 else {
+                failAttempt(gen, "socket() errno=\(errno)")
+                return
+            }
             var addr = sockaddr_in()
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
             addr.sin_family = sa_family_t(AF_INET)
             addr.sin_port = UInt16(port).bigEndian
             addr.sin_addr.s_addr = inet_addr("127.0.0.1")
@@ -367,6 +429,9 @@ final class VNCClient: ObservableObject {
                 var one: Int32 = 1
                 setsockopt(s, Int32(IPPROTO_TCP), TCP_NODELAY,
                            &one, socklen_t(MemoryLayout<Int32>.size))
+                // No SIGPIPE if QEMU drops the link mid-write.
+                setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE,
+                           &one, socklen_t(MemoryLayout<Int32>.size))
                 // BOOST: a 1 MB receive buffer absorbs a full
                 // Raw frame burst (1280x720x4 = 3.7 MB in rects)
                 // without stalling QEMU's VNC writer mid-frame.
@@ -376,20 +441,48 @@ final class VNCClient: ObservableObject {
                 socketFD = s
                 break
             }
+            lastErrno = errno
             close(s)
             Thread.sleep(forTimeInterval: 0.2)
         }
-        guard socketFD >= 0 else { return }
+        guard socketFD >= 0 else {
+            if isCurrent(gen) {
+                Stability.journal(
+                    "vnc tcp connect exhausted port=\(port)")
+            }
+            failAttempt(gen, "порт \(port) не принимает "
+                + "подключения (errno=\(lastErrno)): "
+                + "VNC-сервер QEMU не слушает")
+            return
+        }
+        Stability.journal("vnc tcp connected port=\(port)")
         fdLock.lock()
         if generation == gen { fd = socketFD }
         fdLock.unlock()
         // Fresh connection: no buffered bytes may leak from
         // the previous session into this handshake.
         resetRecvBuffer()
-        guard isCurrent(gen), handshake(socketFD) else {
+        setStage(gen, "порт открыт, жду приветствие RFB")
+        // A silent server must not hang the attempt
+        // forever; lifted once the handshake is done.
+        setReceiveTimeout(socketFD,
+                          seconds: Self.handshakeTimeoutSec)
+        guard isCurrent(gen),
+              handshake(socketFD, generation: gen) else {
+            if isCurrent(gen) {
+                failAttempt(gen,
+                    "рукопожатие RFB: \(attemptSummary)")
+            }
             finish(socketFD, generation: gen)
             return
         }
+        setReceiveTimeout(socketFD, seconds: 0)
+        fdLock.lock()
+        if generation == gen {
+            attemptInFlight = false
+            attemptStage = "связь с экраном установлена"
+        }
+        fdLock.unlock()
         Stability.journal(
             "vnc handshake ok \(width)x\(height) "
             + "port=\(port), waiting first frame")
@@ -408,6 +501,7 @@ final class VNCClient: ObservableObject {
         let wasCurrent = generation == gen
         if wasCurrent {
             generation += 1
+            attemptInFlight = false
             if fd == socketFD { fd = -1 }
         }
         fdLock.unlock()
@@ -422,34 +516,60 @@ final class VNCClient: ObservableObject {
         }
     }
 
-    private func handshake(_ socketFD: Int32) -> Bool {
+    private func handshake(_ socketFD: Int32,
+                           generation gen: Int) -> Bool {
         // Server version "RFB 003.008\n"
         guard let version = recvExact(socketFD, 12),
               String(bytes: version, encoding: .ascii)?.hasPrefix("RFB ") == true
-        else { return false }
+        else {
+            setStage(gen, "сервер не прислал версию RFB за "
+                + "\(Self.handshakeTimeoutSec) с (главный "
+                + "цикл QEMU занят или порт чужой)")
+            return false
+        }
+        setStage(gen, "жду типы безопасности")
         var clientVersion = Array("RFB 003.008\n".utf8)
         send(&clientVersion, to: socketFD)
         // Security types
         guard let count = recvExact(socketFD, 1), count[0] > 0,
               let types = recvExact(socketFD, Int(count[0])),
-              types.contains(1) else { return false }   // 1 = None
+              types.contains(1) else {   // 1 = None
+            setStage(gen, "сервер не предложил вход без "
+                + "пароля (типы безопасности)")
+            return false
+        }
         var choice: [UInt8] = [1]
         send(&choice, to: socketFD)
         // Security result (RFB 3.8)
-        guard let result = recvExact(socketFD, 4), result == [0, 0, 0, 0] else { return false }
+        guard let result = recvExact(socketFD, 4),
+              result == [0, 0, 0, 0] else {
+            setStage(gen, "сервер отклонил вход (SecurityResult)")
+            return false
+        }
+        setStage(gen, "жду ServerInit")
         // ClientInit: shared
         var shared: [UInt8] = [1]
         send(&shared, to: socketFD)
         // ServerInit: width, height, pixel format (16), name length, name
-        guard let initMsg = recvExact(socketFD, 24) else { return false }
+        guard let initMsg = recvExact(socketFD, 24) else {
+            setStage(gen, "сервер не прислал ServerInit")
+            return false
+        }
         width = Int(initMsg[0]) << 8 | Int(initMsg[1])
         height = Int(initMsg[2]) << 8 | Int(initMsg[3])
         let nameLen = Int(initMsg[20]) << 24 | Int(initMsg[21]) << 16
                     | Int(initMsg[22]) << 8 | Int(initMsg[23])
         if nameLen > 0 {
-            guard nameLen <= 65_536, discardExact(socketFD, nameLen) else { return false }
+            guard nameLen <= 65_536,
+                  discardExact(socketFD, nameLen) else {
+                setStage(gen, "битое имя рабочего стола "
+                    + "в ServerInit")
+                return false
+            }
         }
         guard Self.validSize(width, height) else {
+            setStage(gen, "недопустимый размер экрана "
+                + "\(width)x\(height)")
             Stability.journal("vnc bad initial size \(width)x\(height)")
             return false
         }

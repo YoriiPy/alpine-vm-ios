@@ -211,6 +211,8 @@ def load_texts(root):
         "LinovaVM/Views/AssistantChatView.swift",
         "LinovaVM/Services/VMReadiness.swift",
         "LinovaVM/Services/VNCClient.swift",
+        "LinovaVM/Views/Glass.swift",
+        "tests/doctor.py",
     ]
     texts = {}
     for rel in rels:
@@ -470,6 +472,31 @@ def contract_results(texts):
         and "Подождать ещё" in texts.get(
             "LinovaVM/Views/DisplayView.swift", ""),
         "adaptive first-frame budget, no kill, wait-more, spaced reconnect, vnc/serial logs, ladder floors, no kernel-death spiral")
+    # 1.5.43 fixed.zip merge: watchdog never restarts a
+    # live VNC attempt, handshake has a timeout + stage,
+    # SO_NOSIGPIPE, doctor runs from any folder, pills
+    # short without double dot.
+    add("vnc-attempt-inflight",
+        "var isAttemptInFlight" in vnc_src
+        and "attemptBudget" in vnc_src
+        and "handshakeTimeoutSec = 20" in vnc_src
+        and "SO_NOSIGPIPE" in vnc_src
+        and "SO_RCVTIMEO" in vnc_src
+        and "attemptSummary" in vnc_src
+        and "vnc attempt failed" in vnc_src
+        and "vnc tcp connect exhausted" in vnc_src
+        and vm.count("!vnc.isAttemptInFlight") >= 2
+        and "self.vnc.isAttemptInFlight" in vm
+        and "phase=" in vm
+        and '"VPN"' in texts.get(
+            "LinovaVM/Views/ContentView.swift", "")
+        and "🟢 LocalDevVPN" not in texts.get(
+            "LinovaVM/Views/ContentView.swift", "")
+        and "fixedSize(horizontal: true" in texts.get(
+            "LinovaVM/Views/Glass.swift", "")
+        and "Path(__file__).resolve().parent.parent" in texts.get(
+            "tests/doctor.py", ""),
+        "watchdog waits live VNC attempt, handshake timeout/stage, NOSIGPIPE, short pills, doctor any-folder")
     add("compat-memory-observer-once",
         "guard memoryPressureSource == nil" in vm
         and "memoryPaused" in vm,
@@ -855,6 +882,10 @@ def mutant_results(texts):
          "LinovaVM/Services/LocalAssistant.swift",
          "survivalMode", "survivalRemoved",
          "ai-100-assistant-plans"),
+        ("vnc attempt guard removed",
+         "LinovaVM/Services/VNCClient.swift",
+         "isAttemptInFlight", "attemptGuardGone",
+         "vnc-attempt-inflight"),
         ("first-frame wait-more removed",
          "LinovaVM/Services/VMController.swift",
          "waitMoreForFirstFrame", "waitMoreGone",
@@ -1237,8 +1268,11 @@ def autofix(root: Path):
 
 def main():
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    # Default: project containing this script, not a
+    # hard-coded ~/workspace path (fixed.zip: every
+    # contract failed "source not found" elsewhere).
     root = Path(args[0]).expanduser() if args else \
-        Path.home() / "workspace/alpine-vm-ios"
+        Path(__file__).resolve().parent.parent
     sim = simulate_launch()
     acts = simulate_user_actions(root)
     findings = audit_invariants(root) + audit_swift(root)

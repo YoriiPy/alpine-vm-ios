@@ -1069,7 +1069,7 @@ final class VMController: ObservableObject {
         Stability.journal(
             "first-frame wait extended by user +"
             + "\(firstFrameBudgetSeconds)s")
-        if !vnc.connected {
+        if !vnc.connected, !vnc.isAttemptInFlight {
             lastVNCConnectAt = Date()
             vnc.connect(port: engine.selectedVNCPort
                         ?? config.vncPort)
@@ -1121,9 +1121,12 @@ final class VMController: ObservableObject {
                             : serialAge <= 30
                             ? "Linux грузится"
                             : "консоль молчит \(serialAge) с"
+                        let phase = self.vnc.attemptSummary
                         self.bootStatus = "Жду первый кадр "
                             + "экрана… \(elapsed) с · "
                             + serialNote
+                            + (phase.isEmpty
+                               ? "" : " · \(phase)")
                     }
                     if now.timeIntervalSince(
                         self.lastVNCWaitLogAt) >= 30 {
@@ -1139,6 +1142,10 @@ final class VMController: ObservableObject {
                 guard !self.vnc.connected,
                       self.waitingFirstFrame
                         || self.vncReconnects < 60 else { return }
+                // Never tear down a live attempt: spaced
+                // reconnects alone still restart a handshake
+                // that needs >15/30 s on a busy TCI guest.
+                if self.vnc.isAttemptInFlight { return }
                 let spacing: TimeInterval =
                     self.firstFrameBudgetSeconds > 180 ? 30 : 15
                 guard now.timeIntervalSince(
@@ -1150,7 +1157,8 @@ final class VMController: ObservableObject {
                     "vnc reconnect attempt "
                     + "\(self.vncReconnects) "
                     + "elapsed=\(elapsed)s "
-                    + "serialAge=\(serialAge)")
+                    + "serialAge=\(serialAge) "
+                    + "phase=\(self.vnc.attemptSummary)")
                 self.vnc.connect(
                     port: self.engine.selectedVNCPort
                         ?? self.config.vncPort)
@@ -1782,7 +1790,7 @@ final class VMController: ObservableObject {
             // VNC may have died frozen: nudge reconnect now,
             // not at the watchdog's next 5 s tick.
             if state == .running, config.enableGraphics,
-               !vnc.connected {
+               !vnc.connected, !vnc.isAttemptInFlight {
                 vnc.connect(port: engine.selectedVNCPort
                             ?? config.vncPort)
             }

@@ -78,6 +78,7 @@ struct StatusPill: View {
                 .foregroundStyle(.primary)
                 .lineLimit(1)
         }
+        .fixedSize(horizontal: true, vertical: true)
         .padding(.horizontal, 10)
         .padding(.vertical, 5)
         .liquidGlassTinted(color, cornerRadius: 999)

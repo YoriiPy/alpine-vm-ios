@@ -189,20 +189,25 @@ VStack(spacing: 0) {
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(.primary)
                 .lineLimit(1)
+                .minimumScaleFactor(0.7)
+                .layoutPriority(1)
                 .truncationMode(.tail)
                 .contentTransition(.numericText())
-            Spacer()
+            Spacer(minLength: 4)
+            // Pill already draws a coloured dot: no emoji
+            // in text (double dot), short labels that never
+            // truncate to «Local…» / «Быс…» (fixed.zip).
             StatusPill(text: vm.tunnelLive.hasPrefix(LaunchConstants.tunnelPrefix)
-                           ? "🟢 LocalDevVPN"
+                           ? "VPN"
                            : (vm.tunnelLive == "other-utun"
-                              ? "🟠 Чужой VPN" : "🔴 Нет туннеля"),
+                              ? "Чужой VPN" : "Нет VPN"),
                        color: vm.tunnelLive.hasPrefix(LaunchConstants.tunnelPrefix)
                            ? .green
                            : (vm.tunnelLive == "other-utun"
                               ? .orange : .red))
             if vm.state == .running || vm.state == .waitingJIT
                 || vm.state == .booting {
-                StatusPill(text: fastMode ? "⚡ Быстро" : "🐢 Медленно",
+                StatusPill(text: fastMode ? "Быстро" : "Медленно",
                            color: fastMode ? .green : .orange)
             }
         }
