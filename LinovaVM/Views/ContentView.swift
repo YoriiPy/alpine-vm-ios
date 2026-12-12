@@ -428,7 +428,8 @@ struct TerminalView: View {
     /// flush (5-10x/sec during boot), fighting the user's finger —
     /// felt as freezes while scrolling. Pause it for 6 s after a
     /// manual scroll; it resumes on its own.
-    @State private var lastManualScroll = Date.distantPast
+    private final class ScrollBox { var last = Date.distantPast }
+    @State private var scrollBox = ScrollBox()
 
     var body: some View {
         ScrollViewReader { proxy in
@@ -444,10 +445,10 @@ struct TerminalView: View {
             }
             .simultaneousGesture(
                 DragGesture(minimumDistance: 4)
-                    .onChanged { _ in lastManualScroll = Date() }
+                    .onChanged { _ in scrollBox.last = Date() }
             )
             .onChange(of: store.text) { _, _ in
-                if Date().timeIntervalSince(lastManualScroll) > 6 {
+                if Date().timeIntervalSince(scrollBox.last) > 6 {
                     proxy.scrollTo("bottom", anchor: .bottom)
                 }
             }

@@ -54,8 +54,12 @@ enum Stability {
 
     static func journalText() -> String {
         // Journal is append-only; never load it unbounded.
-        guard let handle = try? FileHandle(forReadingFrom: journalURL),
-              let data = try? handle.read(upToCount: 262_144)
+        guard let handle = try? FileHandle(forReadingFrom: journalURL)
+        else { return "Журнал пуст" }
+        // Append-only journal: read the tail, not ancient history.
+        let size = (try? handle.seekToEnd()) ?? 0
+        try? handle.seek(toOffset: size > 262_144 ? size - 262_144 : 0)
+        guard let data = try? handle.read(upToCount: 262_144)
         else { return "Журнал пуст" }
         return String(decoding: data, as: UTF8.self)
     }

@@ -96,7 +96,7 @@ struct AssistantChatView: View {
                 }
                 .padding()
             }
-            .onChange(of: messages.count) { _, _ in
+            .onChange(of: messages.last?.id) { _, _ in
                 if let last = messages.last {
                     withAnimation(.easeOut(duration: 0.2)) {
                         proxy.scrollTo(last.id, anchor: .bottom)
@@ -171,6 +171,11 @@ struct AssistantChatView: View {
                 .focused($inputFocused)
                 .disabled(busy)
                 .onSubmit { send(input) }
+                .onChange(of: input) { _, new in
+                    if new.count > 8_000 {
+                        input = String(new.prefix(8_000))
+                    }
+                }
             Button {
                 send(input)
             } label: {

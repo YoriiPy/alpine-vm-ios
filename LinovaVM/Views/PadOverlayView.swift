@@ -97,11 +97,13 @@ struct PadOverlayView: View {
     private func fingerDown(_ element: PadElement) {
         switch element.mode {
         case .momentary:
-            guard active.insert(element.id).inserted else { return }
+            guard !active.contains(element.id) else { return }
+            active.insert(element.id)
             press(element)
             haptic()
         case .turbo:
-            guard active.insert(element.id).inserted else { return }
+            guard !active.contains(element.id) else { return }
+            active.insert(element.id)
             haptic()
             startTurbo(element)
         case .hold:

@@ -1822,7 +1822,8 @@ final class VMController: ObservableObject {
     /// warnings also travel via onOutput, so kernel is only
     /// marked by guest markers, never by any output.
     private func noteGuestBootOutput(_ text: String) {
-        guard state == .booting || state == .running else { return }
+        guard state == .booting || state == .running,
+              !bootMilestones.contains("login") else { return }
         bootConsoleTail = String((bootConsoleTail + text).suffix(1024))
         let tail = bootConsoleTail
         if tail.contains("udhcpc:") || tail.contains("OpenRC")
@@ -1937,13 +1938,16 @@ final class VMController: ObservableObject {
 final class ConsoleStore: ObservableObject {
     @Published private(set) var text: String = ""
     private var pending: String = ""
+    private var pendingUTF8 = 0
     private var flushScheduled = false
 
     func append(_ chunk: String) {
         if pending.isEmpty { pending.reserveCapacity(8192) }
         pending += chunk
-        if pending.count > 32_000 {
+        pendingUTF8 += chunk.utf8.count
+        if pendingUTF8 > 32_000 {
             pending = String(pending.suffix(32_000))
+            pendingUTF8 = pending.utf8.count
         }
         guard !flushScheduled else { return }
         flushScheduled = true
@@ -1955,6 +1959,7 @@ final class ConsoleStore: ObservableObject {
 
     func clear() {
         pending = ""
+        pendingUTF8 = 0
         text = ""
     }
 
@@ -1963,6 +1968,7 @@ final class ConsoleStore: ObservableObject {
         guard !pending.isEmpty else { return }
         text += pending
         pending = ""
+        pendingUTF8 = 0
         if text.count > 24_000 {
             text = String(text.suffix(16_000))
         }
