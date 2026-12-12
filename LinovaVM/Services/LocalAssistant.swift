@@ -81,6 +81,20 @@ enum LocalAssistant {
             return Reply(text: "Можно просто попросить меня здесь: «перезапусти VM», «сделай снапшот», «поставь профиль Игры». Остановку и перезапуск я сначала подтвержу.")
         }
 
+        // 🤔 Ambiguous opposites: clarify, never guess.
+        // «запусти и выключи» used to execute whichever
+        // branch came first in code.
+        let wantsStart = contains(text, ["запусти", "включи linux",
+                                         "включи линукс", "старт"])
+        let wantsStop = contains(text, ["выключи", "останови", "стоп"])
+        if wantsStart && wantsStop
+            && !contains(text, ["звук", "авторежим", "авто режим"]) {
+            return Reply(text: "Уточни: запустить Linux или выключить? Оба сразу не делаю, чтобы не угадывать.")
+        }
+        if contains(text, ["пауз"]) && contains(text, ["сними с паузы", "возобнови"]) {
+            return Reply(text: "Уточни: поставить на паузу или снять с паузы?")
+        }
+
         // 🔓 Full access first: «выключи звук» is a setting,
         // not a VM stop; dangerous commands confirm first.
         if AssistantAccess.isCommand(text) {
@@ -235,7 +249,20 @@ enum LocalAssistant {
             return Reply(text: "Пожалуйста.")
         }
 
-        return Reply(text: "Не поняла запрос. Попробуй: «статус», «почему медленно?», «диагностика», «перезапусти VM», «сделай снапшот», «профиль Игры».")
+        // 🚫 No hallucinations: unknown topic = honest
+        // «не знаю», closest known intents as a question,
+        // never an invented answer or a guessed action.
+        let hints = closestHints(text)
+        if text.hasSuffix("?") || text.hasPrefix("что ")
+            || text.hasPrefix("почему") || text.hasPrefix("как ")
+            || text.hasPrefix("когда") || text.hasPrefix("где") {
+            return Reply(text: hints.isEmpty
+                ? "Не знаю. Я локальная модель LinovaVM: знаю состояние VM, JIT, профили, диагностику и команды Linux, остальное не выдумываю. Спроси «все команды»."
+                : "Точно не поняла. Ты про это: \(hints.joined(separator: ", "))? Напиши точнее, угадывать и выдумывать не буду.")
+        }
+        return Reply(text: hints.isEmpty
+            ? "Не поняла запрос и ничего не делаю. Попробуй: «статус», «почему медленно?», «диагностика», «перезапусти VM», «сделай снапшот», «профиль Игры», «все команды»."
+            : "Не уверена, что поняла. Ты про это: \(hints.joined(separator: ", "))? Уточни, чтобы я не сделала не то.")
     }
 
     static func status(_ c: Context) -> String {
@@ -304,10 +331,125 @@ enum LocalAssistant {
         return nil
     }
 
+    /// 🧠 Understanding layer: punctuation, stretched
+    /// letters («запустиии»), known typos/synonyms and
+    /// fuzzy keyword repair (edit distance 1, or 2 for
+    /// long words). Only command keywords are repaired,
+    /// free text (file names, guest commands) is matched
+    /// on the raw string elsewhere, so repair can never
+    /// rewrite user data. Ambiguity is NOT repaired:
+    /// two equally close keywords = leave the word and
+    /// let the clarification fallback ask.
+    private static let synonyms: [String: String] = [
+        "джит": "jit", "жид": "jit", "джыт": "jit",
+        "линукс": "linux", "линух": "linux", "линкс": "linux",
+        "снапшот": "снапшот", "снэпшот": "снапшот",
+        "снап": "снапшот", "снимок": "снапшот",
+        "рестарт": "перезапусти", "ребут": "перезапусти",
+        "вруби": "включи",
+        "запустить": "запусти", "стартуй": "запусти",
+        "выруби": "выключи", "отруби": "выключи",
+        "погаси": "выключи", "шатдаун": "выключи",
+        "тормозит": "медленно", "лагает": "медленно",
+        "фпс": "fps", "диагностика": "диагностику",
+        "статус": "статус", "состояние": "статус",
+        "пауза": "паузу", "заморозь": "паузу",
+        "профайл": "профиль",
+        "авторежим": "авто режим", "автопилот": "авто режим",
+        "помоги": "помощь", "хелп": "помощь",
+        "прив": "привет", "ку": "привет",
+        "спс": "спасибо", "благодарю": "спасибо",
+        "vm": "linux", "вм": "linux", "виртуалка": "linux",
+        "виртуалку": "linux",
+    ]
+
+    private static let keywords = [
+        "запусти", "выключи", "перезапусти", "останови",
+        "снапшот", "диагностику", "статус", "профиль",
+        "паузу", "медленно", "помощь", "команды",
+        "привет", "спасибо", "linux", "jit", "fps",
+        "продолжи", "возобнови", "скопируй",
+    ]
+
     private static func normalize(_ raw: String) -> String {
-        raw.lowercased()
+        var text = raw.lowercased()
             .replacingOccurrences(of: "ё", with: "е")
+        // Keep «?» (question guard) and «-», drop the rest
+        // of punctuation so «запусти!» and «запусти» match.
+        text = String(text.map { ch in
+            ch.isLetter || ch.isNumber || ch == " " || ch == "?"
+                || ch == "-" || ch == "/" || ch == "." || ch == "+" || ch == ":" ? ch : " "
+        })
+        let words = text.split(separator: " ").map { word -> String in
+            var w = String(word)
+            // Stretched letters: запустиии -> запусти.
+            w = w.replacingOccurrences(
+                of: "(.)\\1{2,}", with: "$1",
+                options: .regularExpression)
+            if let synonym = synonyms[w] { return synonym }
+            return repair(w)
+        }
+        return words.joined(separator: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Fuzzy repair of one word against command keywords.
+    /// Unique closest within threshold wins; a tie or a
+    /// short word is left untouched (clarify, don't guess).
+    private static func repair(_ word: String) -> String {
+        guard word.count >= 4, !keywords.contains(word) else {
+            return word
+        }
+        let limit = word.count >= 8 ? 2 : 1
+        var best: String?
+        var bestDistance = limit + 1
+        var tied = false
+        for keyword in keywords {
+            let d = editDistance(word, keyword, cap: limit)
+            if d < bestDistance {
+                best = keyword; bestDistance = d; tied = false
+            } else if d == bestDistance, d <= limit {
+                tied = true
+            }
+        }
+        return tied ? word : (best ?? word)
+    }
+
+    private static func editDistance(_ a: String, _ b: String,
+                                     cap: Int) -> Int {
+        let x = Array(a), y = Array(b)
+        if abs(x.count - y.count) > cap { return cap + 1 }
+        var prev = Array(0...y.count)
+        for i in 1...x.count {
+            var cur = [i] + Array(repeating: 0, count: y.count)
+            var rowMin = cur[0]
+            for j in 1...y.count {
+                cur[j] = min(prev[j] + 1, cur[j - 1] + 1,
+                             prev[j - 1] + (x[i - 1] == y[j - 1] ? 0 : 1))
+                rowMin = min(rowMin, cur[j])
+            }
+            if rowMin > cap { return cap + 1 }
+            prev = cur
+        }
+        return prev[y.count]
+    }
+
+    /// Closest known intents for the clarification
+    /// fallback: shared word prefixes, no invention.
+    private static func closestHints(_ text: String) -> [String] {
+        let intents: [(String, [String])] = [
+            ("«статус»", ["статус", "состояние", "работает"]),
+            ("«диагностика»", ["диагностик", "ошибк", "вылет", "краш"]),
+            ("«запусти linux»", ["запуск", "включи", "старт"]),
+            ("«выключи linux»", ["выключ", "останов", "стоп"]),
+            ("«перезапусти linux»", ["перезапуск", "рестарт"]),
+            ("«сделай снапшот»", ["снапшот", "снимок", "сохрани"]),
+            ("«почему медленно?»", ["медлен", "тормоз", "лагает", "fps"]),
+            ("«все команды»", ["команд", "умеешь", "помощь"]),
+        ]
+        return intents.filter { intent in
+            intent.1.contains { text.contains($0) }
+        }.map { $0.0 }
     }
 
     private static func contains(_ text: String, _ needles: [String]) -> Bool {
