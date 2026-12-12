@@ -167,10 +167,10 @@ VStack(spacing: 0) {
         case .running:
             if vm.bootProgress < 1 {
                 return "Запуск Linux · \(pct)%"
-                    + (JITManager.isAvailable ? " · JIT" : " · без JIT")
+                    + (vm.jitLive ? " · JIT" : " · без JIT")
             }
             return "Работает"
-                + (JITManager.isAvailable ? " · JIT" : " · без JIT")
+                + (vm.jitLive ? " · JIT" : " · без JIT")
         }
     }
     private var statusColor: Color {
@@ -193,8 +193,8 @@ VStack(spacing: 0) {
                 .foregroundStyle(.primary)
             Spacer()
             if vm.state == .waitingJIT || vm.state == .running {
-                StatusPill(text: JITManager.isAvailable ? "JIT" : "без JIT",
-                           color: JITManager.isAvailable ? .green : .orange)
+                StatusPill(text: vm.jitLive ? "⚡ JIT" : "без JIT",
+                           color: vm.jitLive ? .green : .orange)
             }
             Text("\(vm.config.profileDisplayName) · \(vm.config.cpuCores) CPU · \(vm.config.memoryMB) МБ")
                 .font(.footnote)

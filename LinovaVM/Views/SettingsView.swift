@@ -388,12 +388,12 @@ struct SettingsView: View {
     }
     @ViewBuilder private var section13: some View {
         Section(header: SectionTitle(text: "JIT", icon: "bolt.fill", color: .yellow)) {
-            StatusPill(text: JITManager.isAvailable
+            StatusPill(text: vm.jitLive
                            ? "⚡ JIT включён" : "JIT не подключён",
-                       color: JITManager.isAvailable ? .green : .orange)
+                       color: vm.jitLive ? .green : .orange)
             Text(JITManager.statusText)
                 .font(.footnote)
-                .foregroundStyle(JITManager.isAvailable ? .green : .orange)
+                .foregroundStyle(vm.jitLive ? .green : .orange)
             Text("iOS 26/27, A15+ (TXM): нужен StikDebug + legacy.js (не universal.js). LiveContainer: Settings → JIT → StikDebug; долгое нажатие LinovaVM → Settings → Launch with JIT → JIT Launch Script → legacy.js из папки StikDebug/scripts; LocalDevVPN включён; Run из LiveContainer. Без JIT Linux работает, но заметно медленнее.")
                 .font(.footnote)
                 .foregroundStyle(.secondary)

@@ -316,9 +316,11 @@ struct DisplayView: View {
                     .foregroundStyle(.orange)
                     .multilineTextAlignment(.center)
             }
-            StatusPill(text: JITManager.isAvailable
+            StatusPill(text: vm.jitPausedForTunnel
+                           ? "JIT выключен — гость на паузе"
+                           : vm.jitLive
                            ? "⚡ JIT включён" : "Без JIT — медленный режим",
-                       color: JITManager.isAvailable ? .green : .orange)
+                       color: vm.jitLive ? .green : .orange)
             Button("Закрыть") { showQuickMenu = false }
                 .tint(.secondary)
         }
@@ -623,7 +625,7 @@ struct LoadingOverlayView: View {
                     .font(.footnote)
                     .padding(.horizontal)
                 if vm.state == .waitingJIT {
-                    JITLightning(on: vm.jitAttachedNow)
+                    JITLightning(on: vm.jitLive)
                         .padding(14)
                         .liquidGlassTinted(.green, cornerRadius: 999)
                     Text(vm.jitWaitCountdown > 0
@@ -635,7 +637,7 @@ struct LoadingOverlayView: View {
                         .foregroundStyle(.primary)
                         .multilineTextAlignment(.center)
                         .padding(.horizontal)
-                    Text("P_TRACED: \(vm.jitAttachedNow ? "да" : "нет") · туннель: \(JITManager.tunnelState) · движок: \(JITManager.engineKind) · скрипт приложению не виден, нужен legacy.js")
+                    Text("P_TRACED: \(vm.jitAttachedNow ? "да" : "нет") · туннель: \(vm.tunnelLive) · движок: \(JITManager.engineKind) · скрипт приложению не виден, нужен legacy.js")
                         .font(.caption2.monospaced())
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
@@ -649,7 +651,7 @@ struct LoadingOverlayView: View {
                     }
                     .buttonStyle(AccentPillButtonStyle(color: .green))
                 }
-                if !JITManager.isAvailable {
+                if !vm.jitLive {
                     DisclosureGroup(isExpanded: $showJITHelp) {
                         Text(JITManager.statusText)
                             .font(.caption)

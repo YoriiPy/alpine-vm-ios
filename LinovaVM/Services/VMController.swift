@@ -45,6 +45,21 @@ final class VMController: ObservableObject {
     /// the pause can never wave a dead tunnel into qemu_init.
     @Published var jitWaitCountdown = 0
     @Published var jitAttachedNow = false
+    /// Live JIT truth, refreshed every 2 s in every state:
+    /// debugger attached NOW + LocalDevVPN tunnel up + source
+    /// engine. Toggling LocalDevVPN flips this (and every JIT
+    /// pill/lightning in the UI) without an app restart, a
+    /// re-download or a crash — JIT simply turns off/on.
+    @Published var jitLive = false
+    @Published var tunnelLive = "none"
+    /// Guest was QMP-paused by us because the tunnel died
+    /// mid-run: new TCG translations would brk into a dead
+    /// debugger and kill the process, so the guest waits
+    /// paused instead. Resumed automatically when the tunnel
+    /// and debugger are back.
+    @Published var jitPausedForTunnel = false
+    private var jitMonitorTimer: Timer?
+    private var manualPaused = false
     @Published var bootStartedAt: Date?
     @Published var config = VMConfig() {
         didSet {
@@ -209,6 +224,8 @@ final class VMController: ObservableObject {
                 }
                 self?.vncWatchdog?.invalidate()
                 self?.resetThermalLadder()
+                self?.jitPausedForTunnel = false
+                self?.manualPaused = false
                 self?.append("\n[Alpine выключилась. Чтобы запустить снова, перезапусти приложение — QEMU запускается один раз на процесс.]\n")
                 self?.vnc.disconnect()
                 self?.usage.sessionStopped()
@@ -230,6 +247,8 @@ final class VMController: ObservableObject {
                 self.engineFailed = true
                 self.vncWatchdog?.invalidate()
                 self.resetThermalLadder()
+                self.jitPausedForTunnel = false
+                self.manualPaused = false
                 self.vnc.disconnect()
                 self.usage.sessionStopped()
                 self.append("\n[Ошибка: \(message)]\n")
@@ -246,6 +265,56 @@ final class VMController: ObservableObject {
             Task { @MainActor in
                 self?.applyGovernor()
                 self?.applyThermalLadder()
+            }
+        }
+        startJITMonitor()
+    }
+
+    /// LocalDevVPN on/off must never crash the app: it only
+    /// flips JIT off/on. Poll debugger + tunnel every 2 s in
+    /// every state (cheap: one sysctl + getifaddrs). While the
+    /// guest runs, losing the tunnel pauses it via QMP before
+    /// a fresh TCG translation can brk into the dead debugger;
+    /// restoring LocalDevVPN + StikDebug resumes it in place.
+    /// While stopped/waiting, only the published status flips,
+    /// so JIT can be enabled at any moment with no restart and
+    /// no re-download (the waiting poll then auto-continues).
+    private func startJITMonitor() {
+        refreshJITLive()
+        jitMonitorTimer?.invalidate()
+        jitMonitorTimer = Timer.scheduledTimer(
+            withTimeInterval: 2, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.refreshJITLive() }
+        }
+    }
+
+    private func refreshJITLive() {
+        let attached = JITManager.isDebuggerAttachedNow
+        let tunnel = JITManager.tunnelState
+        let live = (JITManager.engineKind == "source"
+                    || JITManager.engineKind == "gpu")
+            && attached && tunnel != "none"
+        if jitAttachedNow != attached { jitAttachedNow = attached }
+        if tunnelLive != tunnel { tunnelLive = tunnel }
+        guard jitLive != live else { return }
+        let wasLive = jitLive
+        jitLive = live
+        Stability.journal("jit live \(wasLive) -> \(live) tunnel=\(tunnel)")
+        guard state == .running else { return }
+        if wasLive, !live, !jitPausedForTunnel, !manualPaused {
+            // Tunnel/debugger died mid-run: pause the guest
+            // instead of letting QEMU die on the next legacy
+            // brk. The app stays open, JIT shows as off.
+            jitPausedForTunnel = true
+            engine.pause()
+            bootStatus = "LocalDevVPN отключён — JIT выключен, гость на паузе. Включи LocalDevVPN обратно, запуск продолжится сам."
+            append("\n[⚡ LocalDevVPN отключён: JIT выключен, гость поставлен на паузу, приложение не вылетело. Включи LocalDevVPN + StikDebug обратно — продолжу сам.]\n")
+        } else if live, jitPausedForTunnel {
+            jitPausedForTunnel = false
+            if !autoPaused, !manualPaused {
+                engine.resume()
+                bootStatus = "JIT снова включён — гость продолжил работу."
+                append("\n[⚡ JIT снова включён: гость продолжил работу без перезапуска.]\n")
             }
         }
     }
@@ -601,12 +670,15 @@ final class VMController: ObservableObject {
 
     func pause() {
         guard state == .running else { return }
+        manualPaused = true
         engine.pause()
         append("\n[Пауза]\n")
     }
 
     func resume() {
         guard state == .running else { return }
+        manualPaused = false
+        jitPausedForTunnel = false
         engine.resume()
         append("\n[Продолжаем]\n")
     }
@@ -894,7 +966,7 @@ final class VMController: ObservableObject {
             append("\n[Авто-пауза: приложение свёрнуто]\n")
         } else if active, autoPaused {
             autoPaused = false
-            engine.resume()
+            if !jitPausedForTunnel { engine.resume() }
             applyGovernor()
             append("\n[Продолжаем после сворачивания]\n")
         }
