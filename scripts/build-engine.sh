@@ -383,12 +383,22 @@ if [ "${ALPINE_GPU_ENGINE:-0}" != "1" ]; then
   install_name_tool -id \
     "@rpath/qemu-tci-aarch64-softmmu.framework/qemu-tci-aarch64-softmmu" \
     "$TCI_DST/qemu-tci-aarch64-softmmu"
+  # LiveContainer: @executable_path is the HOST app, so the
+  # twin's @rpath deps (glib/pixman/slirp) must also resolve
+  # relative to the twin itself (@loader_path/../.. =
+  # guest Frameworks/). Without this dlopen fails or picks
+  # a host copy in LC while SideStore works.
+  install_name_tool -add_rpath "@loader_path/../.." \
+    "$TCI_DST/qemu-tci-aarch64-softmmu" 2>/dev/null || true
   if [ -f "$TCI_DST/Info.plist" ]; then
     /usr/libexec/PlistBuddy \
       -c "Set :CFBundleExecutable qemu-tci-aarch64-softmmu" \
       "$TCI_DST/Info.plist" 2>/dev/null || true
     /usr/libexec/PlistBuddy \
       -c "Set :CFBundleIdentifier com.gasan.alpinevm.qemu-tci-aarch64-softmmu" \
+      "$TCI_DST/Info.plist" 2>/dev/null || true
+    /usr/libexec/PlistBuddy \
+      -c "Set :CFBundleName qemu-tci-aarch64-softmmu" \
       "$TCI_DST/Info.plist" 2>/dev/null || true
   fi
   strip -x "$TCI_DST/qemu-tci-aarch64-softmmu" || true

@@ -88,6 +88,7 @@ final class GuestAudio {
         }
         self.ring = ring
         configureSession()
+        observeInterruptions()
         guard let format = AVAudioFormat(
             commonFormat: .pcmFormatFloat32,
             sampleRate: Double(Self.sampleRate),
@@ -188,6 +189,32 @@ final class GuestAudio {
         }
         sourceNode = nil
         if !fifoPath.isEmpty { unlink(fifoPath) }
+    }
+
+    private var interruptionObserver: NSObjectProtocol?
+    /// In LiveContainer the audio session belongs to the
+    /// host: a call/Siri/other guest interrupts it and
+    /// AVAudioEngine stays stopped forever — sound dead
+    /// until app restart. Restart on interruption end and
+    /// route change while the guest reader is alive.
+    private func observeInterruptions() {
+        if interruptionObserver != nil { return }
+        interruptionObserver = NotificationCenter.default
+            .addObserver(
+                forName: AVAudioSession.interruptionNotification,
+                object: nil, queue: .main) { [weak self] note in
+                guard let self, self.sourceNode != nil,
+                      let raw = note.userInfo?[
+                        AVAudioSessionInterruptionTypeKey]
+                        as? UInt,
+                      AVAudioSession.InterruptionType(
+                        rawValue: raw) == .ended
+                else { return }
+                self.configureSession()
+                if !self.engine.isRunning {
+                    try? self.engine.start()
+                }
+            }
     }
 
     private func configureSession() {

@@ -327,7 +327,7 @@ enum CrashDoctor {
         guard UserDefaults.standard.string(
                 forKey: "lastQemuCrashSignature")
                 == currentSignature else { return nil }
-        let info = Bundle.main.infoDictionary
+        let info = JITManager.guestInfo
         let currentApp = "\(info?["CFBundleShortVersionString"] as? String ?? "?").\(info?["CFBundleVersion"] as? String ?? "?")"
         if let crashApp = UserDefaults.standard.string(
                 forKey: "lastQemuCrashApp"),
@@ -337,11 +337,14 @@ enum CrashDoctor {
         let fc = launchForecast(mode: "jit", tunnel: "10.7.0.2",
                                 engine: JITManager.engineKind)
         let seen = LocalAI.patternCount(currentSignature)
-        guard fc.probability < 0.5
-                || (JITManager.qemuInitCrashCount >= 2
-                    && seen >= 2) else {
-            return nil
-        }
+        // LiveContainer script class: ONE qemu_init crash
+        // with live P_TRACED+10.7.* already proves the
+        // legacy.js path did not answer the brk (script
+        // missing/dead/wrong). Repeating it to satisfy a
+        // forecast threshold just crashes again on video.
+        // Fuse to TCI immediately; explicit JIT start and
+        // the 30-min window above still override.
+        _ = seen
         let pct = Int((fc.probability * 100).rounded())
         return "ИИ-предохранитель: JIT вылетал "
             + "\(JITManager.qemuInitCrashCount) раз подряд, "

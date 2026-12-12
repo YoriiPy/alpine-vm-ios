@@ -150,14 +150,28 @@ enum Stability {
         c.sanitize()
         let availableMB = Int(
             os_proc_available_memory() / 1024 / 1024)
-        let budget = availableMB > 0
+        var shrunkLC = false
+        var budget = availableMB > 0
             ? max(320, availableMB - memoryReserveMB(c)) : 800
+        // LiveContainer: jetsam limit is the HOST's, our
+        // increased-memory entitlement is stripped, and
+        // os_proc_available_memory in a fresh LC foreground
+        // overpromises — guest pages fault in over an hour
+        // and jetsam kills mid-work. Hard cap in LC
+        // regardless of the reported budget.
+        if JITManager.isLiveContainer {
+            budget = min(budget, 1024)
+            if c.memoryMB > 1024 {
+                c.memoryMB = 1024
+                shrunkLC = true
+            }
+        }
         let tbCap = 32 // TCI too, until proven on device
         let tb = min(c.effectiveTBSizeMB, tbCap)
         if c.jitCacheOverrideMB == nil || tb < c.effectiveTBSizeMB {
             c.jitCacheOverrideMB = tb
         }
-        var shrunk = false
+        var shrunk = shrunkLC
         while c.memoryMB + tb > budget, c.memoryMB > 256 {
             c.memoryMB = c.memoryMB > 1024 ? 1024
                 : c.memoryMB > 768 ? 768
@@ -176,7 +190,9 @@ enum Stability {
     }
 
     static func memoryReserveMB(_ config: VMConfig) -> Int {
-        var reserve = 192
+        // LC host process carries LiveContainer itself +
+        // other guests' residue; reserve more.
+        var reserve = JITManager.isLiveContainer ? 320 : 192
         if config.graphicsMode == .hardwareExperimental {
             reserve += 256
         }

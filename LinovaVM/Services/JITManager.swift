@@ -1,6 +1,11 @@
 import Foundation
 import Darwin
 
+/// Anchor symbol in OUR image for dladdr guest-bundle
+/// detection inside LiveContainer (see guestBundleURL).
+@_cdecl("linova_guest_anchor")
+private func linovaGuestAnchor() {}
+
 @_silgen_name("csops")
 private func csops(_ pid: pid_t, _ ops: UInt32,
                    _ useraddr: UnsafeMutableRawPointer,
@@ -109,10 +114,39 @@ enum JITManager {
     /// process, but hasTCIEngine/canRunWithoutJIT are read on
     /// start paths and UI evaluations — up to 3 fileExists
     /// syscalls each time bought nothing.
+    /// Guest bundle, NOT Bundle.main: inside LiveContainer
+    /// Bundle.main can be the HOST app, so every Frameworks/
+    /// resource/version lookup through it finds LiveContainer's
+    /// files (engineKind=unknown, TCI "missing", host version
+    /// in crash markers) while the real guest bundle sits
+    /// elsewhere. dladdr on our own symbol names the image
+    /// this code was loaded from — the guest executable —
+    /// regardless of who hosts the process.
+    static let guestBundleURL: URL = {
+        var info = Dl_info()
+        let anchor = unsafeBitCast(
+            linovaGuestAnchor as @convention(c) () -> Void,
+            to: UnsafeRawPointer.self)
+        if dladdr(anchor, &info) != 0,
+           let path = info.dli_fname {
+            let exe = URL(fileURLWithPath: String(cString: path))
+            // .../LinovaVM.app/LinovaVM -> .../LinovaVM.app
+            return exe.deletingLastPathComponent()
+        }
+        return Bundle.main.bundleURL
+    }()
+
+    static var guestInfo: [String: Any]? {
+        Bundle(url: guestBundleURL)?.infoDictionary
+            ?? Bundle.main.infoDictionary
+    }
+
     static let tciEngineURL: URL? = {
         let rel = "qemu-tci-aarch64-softmmu.framework/"
             + "qemu-tci-aarch64-softmmu"
-        var bases: [URL] = []
+        var bases: [URL] = [
+            guestBundleURL.appendingPathComponent("Frameworks"),
+        ]
         if let u = Bundle.main.privateFrameworksURL { bases.append(u) }
         bases.append(Bundle.main.bundleURL
             .appendingPathComponent("Frameworks"))
@@ -198,9 +232,20 @@ enum JITManager {
     /// Heuristic: guest app inside LiveContainer. The bundle then
     /// lives under LiveContainer's container, not its own .app.
     static let isLiveContainer: Bool = {
-        let path: String = Bundle.main.bundleURL.path
-        return path.contains("LiveContainer")
-            || ProcessInfo.processInfo.environment["LC_HOME_PATH"] != nil
+        let env = ProcessInfo.processInfo.environment
+        if env.keys.contains(where: { $0.hasPrefix("LC_") }) {
+            return true
+        }
+        let guest = guestBundleURL.path
+        if guest.contains("LiveContainer")
+            || Bundle.main.bundleURL.path.contains("LiveContainer") {
+            return true
+        }
+        // Host bundle != guest bundle: somebody else hosts us.
+        if Bundle.main.bundleURL.path != guest { return true }
+        // Installed apps live under Bundle/Application/<uuid>/;
+        // a guest under Documents/Applications/<uuid>/ is LC.
+        return guest.contains("/Documents/Applications/")
     }()
 
     /// Which QEMU engine(s) CI bundled (engine-kind.txt).
@@ -210,11 +255,21 @@ enum JITManager {
     /// older JIT-only stamps. Say so plainly instead of
     /// sending the user through StikDebug steps.
     static let engineKind: String = {
-        guard let url = Bundle.main.url(forResource: "engine-kind",
-                                        withExtension: "txt"),
-              let text = try? String(contentsOf: url, encoding: .utf8)
-        else { return "unknown" }
-        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Guest bundle first (Bundle.main may be the LC host),
+        // then host bundle, then fact-of-bundle: a TCI twin on
+        // disk + a linked JIT engine means dual even if the
+        // stamp file is unreachable in this LC mode.
+        for base in [guestBundleURL, Bundle.main.bundleURL] {
+            let url = base.appendingPathComponent("engine-kind.txt")
+            if let text = try? String(contentsOf: url,
+                                       encoding: .utf8) {
+                let kind = text.trimmingCharacters(
+                    in: .whitespacesAndNewlines)
+                if kind != "unknown", !kind.isEmpty { return kind }
+            }
+        }
+        if tciEngineURL != nil { return "dual" }
+        return "unknown"
     }()
 
     /// One-line facts for the error screen/journal. The script
@@ -319,10 +374,16 @@ enum JITManager {
             return "Движок не определён."
         }
         if isAvailable {
-            return "JIT включён."
+            // Debugger+tunnel live, but the StikDebug script
+            // name is invisible from inside: "No file
+            // selected" in LiveContainer looks exactly like
+            // this and dies on the first brk. Never promise.
+            return isLiveContainer
+                ? "Отладчик+туннель есть. Проверь legacy.js в LiveContainer, иначе вылет."
+                : "JIT включён."
         }
         if isLiveContainer {
-            return "JIT выключен — TCI."
+            return "JIT выключен — TCI. Для JIT: legacy.js + Launch with JIT в LiveContainer."
         }
         return "JIT выключен — TCI."
     }

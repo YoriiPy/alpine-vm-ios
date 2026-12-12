@@ -196,6 +196,8 @@ def load_texts(root):
         "LinovaVM/Models/VMConfig.swift",
         "LinovaVM/Views/SettingsView.swift",
         "project.yml", "CHANGELOG.md", "scripts/build-engine.sh",
+        "scripts/ci-build-ipa.sh",
+        "LinovaVM/Services/ImageStore.swift",
     ]
     texts = {}
     for rel in rels:
@@ -375,6 +377,35 @@ def contract_results(texts):
         "fullAccess(raw, text)" in la
         and "normalized: text" in aa,
         "recognition and execution use same normalized text")
+    # 12 LiveContainer adaptation (1.5.23)
+    add("lc-guest-bundle", "guestBundleURL" in jit
+        and "linova_guest_anchor" in jit
+        and "guestInfo" in jit,
+        "guest bundle via dladdr, not Bundle.main host")
+    add("lc-sockets-shortest", "socketDirectory" in texts.get(
+            "LinovaVM/Services/ImageStore.swift", "")
+        and "ImageStore.socketDirectory" in eng
+        and ">= 104" in eng,
+        "sockets in shortest dir, sun_path 104, pid suffix")
+    add("lc-memory-cap", "isLiveContainer" in st
+        and "budget = min(budget, 1024)" in st,
+        "LC jetsam cap regardless of reported budget")
+    add("lc-background", "handleScenePhase(_ phase: ScenePhase)" in vm
+        and "beginBackgroundTask" in vm
+        and "memoryPressure" in vm,
+        "background-only pause, journal, memory pressure")
+    add("lc-resume-jit-recheck",
+        vm.count("JITManager.isReadyNow") >= 2,
+        "resume re-checks JIT live, not stale flag")
+    add("lc-vnc-selected-port",
+        "engine.selectedVNCPort" in vm
+        and "vncReconnects = 0" in vm,
+        "VNC reconnect to selected port, budget resets")
+    ci = texts.get("scripts/ci-build-ipa.sh", "")
+    add("lc-ci-arm64-sign", "arm64-only" in ci
+        and "Mach-O" in ci and "@loader_path" in build
+        and "@loader_path/Frameworks" in proj,
+        "CI arm64-only, recursive sign, loader_path rpath")
     add("assistant-no-false-success",
         "restoreSnapshot(snap)" in aa and "? " in aa
         and "Встроенный ярлык" in aa,
@@ -411,6 +442,13 @@ def mutant_results(texts):
          "guest-marker-line-anchored"),
     ]
     out = []
+    mutants += [
+        ("guest bundle removed", "LinovaVM/Services/JITManager.swift",
+         "guestBundleURL", "hostBundleURL", "lc-guest-bundle"),
+        ("lc memory cap removed", "LinovaVM/Services/Stability.swift",
+         "budget = min(budget, 1024)", "budget = budget",
+         "lc-memory-cap"),
+    ]
     for name, rel, old, new, contract in mutants:
         mutated = dict(texts)
         if old not in mutated.get(rel, ""):

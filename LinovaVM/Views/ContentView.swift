@@ -57,7 +57,7 @@ struct ContentView: View {
                     .onDisappear { onboardingShown = true }
             }
             .onChange(of: scenePhase) { _, phase in
-                vm.handleScenePhase(active: phase == .active)
+                vm.handleScenePhase(phase)
             }
             .onAppear {
                 if !onboardingShown { showOnboarding = true }

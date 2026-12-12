@@ -7,6 +7,12 @@
 	     falls back to slow interpretation. See README "JIT". -->
 	<key>get-task-allow</key>
 	<true/>
+	<!-- Entitlement JIT (TrollStore/direct install). In
+	     LiveContainer guest entitlements are ignored and
+	     this is stripped harmlessly; JIT there comes from
+	     StikDebug on the LiveContainer process. -->
+	<key>com.apple.private.cs.dynamic-codesigning</key>
+	<true/>
 	<!-- Larger memory limit for the guest, when the signing identity
 	     allows it. Harmless if stripped by the signer. -->
 	<key>com.apple.developer.kernel.increased-memory-limit</key>

@@ -116,6 +116,7 @@ final class VMController: ObservableObject {
                 normalizingConfig = false
             }
             vnc.clipboardEnabled = config.clipboardSync
+        observeMemoryPressure()
             // No ShopiAutoReport.flush() here: didSet fires on
             // every stepper tick and flush decoded the queue
             // each time (POST storm on a slow endpoint). Flush
@@ -290,6 +291,10 @@ final class VMController: ObservableObject {
             // kernel boot. It does NOT prove the launch and
             // must not disarm ladder/breaker; login does.
             Task { @MainActor in
+                // Proven link resets the reconnect budget:
+                // 60 lifetime drops (LC background returns)
+                // must not kill reconnect forever.
+                self?.vncReconnects = 0
                 self?.markBootMilestone("screen",
                     "Первый кадр экрана (VNC) получен")
             }
@@ -941,7 +946,7 @@ final class VMController: ObservableObject {
                     self.bootStatus = "Жду первый кадр экрана (VNC), попытка \(self.vncReconnects)…"
                 }
                 Stability.journal("vnc reconnect attempt \(self.vncReconnects)")
-                self.vnc.connect(port: self.config.vncPort)
+                self.vnc.connect(port: self.engine.selectedVNCPort ?? self.config.vncPort)
             }
         }
         // Reconnect timing tolerates coalesced wakeups.
@@ -987,7 +992,8 @@ final class VMController: ObservableObject {
         // into a dead debugger — QEMU dies on the next brk.
         // Keep the tunnel pause until JIT is live again;
         // refreshJITLive resumes it then.
-        if engineMode == .jit, !jitLive {
+        refreshJITLive()
+        if engineMode == .jit, !JITManager.isReadyNow {
             jitPausedForTunnel = true
             append("\n[JIT выключен, пауза.]\n")
             return
@@ -1469,22 +1475,99 @@ final class VMController: ObservableObject {
     /// COMBO "auto-pause": backgrounding the app pauses the guest
     /// via QMP instead of letting iOS freeze/kill it mid-write;
     /// returning resumes only if we were the ones who paused.
-    func handleScenePhase(active: Bool) {
-        guard state == .running else { return }
-        // Resume must not depend on the toggle still being on:
-        // turning auto-pause off while backgrounded would
-        // otherwise leave the guest paused forever.
-        if !active, config.autoPauseEnabled, !autoPaused {
-            autoPaused = true
-            engine.pause()
-            append("\n[Авто-пауза: приложение свёрнуто]\n")
-        } else if active, autoPaused {
-            autoPaused = false
-            if !jitPausedForTunnel { engine.resume() }
-            applyGovernor()
-            append("\n[Продолжаем после сворачивания]\n")
+    /// LiveContainer lifecycle: .inactive (shade, call,
+    /// app-switcher) must NOT pause/resume churn the guest;
+    /// only .background pauses. Every transition is
+    /// journaled so a background kill is not later diagnosed
+    /// as an engine crash. Resume re-checks JIT live NOW:
+    /// the tunnel can die while frozen, and scenePhase
+    /// .active fires before the JIT monitor's first tick —
+    /// resuming on stale jitLive brk-crashes the guest.
+    private var memoryPressureSource: DispatchSourceMemoryPressure?
+    /// Jetsam reaction (was: none at all). In LiveContainer
+    /// the limit is the host's and guest pages fault in
+    /// gradually, so the kill lands mid-work, not at start.
+    /// Warning: journal + drop caches. Critical: pause the
+    /// guest (stops new fault-ins) and tell the user.
+    private func observeMemoryPressure() {
+        let source = DispatchSource.makeMemoryPressureSource(
+            eventMask: [.warning, .critical], queue: .main)
+        source.setEventHandler { [weak self] in
+            guard let self else { return }
+            let event = source.data
+            let avail = Int(os_proc_available_memory()
+                            / 1024 / 1024)
+            Stability.journalNow(
+                "memory pressure \(event) availMB=\(avail) lc=\(JITManager.isLiveContainer)")
+            URLCache.shared.removeAllCachedResponses()
+            if event.contains(.critical),
+               self.state == .running, !self.manualPaused,
+               !self.autoPaused {
+                self.autoPaused = true
+                self.engine.pause()
+                self.bootStatus =
+                    "Мало памяти — гость на паузе, чтобы не вылететь."
+                self.append(
+                    "\n[Давление памяти: пауза против jetsam.]\n")
+            }
+        }
+        source.resume()
+        memoryPressureSource = source
+    }
+
+    func handleScenePhase(_ phase: ScenePhase) {
+        Stability.journalNow(
+            "scenePhase=\(phase) state=\(state) lc=\(JITManager.isLiveContainer)")
+        switch phase {
+        case .background:
+            // Brief background task so the QMP stop and the
+            // journal actually land before iOS freezes us
+            // (in LC the guest is first jetsam candidate).
+            var bgID: UIBackgroundTaskIdentifier = .invalid
+            bgID = UIApplication.shared.beginBackgroundTask(
+                withName: "linova-background-pause") {
+                UIApplication.shared.endBackgroundTask(bgID)
+            }
+            if state == .running, config.autoPauseEnabled,
+               !autoPaused {
+                autoPaused = true
+                engine.pause()
+                append("\n[Авто-пауза: приложение свёрнуто]\n")
+            }
+            if bgID != .invalid {
+                DispatchQueue.main.asyncAfter(
+                    deadline: .now() + 2) {
+                    UIApplication.shared.endBackgroundTask(bgID)
+                }
+            }
+        case .active:
+            refreshJITLive()
+            if state == .running, autoPaused {
+                if engineMode == .jit, !JITManager.isReadyNow {
+                    // Tunnel died in background: stay paused,
+                    // monitor resumes when JIT returns.
+                    jitPausedForTunnel = true
+                    bootStatus = "JIT выключен, гость на паузе."
+                    append("\n[JIT выключен в фоне, пауза.]\n")
+                } else {
+                    autoPaused = false
+                    if !jitPausedForTunnel { engine.resume() }
+                    applyGovernor()
+                    append("\n[Продолжаем после сворачивания]\n")
+                }
+            }
+            // VNC may have died frozen: nudge reconnect now,
+            // not at the watchdog's next 5 s tick.
+            if state == .running, config.enableGraphics,
+               !vnc.connected {
+                vnc.connect(port: engine.selectedVNCPort
+                            ?? config.vncPort)
+            }
+        default:
+            break
         }
     }
+
 
     /// COMBO "preset with checkpoint": before installing a preset,
     /// commit the current system state (lbu) and stamp a marker, so

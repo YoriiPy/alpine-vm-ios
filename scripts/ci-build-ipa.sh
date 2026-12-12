@@ -98,6 +98,17 @@ for fw in sorted(present):
 if missing:
     sys.exit(f"Missing @rpath frameworks: {sorted(missing)}")
 print("All @rpath dependencies present:", len(present), "frameworks")
+# LiveContainer process is arm64: an arm64e slice or a
+# minos above the deployment target kills the linked
+# engine before main / TCI at dlopen, with no UI at all.
+for fw in sorted(present):
+    binary = fw_dir / f"{fw}.framework" / fw
+    archs = subprocess.run(["lipo", "-archs", str(binary)],
+        capture_output=True, text=True).stdout.split()
+    if archs != ["arm64"]:
+        sys.exit(f"{fw}: archs {archs}, need exactly [arm64] "
+                 f"(LiveContainer host is arm64)")
+print("All frameworks arm64-only (LiveContainer-safe)")
 PYEOF
 
 echo "== Sync project.yml framework list =="
@@ -155,6 +166,16 @@ plutil -p "$APP/Info.plist" | head -30 || true
 # never reach SideStore/AltStore to preserve. Frameworks first,
 # then the app (deep signing would stamp app entitlements onto
 # every framework).
+# Recursive: nested Mach-O inside frameworks (gstreamer
+# plugins, MoltenVK) must carry a signature too — the
+# LiveContainer re-signer may only walk linked deps, and
+# an ad-hoc foreign-team nested binary dies in dyld
+# library validation at dlopen.
+find "$APP/Frameworks" -type f | while read -r f; do
+  if file "$f" | grep -q "Mach-O"; then
+    codesign --force --sign - "$f" 2>/dev/null || true
+  fi
+done
 for fw in "$APP"/Frameworks/*.framework; do
   [ -d "$fw" ] || continue
   codesign --force --sign - "$fw"

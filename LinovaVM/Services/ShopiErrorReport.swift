@@ -49,7 +49,7 @@ enum ShopiErrorReport {
     }
 
     private static func build() -> String {
-        let info = Bundle.main.infoDictionary
+        let info = JITManager.guestInfo
         let version = info?["CFBundleShortVersionString"]
             as? String ?? "?"
         let build = info?["CFBundleVersion"] as? String ?? "?"

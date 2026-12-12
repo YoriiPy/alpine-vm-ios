@@ -321,20 +321,23 @@ final class Engine {
         // for a name we chose: relocate to short names in
         // tmp, and only fail with the exact lengths shown.
         var paths = paths
-        if paths.serialSocket.path.utf8.count >= 100
-            || paths.qmpSocket.path.utf8.count >= 100 {
-            let tmp = FileManager.default.temporaryDirectory
-            let ser = tmp.appendingPathComponent("lv-ser.sock")
-            let qmp = tmp.appendingPathComponent("lv-qmp.sock")
+        if paths.serialSocket.path.utf8.count >= 104
+            || paths.qmpSocket.path.utf8.count >= 104 {
+            // Relocate to the REAL shortest writable dir
+            // (1.5.22 "relocated" into the same tmp: no-op).
+            let dir = ImageStore.socketDirectory
+            let tag = ProcessInfo.processInfo.processIdentifier % 100000
+            let ser = dir.appendingPathComponent("lv\(tag)s.sock")
+            let qmp = dir.appendingPathComponent("lv\(tag)q.sock")
             Stability.journalNow(
                 "socket paths too long (serial=\(paths.serialSocket.path.utf8.count) qmp=\(paths.qmpSocket.path.utf8.count) bytes), relocated to \(ser.path) / \(qmp.path)")
             paths.serialSocket = ser
             paths.qmpSocket = qmp
         }
-        guard paths.serialSocket.path.utf8.count < 100,
-              paths.qmpSocket.path.utf8.count < 100 else {
+        guard paths.serialSocket.path.utf8.count < 104,
+              paths.qmpSocket.path.utf8.count < 104 else {
             throw EngineError.badSocketPath(
-                "путь сокета длиннее 100 байт даже с коротким именем: serial=\(paths.serialSocket.path) (\(paths.serialSocket.path.utf8.count) байт), qmp=\(paths.qmpSocket.path) (\(paths.qmpSocket.path.utf8.count) байт). Запуск отменён до QEMU.")
+                "путь сокета длиннее 104 байт (sun_path) даже в самом коротком каталоге: serial=\(paths.serialSocket.path) (\(paths.serialSocket.path.utf8.count) байт), qmp=\(paths.qmpSocket.path) (\(paths.qmpSocket.path.utf8.count) байт). Запуск отменён до QEMU.")
         }
         // Port probe is advisory, never a hard gate: if every
         // bind probe fails (sandbox/LiveContainer may deny
@@ -431,8 +434,8 @@ final class Engine {
             // inside it (TXM/JIT brk without legacy.js) kills
             // the process, so the reason must already be on
             // disk for the next launch to show it on screen.
-            let appVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
-            let appBuild = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"
+            let appVer = JITManager.guestInfo?["CFBundleShortVersionString"] as? String ?? "?"
+            let appBuild = JITManager.guestInfo?["CFBundleVersion"] as? String ?? "?"
             let availMB = Int(os_proc_available_memory() / 1024 / 1024)
             let ios = ProcessInfo.processInfo.operatingSystemVersion
             let stage = "qemu_init engine=\(JITManager.engineKind) mode=\(mode.rawValue) pTraced=\(JITManager.isDebuggerAttachedNow) csDebugged=\(JITManager.isDebuggerAttached) tunnel=\(JITManager.tunnelState) attempt=\(JITManager.qemuInitCrashCount + 1) liveContainer=\(JITManager.isLiveContainer) accel=\(Self.accelArg(config, mode: mode)) sound=\(config.soundEnabled) gpu=\(config.graphicsMode.machineCode) cores=\(config.effectiveCores) ramMB=\(config.memoryMB) ladder=\(Stability.crashLadderLevel(crashCount: JITManager.qemuInitCrashCount)) cpu=\(config.cpuModelOverride ?? "max") minimal=\(config.minimalDevices) availMB=\(availMB) ios=\(ios.majorVersion).\(ios.minorVersion) app=\(appVer).\(appBuild)"

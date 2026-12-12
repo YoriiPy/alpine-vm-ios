@@ -96,16 +96,42 @@ actor ImageStore {
     var diskPath: URL { documents.appendingPathComponent("alpine-disk.img") }
     var sharedFolder: URL { documents.appendingPathComponent("Shared", isDirectory: true) }
     var snapshotsFolder: URL { documents.appendingPathComponent("Snapshots", isDirectory: true) }
+    /// Shortest writable directory wins: sun_path is 104
+    /// bytes and LiveContainer container paths are long.
+    /// tmp is usually shortest, but Caches/Documents win in
+    /// some LC modes — measure, never assume. Pid suffix:
+    /// two LC guests sharing a tmp must not unlink each
+    /// other's live serial/QMP sockets.
+    static var socketDirectory: URL {
+        let fm = FileManager.default
+        var dirs = [fm.temporaryDirectory]
+        for kind in [FileManager.SearchPathDirectory.cachesDirectory,
+                     .documentDirectory,
+                     .applicationSupportDirectory] {
+            if let u = fm.urls(for: kind, in: .userDomainMask).first {
+                dirs.append(u)
+            }
+        }
+        return dirs.min {
+            $0.path.utf8.count < $1.path.utf8.count
+        } ?? fm.temporaryDirectory
+    }
+    private var pidTag: String {
+        String(ProcessInfo.processInfo.processIdentifier % 100000)
+    }
     var serialSocket: URL {
-        FileManager.default.temporaryDirectory.appendingPathComponent("lv-ser.sock")
+        Self.socketDirectory
+            .appendingPathComponent("lv\(pidTag)s.sock")
     }
     var qmpSocket: URL {
-        FileManager.default.temporaryDirectory.appendingPathComponent("lv-qmp.sock")
+        Self.socketDirectory
+            .appendingPathComponent("lv\(pidTag)q.sock")
     }
     /// FIFO the QEMU wav audiodev writes guest PCM into
     /// (see GuestAudio); tmp, never persisted.
     var audioFIFO: URL {
-        FileManager.default.temporaryDirectory.appendingPathComponent("linovavm-audio.fifo")
+        Self.socketDirectory.appendingPathComponent(
+            "lv\(ProcessInfo.processInfo.processIdentifier % 100000).fifo")
     }
 
     private func folder(for pack: ImagePack) -> URL {
