@@ -133,7 +133,7 @@ jobs:
         run: |
           ls -d Frameworks/virglrenderer*.framework >/dev/null 2>&1 || { echo "::error::gpu engine missing virglrenderer framework"; ls Frameworks; exit 1; }
           ls -d Frameworks/vulkan*.framework >/dev/null 2>&1 || { echo "::error::gpu engine missing vulkan framework"; ls Frameworks; exit 1; }
-          strings Frameworks/qemu-aarch64-softmmu.framework/qemu-aarch64-softmmu | grep -q "virtio-gpu-gl" || { echo "::error::gpu engine binary has no virtio-gpu-gl device"; exit 1; }
+          grep -a -q "virtio-gpu-gl" Frameworks/qemu-aarch64-softmmu.framework/qemu-aarch64-softmmu || { echo "::error::gpu engine binary has no virtio-gpu-gl device"; exit 1; }
           echo "GPU engine verified: virglrenderer + vulkan + virtio-gpu-gl" >> "$GITHUB_STEP_SUMMARY"
 
       # Save cache only for the engine actually requested and only

@@ -417,9 +417,12 @@ if [ "${ALPINE_GPU_ENGINE:-0}" != "1" ]; then
   # The twin must export the three entry points the app
   # dlsyms (RTLD_NOW at runtime: a missing one is a clean
   # error there, but catch it here where it is fixable).
+  TCI_EXPORTS="$(nm -gU "$TCI_DST/qemu-tci-aarch64-softmmu")"
   for sym in qemu_init qemu_main_loop qemu_cleanup; do
-    nm -gU "$TCI_DST/qemu-tci-aarch64-softmmu" | grep -q " _${sym}$" \
-      || { echo "ERROR: TCI twin does not export $sym" >&2; exit 1; }
+    case "$TCI_EXPORTS" in
+      *" _${sym}"$'\n'*|*" _${sym}") ;;
+      *) echo "ERROR: TCI twin does not export $sym" >&2; exit 1 ;;
+    esac
   done
   echo "TCI twin exports qemu_init/qemu_main_loop/qemu_cleanup OK"
   # Identity is not TCI-ness: if the ios-tci platform flags
@@ -434,7 +437,11 @@ if [ "${ALPINE_GPU_ENGINE:-0}" != "1" ]; then
   # it, and the JIT-only frameworks were cached under the
   # same script hash, so every later build restored the
   # poisoned cache and failed the dual stamp (build #66).
-  if ! strings "$TCI_DST/qemu-tci-aarch64-softmmu" | grep -q "aarch64-tcti"; then
+  # grep -a on the binary directly, NOT strings|grep -q:
+  # grep -q exits on first match, strings dies on SIGPIPE
+  # ("failed to flush output", CI #67), and pipefail turns
+  # a found marker into a failed check.
+  if ! grep -a -q "aarch64-tcti" "$TCI_DST/qemu-tci-aarch64-softmmu"; then
     echo "ERROR: TCI twin has no aarch64-tcti marker — platform flags did not apply, refusing dual stamp" >&2
     exit 1
   fi
