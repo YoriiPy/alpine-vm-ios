@@ -5,3 +5,4 @@ Payload/
 *.ipa
 LinovaVM.xcodeproj/
 sim/
+LinovaVM/Resources/embedded-*

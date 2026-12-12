@@ -146,6 +146,13 @@ pathlib.Path("project.yml").write_text(yml)
 print("project.yml dependencies:", present)
 PYEOF
 
+echo "== Embedded Alpine (offline trio in IPA) =="
+# No VPN toggle to download the distro: the v3.21 netboot
+# trio is baked into the bundle and seeded on first launch.
+# Fetch failure fails the build (script exits non-zero) —
+# shipping without it silently brings the VPN swap back.
+bash scripts/fetch-embedded-alpine.sh
+
 echo "== Generate Xcode project / build unsigned =="
 xcodegen generate
 xcodebuild -project LinovaVM.xcodeproj \
@@ -165,6 +172,11 @@ if [ "$ACTUAL_KIND" = "dual" ]; then
   test -f "$APP/Frameworks/qemu-tci-aarch64-softmmu.framework/qemu-tci-aarch64-softmmu" || { echo "ERROR: dual stamp but TCI engine missing from app bundle"; ls "$APP/Frameworks"; exit 1; }
   echo "Dual engine packaged: JIT + TCI (no-JIT launches work)"
 fi
+for f in embedded-vmlinuz-virt embedded-initramfs-virt embedded-modloop-virt embedded-alpine-manifest.json; do
+  test -f "$APP/$f" || { echo "ERROR: embedded Alpine $f missing from app bundle"; ls "$APP"; exit 1; }
+done
+echo "Embedded Alpine packaged (offline first launch, no VPN toggle):"
+du -h "$APP"/embedded-*
 plutil -p "$APP/Info.plist" | head -30 || true
 # Ad-hoc sign with entitlements: Xcode built unsigned
 # (CODE_SIGNING_ALLOWED=NO), so without this the IPA carries no

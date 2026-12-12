@@ -517,13 +517,17 @@ final class VMController: ObservableObject {
         downloadProgress = 0
         imageStatus = "Скачиваю \(pack.title)…"
         do {
-            try await store.downloadPack(pack) { [weak self] p in
+            let fromNetwork = try await store.downloadPack(pack) { [weak self] p in
                 guard let self,
                       self.progressGate.worthSending(p) else { return }
                 Task { @MainActor in self.downloadProgress = p }
             }
             await store.setActivePack(pack.id)
-            UserDefaults.standard.set(true, forKey: "imageJustDownloaded")
+            // Embedded seed = no VPN was toggled, so no 15 s
+            // post-download pause on the next start.
+            if fromNetwork {
+                UserDefaults.standard.set(true, forKey: "imageJustDownloaded")
+            }
             imageStatus = "\(pack.title) установлен и выбран, SHA-256 записан"
             append("[Образ: \(pack.title) готов]\n")
         } catch {
@@ -638,17 +642,23 @@ final class VMController: ObservableObject {
         }
         if await !store.isImageReady {
             state = .downloading
-            bootStatus = "Скачивание образа Alpine (первый запуск, ~35 МБ)…"
-            append("Скачиваю \(await store.activePack.title) (aarch64)…\n")
+            bootStatus = "Подготовка образа Alpine (встроен в приложение)…"
+            append("Готовлю \(await store.activePack.title) (aarch64): встроенный образ, сеть не нужна…\n")
             do {
-                try await store.downloadImages { [weak self] p in
+                let fromNetwork = try await store.downloadImages { [weak self] p in
                     // Gate before the main hop (see ProgressGate).
                     guard let self,
                           self.progressGate.worthSending(p)
                     else { return }
                     Task { @MainActor in self.downloadProgress = p }
                 }
-                UserDefaults.standard.set(true, forKey: "imageJustDownloaded")
+                // Seeded from the embedded trio: no network, no
+                // VPN toggle, no post-download pause.
+                if fromNetwork {
+                    UserDefaults.standard.set(true, forKey: "imageJustDownloaded")
+                } else {
+                    append("[Образ Alpine встроен в приложение — сеть и переключение VPN не нужны.]\n")
+                }
             } catch {
                 lastError = "Ошибка загрузки: \(error.localizedDescription)."
                 bootStatus = lastError

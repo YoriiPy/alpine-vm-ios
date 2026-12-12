@@ -204,14 +204,28 @@ actor ImageStore {
         UserDefaults.standard.set(id, forKey: Self.activeKey)
     }
 
-    /// Download (or re-download) the active pack. Weights roughly
-    /// by size: kernel 28%, initrd 25%, modloop 47%.
-    func downloadImages(progress: @escaping @Sendable (Double) -> Void) async throws {
+    /// Embedded Alpine (1.5.30): CI bakes the v3.21 netboot
+    /// trio into the IPA (scripts/fetch-embedded-alpine.sh),
+    /// so the first launch seeds Documents from the bundle
+    /// with zero network. LocalDevVPN (StikDebug JIT) kills
+    /// plain internet; before this, downloading the distro
+    /// meant toggling VPNs and the half-alive tunnel after
+    /// the swap crashed qemu_init. Returns true only when
+    /// bytes actually came from the network — a seeded or
+    /// already-installed pack must not trigger the 15 s
+    /// post-download VPN pause.
+    @discardableResult
+    func downloadImages(progress: @escaping @Sendable (Double) -> Void) async throws -> Bool {
         try await downloadPack(activePack, progress: progress)
     }
 
+    @discardableResult
     func downloadPack(_ pack: ImagePack,
-                      progress: @escaping @Sendable (Double) -> Void) async throws {
+                      progress: @escaping @Sendable (Double) -> Void) async throws -> Bool {
+        if !isReady(pack), try seedEmbedded(pack) {
+            progress(1)
+            return false
+        }
         let dir = folder(for: pack)
         try fm.createDirectory(at: dir, withIntermediateDirectories: true)
         // Up-front space check for everything still missing, so
@@ -227,6 +241,7 @@ actor ImageStore {
         }
         let weights = [0.28, 0.25, 0.47]
         var done = 0.0
+        var downloadedAny = false
         for (index, file) in Self.files.enumerated() {
             let dest = dir.appendingPathComponent(file.name)
             let existing = fileSize(dest)
@@ -258,11 +273,96 @@ actor ImageStore {
                 throw ImageStoreError.tooLarge(
                     file.name, limitMB: Int(file.maxBytes / 1_000_000))
             }
+            downloadedAny = true
             done += weight
             progress(done)
         }
         try writeManifest(pack)
         progress(1)
+        return downloadedAny
+    }
+
+    /// Seed the default pack from the trio baked into the IPA
+    /// (embedded-* in the bundle root). Guest bundle first:
+    /// inside LiveContainer Bundle.main is the host and its
+    /// root holds LiveContainer's files, not ours. Every file
+    /// is size-checked and SHA-256-verified against the
+    /// embedded manifest before copying; any mismatch returns
+    /// false and the caller falls back to the network mirrors
+    /// instead of booting a corrupt kernel. Only the default
+    /// v3.21 pack is embedded; latest-stable/edge still
+    /// download (they change under us by design).
+    private func seedEmbedded(_ pack: ImagePack) throws -> Bool {
+        guard pack.id == Self.catalog[0].id else { return false }
+        let bases = [JITManager.guestBundleURL,
+                     Bundle.main.bundleURL]
+        func embeddedURL(_ name: String) -> URL? {
+            for base in bases {
+                let url = base.appendingPathComponent(
+                    "embedded-\(name)")
+                if fm.fileExists(atPath: url.path) { return url }
+            }
+            return nil
+        }
+        guard let manifestURL = embeddedURL("alpine-manifest.json"),
+              let handle = try? FileHandle(
+                forReadingFrom: manifestURL),
+              let data = try? handle.read(upToCount: 1_000_001),
+              data.count <= 1_000_000,
+              let manifest = try? JSONDecoder().decode(
+                EmbeddedManifest.self, from: data),
+              manifest.packID == pack.id,
+              manifest.files.count == Self.files.count else {
+            return false
+        }
+        var sources: [(src: URL, name: String)] = []
+        var total: Int64 = 0
+        for file in Self.files {
+            guard let entry = manifest.files.first(
+                    where: { $0.name == file.name }),
+                  let src = embeddedURL(file.name) else {
+                return false
+            }
+            let size = fileSize(src)
+            guard size == entry.bytes,
+                  size >= file.minBytes, size <= file.maxBytes,
+                  try sha256(of: src) == entry.sha256 else {
+                Stability.journalNow(
+                    "embedded alpine \(file.name) hash/size mismatch, network fallback")
+                return false
+            }
+            sources.append((src, file.name))
+            total += size
+        }
+        try requireSpace(expectedBytes: total)
+        let dir = folder(for: pack)
+        try fm.createDirectory(at: dir,
+                               withIntermediateDirectories: true)
+        for (src, name) in sources {
+            let dest = dir.appendingPathComponent(name)
+            let tmp = dir.appendingPathComponent(
+                ".\(name).seed-\(UUID().uuidString)")
+            try fm.copyItem(at: src, to: tmp)
+            if fm.fileExists(atPath: dest.path) {
+                try fm.removeItem(at: dest)
+            }
+            try fm.moveItem(at: tmp, to: dest)
+        }
+        try writeManifest(pack)
+        Stability.journalNow(
+            "embedded alpine seeded from bundle bytes=\(total) no network, no VPN toggle")
+        return isReady(pack)
+    }
+
+    private struct EmbeddedManifest: Codable {
+        struct Entry: Codable {
+            let name: String
+            let bytes: Int64
+            let sha256: String
+        }
+        let packID: String
+        let channel: String
+        let files: [Entry]
     }
 
     /// Re-hash the active pack and compare with the manifest saved

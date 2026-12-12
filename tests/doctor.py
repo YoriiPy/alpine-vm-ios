@@ -197,6 +197,7 @@ def load_texts(root):
         "LinovaVM/Views/SettingsView.swift",
         "project.yml", "CHANGELOG.md", "scripts/build-engine.sh",
         "scripts/ci-build-ipa.sh",
+        "scripts/fetch-embedded-alpine.sh",
         "LinovaVM/Services/ImageStore.swift",
     ]
     texts = {}
@@ -450,6 +451,19 @@ def contract_results(texts):
         "restoreSnapshot(snap)" in aa and "? " in aa
         and "Встроенный ярлык" in aa,
         "perform reports real VM result")
+    # 13 embedded Alpine (1.5.30): distro baked into IPA so
+    # first launch needs no network and no VPN toggle.
+    store = strip_comments(texts.get(
+        "LinovaVM/Services/ImageStore.swift", ""))
+    fetch = texts.get("scripts/fetch-embedded-alpine.sh", "")
+    add("embedded-alpine",
+        "seedEmbedded" in store
+        and "guestBundleURL" in store
+        and "embedded-alpine-manifest.json" in fetch
+        and "fetch-embedded-alpine.sh" in ci
+        and "embedded-modloop-virt" in ci
+        and "if fromNetwork" in vm,
+        "trio in IPA, seed from guest bundle, no pause after seed")
     return out
 
 def mutant_results(texts):
