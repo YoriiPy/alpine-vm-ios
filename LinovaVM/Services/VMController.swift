@@ -1236,17 +1236,21 @@ final class VMController: ObservableObject {
             try fm.createDirectory(at: folder, withIntermediateDirectories: true)
             let stamp = Int(Date().timeIntervalSince1970)
             let name = "snapshot-\(stamp)-\(UUID().uuidString.prefix(8)).img"
-            try cloneFile(from: disk, to: folder.appendingPathComponent(name))
+            let slotURL = folder.appendingPathComponent(name)
+            try cloneFile(from: disk, to: slotURL)
             let preview = saveSnapshotPreview(folder: folder, stamp: stamp)
             let bytes = (try? fm.attributesOfItem(atPath: disk.path)[.size]
                 as? NSNumber)?.int64Value ?? 0
+            // Fingerprint the clone itself, not the source: a
+            // silently truncated clone is caught at restore time.
+            let fp = Self.sampledFingerprint(of: slotURL)
             usage.recordAction()
             snapshots.append(Snapshot(
                 name: named ?? "Снапшот \(snapshots.filter { !$0.autoBackup }.count + 1)",
                 date: Date(), fileName: name,
                 previewFileName: preview, diskBytes: bytes,
                 profileName: config.profileDisplayName,
-                autoBackup: autoBackup))
+                autoBackup: autoBackup, fingerprint: fp))
             if autoBackup { await pruneAutoBackups(protecting: protectedID) }
             saveSnapshots()
             append(autoBackup ? "Авто-бэкап перед откатом сохранён.\n"
@@ -1307,6 +1311,20 @@ final class VMController: ObservableObject {
             append("Файл снапшота «\(snap.name)» не найден.\n")
             return
         }
+        // Integrity gate BEFORE anything destructive: exact size
+        // (when recorded) + sampled CRC32C fingerprint. A
+        // truncated/corrupt slot must never replace a live disk.
+        let srcBytes = (try? fm.attributesOfItem(atPath: src.path)[.size]
+            as? NSNumber)?.int64Value ?? -1
+        if snap.diskBytes > 0 && srcBytes != snap.diskBytes {
+            append("Снапшот «\(snap.name)» повреждён: размер \(srcBytes) вместо \(snap.diskBytes). Откат отменён, текущий диск не тронут.\n")
+            return
+        }
+        if let expected = snap.fingerprint,
+           Self.sampledFingerprint(of: src) != expected {
+            append("Снапшот «\(snap.name)» не прошёл проверку целостности (CRC). Откат отменён, текущий диск не тронут.\n")
+            return
+        }
         if fm.fileExists(atPath: disk.path) {
             let ok = await makeSnapshot(
                 named: "Перед откатом к «\(snap.name)»", autoBackup: true,
@@ -1316,12 +1334,23 @@ final class VMController: ObservableObject {
                 return
             }
         }
+        // Atomic swap: clone to a temp file beside the disk and
+        // replace only when the clone is complete. The old code
+        // deleted the live disk first — a failed clone left no
+        // disk at all (only the auto-backup slot to dig out).
+        let tmp = disk.deletingLastPathComponent()
+            .appendingPathComponent(".restore-\(UUID().uuidString.prefix(8)).tmp")
         do {
-            if fm.fileExists(atPath: disk.path) { try fm.removeItem(at: disk) }
-            try cloneFile(from: src, to: disk)
+            try cloneFile(from: src, to: tmp)
+            if fm.fileExists(atPath: disk.path) {
+                _ = try fm.replaceItemAt(disk, withItemAt: tmp)
+            } else {
+                try fm.moveItem(at: tmp, to: disk)
+            }
             append("Откачено к «\(snap.name)». Текущее состояние сохранено авто-бэкапом.\n")
         } catch {
-            append("Ошибка отката: \(error.localizedDescription)\n")
+            try? fm.removeItem(at: tmp)
+            append("Ошибка отката: \(error.localizedDescription). Текущий диск не тронут.\n")
         }
     }
 
@@ -1570,6 +1599,42 @@ final class VMController: ObservableObject {
     private static func isPlainFileName(_ name: String) -> Bool {
         !name.isEmpty && !name.contains("/") && !name.contains("\\")
             && name != "." && name != ".."
+    }
+
+    /// Sampled CRC32C fingerprint: 256 KB windows at start,
+    /// middle and end + the exact size, chained through the
+    /// ARM crc32 instructions in the C++ core. Reads at most
+    /// 768 KB regardless of disk size, so snapshot creation
+    /// stays instant; catches truncation and gross corruption.
+    /// Honest limit: damage outside the windows is not seen —
+    /// this is a sanity gate, not a full-disk audit.
+    private static func sampledFingerprint(of url: URL) -> UInt32? {
+        guard let fh = try? FileHandle(forReadingFrom: url) else {
+            return nil
+        }
+        defer { try? fh.close() }
+        let size = (try? fh.seekToEnd()) ?? 0
+        var crc: UInt32 = 0
+        var sizeLE = size.littleEndian
+        withUnsafeBytes(of: &sizeLE) { raw in
+            crc = core_crc32c(raw.baseAddress?
+                .assumingMemoryBound(to: UInt8.self), raw.count, crc)
+        }
+        let window: UInt64 = 256 * 1024
+        let starts: [UInt64] = size <= window
+            ? [0]
+            : [0, size / 2 - window / 2, size - window]
+        for start in starts {
+            guard (try? fh.seek(toOffset: start)) != nil,
+                  let data = try? fh.read(upToCount: Int(window)),
+                  !data.isEmpty else { return nil }
+            data.withUnsafeBytes { raw in
+                crc = core_crc32c(raw.baseAddress?
+                    .assumingMemoryBound(to: UInt8.self),
+                    raw.count, crc)
+            }
+        }
+        return crc
     }
 
     /// APFS clone: snapshot/restore is copy-on-write, near-instant

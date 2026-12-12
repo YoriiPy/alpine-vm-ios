@@ -468,16 +468,22 @@ struct Snapshot: Identifiable, Codable {
     /// Created automatically before a restore; pruned to the
     /// newest few so safety copies never pile up.
     var autoBackup: Bool = false
+    /// Sampled CRC32C fingerprint (start/middle/end windows +
+    /// size), checked before a restore replaces the live disk.
+    /// A full-disk hash would defeat the instant APFS clone;
+    /// sampling catches truncation and gross corruption fast.
+    /// nil for snapshots saved by older builds (size-only check).
+    var fingerprint: UInt32? = nil
 
     enum CodingKeys: String, CodingKey {
         case id, name, date, fileName, locked, previewFileName
-        case diskBytes, profileName, autoBackup
+        case diskBytes, profileName, autoBackup, fingerprint
     }
 
     init(name: String, date: Date, fileName: String,
          locked: Bool = false, previewFileName: String? = nil,
          diskBytes: Int64 = 0, profileName: String = "",
-         autoBackup: Bool = false) {
+         autoBackup: Bool = false, fingerprint: UInt32? = nil) {
         self.name = name
         self.date = date
         self.fileName = fileName
@@ -486,6 +492,7 @@ struct Snapshot: Identifiable, Codable {
         self.diskBytes = diskBytes
         self.profileName = profileName
         self.autoBackup = autoBackup
+        self.fingerprint = fingerprint
     }
 
     init(from decoder: Decoder) throws {
@@ -499,6 +506,7 @@ struct Snapshot: Identifiable, Codable {
         diskBytes = try c.decodeIfPresent(Int64.self, forKey: .diskBytes) ?? 0
         profileName = try c.decodeIfPresent(String.self, forKey: .profileName) ?? ""
         autoBackup = try c.decodeIfPresent(Bool.self, forKey: .autoBackup) ?? false
+        fingerprint = try c.decodeIfPresent(UInt32.self, forKey: .fingerprint)
     }
 }
 
