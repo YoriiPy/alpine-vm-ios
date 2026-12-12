@@ -160,6 +160,10 @@ struct DisplayView: View {
     @AppStorage("padSkinId") private var padSkinId = "wasd"
     @AppStorage("padAutoHideTouch")
     private var padAutoHideTouch = true
+    /// Right stick of a physical pad: mouse (R3 = click) or
+    /// arrow keys. GamepadMonitor reads the same default.
+    @AppStorage("padRightStickMouse")
+    private var padRightStickMouse = true
     @State private var paused = false
     /// Pointer bookkeeping in a plain box, NOT @State: writing
     /// @State 60x/s during a drag rebuilt the whole DisplayView
@@ -169,6 +173,10 @@ struct DisplayView: View {
         var cursor = CGPoint(x: 640, y: 400)
         var lastSent = Date.distantPast
         var lastPos = CGPoint(x: -100, y: -100)
+        /// RFB button mask held by the physical pad (R3).
+        /// Touch paths OR it in / restore it, so a finger tap
+        /// cannot drop a pad-held drag (and vice versa).
+        var padButtons: UInt8 = 0
     }
     @State private var pointer = PointerBox()
     @StateObject private var dragIndicator = DragIndicatorModel()
@@ -316,8 +324,39 @@ struct DisplayView: View {
             }
             .onAppear {
                 syncReplay()
-                gamepad.start(onKey: { vnc.key($0, down: $1) },
-                              noteInput: { vm.noteInput() })
+                gamepad.start(
+                    onKey: { vnc.key($0, down: $1) },
+                    onMouseMove: { dx, dy in
+                        guard vnc.connected,
+                              vnc.guestWidth > 0,
+                              vnc.guestHeight > 0 else { return }
+                        pointer.cursor = CGPoint(
+                            x: min(max(pointer.cursor.x
+                                       + CGFloat(dx), 0),
+                                   CGFloat(vnc.guestWidth - 1)),
+                            y: min(max(pointer.cursor.y
+                                       + CGFloat(dy), 0),
+                                   CGFloat(vnc.guestHeight - 1)))
+                        vnc.pointer(
+                            x: Int(pointer.cursor.x),
+                            y: Int(pointer.cursor.y),
+                            buttons: pointer.padButtons)
+                    },
+                    onMouseButton: { button, down in
+                        pointer.padButtons = down
+                            ? pointer.padButtons | button
+                            : pointer.padButtons & ~button
+                        guard vnc.connected,
+                              vnc.guestWidth > 0 else { return }
+                        vnc.pointer(
+                            x: Int(min(max(pointer.cursor.x, 0),
+                                       CGFloat(vnc.guestWidth - 1))),
+                            y: Int(min(max(pointer.cursor.y, 0),
+                                       CGFloat(max(vnc.guestHeight - 1, 0)))),
+                            buttons: pointer.padButtons)
+                        vm.noteInput()
+                    },
+                    noteInput: { vm.noteInput() })
             }
             .onChange(of: gamepad.connectEvent) { _, _ in
                 withAnimation(.spring(response: 0.5,
@@ -603,6 +642,13 @@ struct DisplayView: View {
                            ?? ""),
                     color: .cyan)
             }
+            if gamepad.connectedName != nil {
+                Button(padRightStickMouse
+                       ? "🖱 Правый стик: мышь · R3 — клик"
+                       : "⌨️ Правый стик: стрелки") {
+                    padRightStickMouse.toggle()
+                }
+            }
             if let name = gamepad.unsupportedName {
                 Text("🎮 \(name): нет extended-профиля — "
                      + "подключите пару Joy-Con или другой геймпад")
@@ -758,7 +804,8 @@ struct DisplayView: View {
                 case .touch:
                     let p = guestPoint(value.location, in: size)
                     pointer.cursor = CGPoint(x: p.x, y: p.y)
-                    vnc.pointer(x: p.x, y: p.y, buttons: 1)
+                    vnc.pointer(x: p.x, y: p.y,
+                                buttons: 1 | pointer.padButtons)
                 case .trackpad:
                     // Relative movement, Screens/bVNC-style: the
                     // finger drags the pointer.cursor, tap clicks in place.
@@ -766,7 +813,8 @@ struct DisplayView: View {
                     let dy = value.translation.height
                     let p = (x: Int(min(max(pointer.cursor.x + dx, 0), CGFloat(max(vnc.guestWidth - 1, 0)))),
                              y: Int(min(max(pointer.cursor.y + dy, 0), CGFloat(max(vnc.guestHeight - 1, 0)))))
-                    vnc.pointer(x: p.x, y: p.y, buttons: 0)
+                    vnc.pointer(x: p.x, y: p.y,
+                                buttons: pointer.padButtons)
                 }
             }
             .onEnded { value in
@@ -783,13 +831,16 @@ struct DisplayView: View {
                     p = (Int(pointer.cursor.x), Int(pointer.cursor.y))
                     // Tap in trackpad mode is a click at the pointer.cursor.
                     if abs(value.translation.width) < 6 && abs(value.translation.height) < 6 {
-                        vnc.pointer(x: p.x, y: p.y, buttons: isLongPress ? 4 : 1)
+                        vnc.pointer(x: p.x, y: p.y, buttons: (isLongPress ? 4 : 1)
+                                     | pointer.padButtons)
                     }
                 }
                 if isLongPress {
-                    vnc.pointer(x: p.x, y: p.y, buttons: 4)  // right
+                    vnc.pointer(x: p.x, y: p.y,
+                                buttons: 4 | pointer.padButtons)  // right
                 }
-                vnc.pointer(x: p.x, y: p.y, buttons: 0)
+                vnc.pointer(x: p.x, y: p.y,
+                            buttons: pointer.padButtons)
             }
     }
 
@@ -825,8 +876,10 @@ struct DisplayView: View {
         let p = guestPoint(location, in: size)
         let button: UInt8 = ticks > 0 ? 8 : 16  // wheel up/down
         for _ in 0..<min(abs(ticks), 5) {
-            vnc.pointer(x: p.x, y: p.y, buttons: button)
-            vnc.pointer(x: p.x, y: p.y, buttons: 0)
+            vnc.pointer(x: p.x, y: p.y,
+                        buttons: button | pointer.padButtons)
+            vnc.pointer(x: p.x, y: p.y,
+                        buttons: pointer.padButtons)
         }
     }
 

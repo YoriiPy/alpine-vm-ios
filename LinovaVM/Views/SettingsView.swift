@@ -9,6 +9,11 @@ struct SettingsView: View {
     private var padDeadZone = Double(GamepadMonitor.defaultDeadZone)
     @AppStorage("padAutoHideTouch")
     private var padAutoHideTouch = true
+    @AppStorage(GamepadMonitor.rightStickMouseKey)
+    private var padRightStickMouse = true
+    @AppStorage(GamepadMonitor.mouseSpeedKey)
+    private var padMouseSpeed =
+        Double(GamepadMonitor.defaultMouseSpeed)
     @AppStorage(ShopiAutoReport.enabledKey)
     private var autoReport = false
     @AppStorage(ShopiAutoReport.endpointKey)
@@ -747,6 +752,23 @@ struct SettingsView: View {
             }
             Toggle("Скрывать сенсорный геймпад при подключении "
                    + "физического", isOn: $padAutoHideTouch)
+            Toggle("Правый стик — мышь (R3 — левый клик, "
+                   + "удерживать = перетаскивание)",
+                   isOn: $padRightStickMouse)
+            if padRightStickMouse {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Скорость мыши правым стиком: "
+                         + "\(Int(padMouseSpeed)) px/с")
+                    Slider(value: $padMouseSpeed,
+                           in: 300...1800, step: 50)
+                    Text("У края стика — полная скорость, "
+                         + "у центра — точное наведение. "
+                         + "Выключено — правый стик даёт стрелки, "
+                         + "как крестовина.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            }
             Text("Свой скин выбирается в Quick Menu на экране Linux. "
                      + "Раскладка правится перетаскиванием; файл скина — JSON.")
                 .font(.footnote).foregroundStyle(.secondary)

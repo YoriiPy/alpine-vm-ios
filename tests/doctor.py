@@ -201,6 +201,7 @@ def load_texts(root):
         "LinovaVM/Services/ImageStore.swift",
         "LinovaVM/Services/GamepadMonitor.swift",
         "LinovaVM/Views/ContentView.swift",
+        "LinovaVM/Views/DisplayView.swift",
         "LinovaVM/Services/LaunchDecider.swift",
         "LinovaVM/Services/LaunchConstants.swift",
         "LinovaVM/Services/DeviceGovernor.swift",
@@ -537,6 +538,18 @@ def contract_results(texts):
         and "y > 0.5" not in gm
         and "hasUsablePad" in gm,
         "GC keys in Info.plist, radial dz, trigger 0.3/0.2")
+    # 14b right stick = guest mouse: curved velocity, R3
+    # click with mode-matched release, touch keeps pad button.
+    disp = strip_comments(texts.get(
+        "LinovaVM/Views/DisplayView.swift", ""))
+    add("gamepad-mouse",
+        "mouseVelocity" in gm
+        and "powf(scaled, 1.6)" in gm
+        and "rightStickMouseKey" in gm
+        and "r3Held" in gm
+        and "onMouseMove" in disp
+        and "padButtons" in disp,
+        "right stick mouse, R3 click, no stranded drag")
     # 15 Grok absolute guide (1.5.31): crash sequence
     # history, both-engines + fresh-tunnel rules, action
     # in hypothesis, report first-line action + dladdr,

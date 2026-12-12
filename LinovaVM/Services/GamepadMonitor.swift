@@ -47,6 +47,22 @@ enum StickMath {
                                was: Bool) -> Bool {
         was ? value >= 0.2 : value > 0.3
     }
+    /// Right stick as a mouse: normalized velocity (-1...1 per
+    /// axis, magnitude <= 1). Radial dead zone is rescaled away
+    /// (just past the zone = slow creep, not a jump), then a
+    /// 1.6-power curve: fine aim near center, full speed at the
+    /// rim. Y is flipped to screen coordinates (stick up =
+    /// cursor up). Pure, mirror-tested.
+    static func mouseVelocity(x: Float, y: Float,
+                              deadZone: Float)
+        -> (x: Float, y: Float) {
+        let m = (x * x + y * y).squareRoot()
+        guard m > deadZone, m > 0 else { return (0, 0) }
+        let scaled = min((m - deadZone)
+                         / max(1 - deadZone, 0.01), 1)
+        let curved = powf(scaled, 1.6)
+        return (x / m * curved, -y / m * curved)
+    }
 }
 
 @MainActor
@@ -67,8 +83,17 @@ final class GamepadMonitor: ObservableObject {
     @Published private(set) var batteryText: String?
     static let deadZoneKey = "padDeadZone"
     static let defaultDeadZone: Float = 0.18
+    /// Right stick drives the guest mouse (R3 = left click)
+    /// instead of arrow keys; dpad keeps the arrows either way.
+    static let rightStickMouseKey = "padRightStickMouse"
+    static let mouseSpeedKey = "padMouseSpeed"
+    static let defaultMouseSpeed: Float = 900
 
     private var onKey: ((UInt32, Bool) -> Void)?
+    /// Guest-pixel delta per mouse tick (60 Hz while deflected).
+    private var onMouseMove: ((Float, Float) -> Void)?
+    /// Mouse button (RFB mask bit) down/up from R3.
+    private var onMouseButton: ((UInt8, Bool) -> Void)?
     private var noteInput: (() -> Void)?
     /// Connected pads in attach order; connectedName is the
     /// first one's name. A second pad is fully live (its own
@@ -90,10 +115,59 @@ final class GamepadMonitor: ObservableObject {
         private var triggers: [String: Bool] = [:]
         private var deadZone: Float =
             GamepadMonitor.defaultDeadZone
+        private var mouseMode = true
+        private var mouseSpeed: Float =
+            GamepadMonitor.defaultMouseSpeed
+        /// Live right-stick mouse velocities per pad key.
+        private var mouseVectors: [String: (x: Float, y: Float)]
+            = [:]
         func setDeadZone(_ value: Float) {
             lock.lock()
             deadZone = min(max(value, 0), 0.4)
             lock.unlock()
+        }
+        func setMouseConfig(mode: Bool, speed: Float) {
+            lock.lock()
+            mouseMode = mode
+            mouseSpeed = min(max(speed, 300), 1800)
+            if !mode { mouseVectors.removeAll() }
+            lock.unlock()
+        }
+        func isMouseMode() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return mouseMode
+        }
+        /// Store one right-stick sample as mouse velocity;
+        /// true when any pad is deflected (loop should run).
+        func setMouseVector(_ key: String, x: Float,
+                            y: Float) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            let v = StickMath.mouseVelocity(
+                x: x, y: y, deadZone: deadZone)
+            if v.x == 0 && v.y == 0 {
+                mouseVectors[key] = nil
+            } else {
+                mouseVectors[key] = v
+            }
+            return !mouseVectors.isEmpty
+        }
+        /// Summed guest-pixel delta for one tick; nil when
+        /// every stick is centered (loop stops, zero idle cost).
+        func mouseDelta(dt: Float) -> (x: Float, y: Float)? {
+            lock.lock()
+            defer { lock.unlock() }
+            guard !mouseVectors.isEmpty else { return nil }
+            var dx: Float = 0, dy: Float = 0
+            for v in mouseVectors.values {
+                dx += v.x; dy += v.y
+            }
+            // Two pads at full tilt must not double the speed.
+            let m = (dx * dx + dy * dy).squareRoot()
+            if m > 1 { dx /= m; dy /= m }
+            return (dx * mouseSpeed * dt,
+                    dy * mouseSpeed * dt)
         }
         /// Quantize one stick sample under the lock (hysteresis
         /// needs the previous set); returns the new set only
@@ -130,20 +204,34 @@ final class GamepadMonitor: ObservableObject {
             triggers = triggers.filter {
                 !$0.key.hasPrefix(prefix)
             }
+            mouseVectors = mouseVectors.filter {
+                !$0.key.hasPrefix(prefix)
+            }
             lock.unlock()
         }
     }
     private nonisolated let stickCache = StickCache()
     private var observers: [NSObjectProtocol] = []
     private var started = false
+    private var mouseMode = true
+    private var mouseLoop: Task<Void, Never>?
+    /// R3 held per pad, with the mode it pressed in: a mode
+    /// flip mid-hold must release what was actually pressed
+    /// (mouse button vs Super_L), never strand either.
+    private var r3Held: [ObjectIdentifier: Bool] = [:]
+    private var mouseButtonPads: Set<ObjectIdentifier> = []
 
     func start(onKey: @escaping (UInt32, Bool) -> Void,
+               onMouseMove: @escaping (Float, Float) -> Void,
+               onMouseButton: @escaping (UInt8, Bool) -> Void,
                noteInput: @escaping () -> Void) {
         self.onKey = onKey
+        self.onMouseMove = onMouseMove
+        self.onMouseButton = onMouseButton
         self.noteInput = noteInput
         guard !started else { return }
         started = true
-        refreshDeadZone()
+        refreshPadSettings()
         let center = NotificationCenter.default
         // Settings slider writes UserDefaults; pick it up live,
         // no reconnect needed for a worn stick.
@@ -152,7 +240,7 @@ final class GamepadMonitor: ObservableObject {
             object: nil, queue: .main) { [weak self] _ in
             DispatchQueue.main.async { [weak self] in
                 MainActor.assumeIsolated {
-                    self?.refreshDeadZone()
+                    self?.refreshPadSettings()
                 }
             }
         })
@@ -183,11 +271,71 @@ final class GamepadMonitor: ObservableObject {
         }
     }
 
-    private func refreshDeadZone() {
-        let stored = UserDefaults.standard
+    private func refreshPadSettings() {
+        let defaults = UserDefaults.standard
+        let stored = defaults
             .object(forKey: Self.deadZoneKey) as? Double
         stickCache.setDeadZone(
             stored.map(Float.init) ?? Self.defaultDeadZone)
+        let mode = defaults
+            .object(forKey: Self.rightStickMouseKey) as? Bool
+            ?? true
+        let speed = defaults
+            .object(forKey: Self.mouseSpeedKey) as? Double
+        stickCache.setMouseConfig(
+            mode: mode,
+            speed: speed.map(Float.init)
+                ?? Self.defaultMouseSpeed)
+        guard mode != mouseMode else { return }
+        mouseMode = mode
+        // Mode flip with the stick deflected / R3 held: release
+        // the old mode's input so nothing strands in the guest.
+        for id in padOrder {
+            applyStick(id, key: "\(id)-right", want: [])
+            if let wasMouse = r3Held[id] {
+                r3Held[id] = nil
+                if wasMouse { setMouseButton(id, down: false) }
+                else { release(id, 0xffeb) }
+            }
+        }
+    }
+
+    /// 60 Hz integration while any right stick is deflected;
+    /// the task ends itself on the first centered tick, so a
+    /// resting pad costs nothing. Deltas go through the same
+    /// lock-free VNC queue as touch (moves coalesce there).
+    private func startMouseLoopIfNeeded() {
+        guard mouseLoop == nil else { return }
+        mouseLoop = Task { @MainActor [weak self] in
+            while let self,
+                  let d = self.stickCache
+                      .mouseDelta(dt: 1.0 / 60.0) {
+                self.onMouseMove?(d.x, d.y)
+                self.noteInput?()
+                try? await Task.sleep(
+                    nanoseconds: 16_666_667)
+                if Task.isCancelled { break }
+            }
+            self?.mouseLoop = nil
+        }
+    }
+
+    private func setMouseButton(_ id: ObjectIdentifier,
+                                down: Bool) {
+        if down {
+            guard mouseButtonPads.insert(id).inserted
+            else { return }
+            if mouseButtonPads.count == 1 {
+                onMouseButton?(1, true)
+            }
+            noteInput?()
+        } else {
+            guard mouseButtonPads.remove(id) != nil
+            else { return }
+            if mouseButtonPads.isEmpty {
+                onMouseButton?(1, false)
+            }
+        }
     }
 
     /// Re-read the first pad's battery (Quick Menu opening).
@@ -252,7 +400,7 @@ final class GamepadMonitor: ObservableObject {
             bind(id, click, 0xffe9)  // Alt_L
         }
         if let click = pad.rightThumbstickButton {
-            bind(id, click, 0xffeb)  // Super_L
+            bindR3(id, click)
         }
         bind(id, pad.dpad.up, 0xff52)
         bind(id, pad.dpad.down, 0xff54)
@@ -263,9 +411,70 @@ final class GamepadMonitor: ObservableObject {
         bindStick(id, pad.leftThumbstick, side: "left",
                   up: 0x77, down: 0x73,
                   left: 0x61, right: 0x64) // WASD
-        bindStick(id, pad.rightThumbstick, side: "right",
-                  up: 0xff52, down: 0xff54,
-                  left: 0xff51, right: 0xff53)
+        bindRightStick(id, pad.rightThumbstick)
+    }
+
+    /// R3: left mouse click in mouse mode (hold = drag),
+    /// Super_L in arrows mode. The mode is read at press time
+    /// and remembered, so the release always matches.
+    private func bindR3(_ id: ObjectIdentifier,
+                        _ button: GCControllerButtonInput) {
+        button.pressedChangedHandler = { [weak self] _, _, pressed in
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, self.padNames[id] != nil
+                    else { return }
+                    if pressed {
+                        guard self.r3Held[id] == nil else { return }
+                        self.r3Held[id] = self.mouseMode
+                        if self.mouseMode {
+                            self.setMouseButton(id, down: true)
+                        } else {
+                            self.press(id, 0xffeb)  // Super_L
+                        }
+                    } else if let wasMouse = self.r3Held[id] {
+                        self.r3Held[id] = nil
+                        if wasMouse {
+                            self.setMouseButton(id, down: false)
+                        } else {
+                            self.release(id, 0xffeb)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Right stick: mouse velocity in mouse mode, arrow keys
+    /// otherwise. Mode is read handler-side from the cache;
+    /// a flip clears the other mode's state in
+    /// refreshPadSettings, so no sample can strand input.
+    private func bindRightStick(
+        _ id: ObjectIdentifier,
+        _ stick: GCControllerDirectionPad) {
+        let key = "\(id)-right"
+        stick.valueChangedHandler = { [weak self] _, x, y in
+            guard let self else { return }
+            if self.stickCache.isMouseMode() {
+                guard self.stickCache.setMouseVector(
+                    key, x: x, y: y) else { return }
+                DispatchQueue.main.async { [weak self] in
+                    MainActor.assumeIsolated {
+                        self?.startMouseLoopIfNeeded()
+                    }
+                }
+            } else {
+                guard let want = self.stickCache.quantize(
+                    key, x: x, y: y, up: 0xff52, down: 0xff54,
+                    left: 0xff51, right: 0xff53)
+                else { return }
+                DispatchQueue.main.async { [weak self] in
+                    MainActor.assumeIsolated {
+                        self?.applyStick(id, key: key, want: want)
+                    }
+                }
+            }
+        }
     }
 
     private func detach(_ controller: GCController?) {
@@ -401,6 +610,10 @@ final class GamepadMonitor: ObservableObject {
             }
         }
         heldByPad[id] = nil
+        // R3 in mouse mode is not a keysym: release the guest
+        // mouse button too, or the desktop drags forever.
+        if r3Held[id] == true { setMouseButton(id, down: false) }
+        r3Held[id] = nil
         let prefix = "\(id)-"
         stickKeys = stickKeys.filter { !$0.key.hasPrefix(prefix) }
         stickCache.forget(prefix: prefix)
