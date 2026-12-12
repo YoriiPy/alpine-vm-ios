@@ -237,6 +237,7 @@ final class VMController: ObservableObject {
             // above; the detailed low-level analysis (ranked
             // hypotheses + fault-injection simulation) goes
             // to the journal and settings export.
+            CrashDoctor.recordCrash(stage: stage)
             let doctor = CrashDoctor.report(
                 stage: stage,
                 journalTail: Stability.journalText())

@@ -16,6 +16,9 @@ import UIKit
 ///   • launch resources (cores/RAM/resolution ceiling), applied
 ///     before safe-mode / crash-ladder / TCI plans so every
 ///     safety shrink still wins over the model.
+/// 1.4.9: learns on-device (tabular Q + UCB in LocalAI),
+/// forecasts FPS trend, guards anomalies, and explores
+/// unpredictably inside the safe zone only.
 /// Hysteresis lives in VMController (tier changes need two
 /// consecutive ticks, resolution keeps its streaks/cooldown);
 /// this file is the pure scoring logic.
@@ -55,7 +58,122 @@ enum AutoPilot {
         var reason: String
     }
 
+    /// Context bucket for learning: engine × heat × power.
+    /// Coarse on purpose — a phone sees few thousand ticks,
+    /// fine buckets would never accumulate visits.
+    static func stateKey(_ s: Signals) -> String {
+        let power = s.charging ? "chg"
+            : (s.battery >= 0 && s.battery < 0.35 ? "low" : "ok")
+        return "\(s.engineMode.rawValue).t\(min(3, max(0, s.thermalSeverity))).\(power)"
+    }
+
+    /// Full decision: base scoring model, then learned
+    /// Q-values, trend forecast, anomaly guard and bounded
+    /// exploration. Safety order is absolute: critical heat,
+    /// dying battery, Low Power and idle return the base
+    /// decision untouched — learning/exploration only ever
+    /// operate inside the safe zone the governor allows,
+    /// never above its ceiling.
     static func decide(_ s: Signals) -> Decision {
+        var d = baseDecide(s)
+        let state = stateKey(s)
+        learnFromOutcome(s, state: state)
+        let safeZone = s.thermalSeverity <= 1 && !s.lowPower
+            && (s.charging || s.battery < 0 || s.battery >= 0.35)
+            && d.tier != .eco
+        // Trend forecast: FPS falling fast (fast EMA below
+        // slow) → shed a resolution step BEFORE frames tank.
+        let fpsTrend = LocalAI.trend("autopilot.fps",
+                                     sample: s.measuredFPS)
+        if safeZone, s.measuredFPS >= 8, fpsTrend < -6,
+           d.resolutionDrop < 2 {
+            d.resolutionDrop += 1
+            d.reason += " · FPS падает, заранее меньше пикселей"
+        }
+        // Anomaly guard: FPS far below its own history is a
+        // guest stall, not normal load — step down a tier.
+        let z = LocalAI.anomalyZ("autopilot.fps",
+                                 sample: s.measuredFPS)
+        if safeZone, z < -2.5, d.tier == .performance {
+            d.tier = .balance
+            d.reason += " · аномальный провал FPS"
+        }
+        guard safeZone else {
+            remember(state: state, tier: d.tier)
+            return d
+        }
+        // Learned preference: if history strongly favours a
+        // different tier in this exact context, follow it.
+        let tiers: [Tier] = [.eco, .balance, .performance]
+        let scores = tiers.map {
+            LocalAI.ucbScore(state: state, action: $0.rawValue)
+        }
+        let best = scores.indices.max { scores[$0] < scores[$1] } ?? 1
+        let visits = tiers.reduce(0) {
+            $0 + LocalAI.visits(state: state, action: $1.rawValue)
+        }
+        if visits >= 20, tiers[best] != d.tier,
+           scores[best] > (scores[tiers.firstIndex(of: d.tier) ?? 1] + 0.25) {
+            d.tier = tiers[best]
+            if d.tier == .eco {
+                d.fpsCap = min(d.fpsCap, 20)
+                d.resolutionDrop = max(d.resolutionDrop, 1)
+            }
+            d.reason += " · история устройства за \(d.tier.rawValue)"
+        } else if LocalAI.shouldExplore(state: state) {
+            // 🎲 Bounded unpredictability: softmax over UCB
+            // scores of SAFE tiers only (balance/performance),
+            // FPS jitter ±5 inside the ceiling, resolution
+            // drop 0…1. Discovers better settings as guest,
+            // heat and network drift; cannot break safety.
+            let safeTiers: [Tier] = [.balance, .performance]
+            let safeScores = safeTiers.map {
+                LocalAI.ucbScore(state: state, action: $0.rawValue)
+            }
+            d.tier = safeTiers[LocalAI.softmaxPick(scores: safeScores)]
+            let ceiling = max(5, min(s.fpsCeiling, 60))
+            let jitter = [-5, 0, 0, 5][Int.random(in: 0..<4)]
+            d.fpsCap = max(10, min(ceiling, d.fpsCap + jitter))
+            if Bool.random() { d.resolutionDrop = min(1, d.resolutionDrop + 1) }
+            d.reason += " · 🎲 исследование (безопасно)"
+        }
+        remember(state: state, tier: d.tier)
+        return d
+    }
+
+    private static func remember(state: String, tier: Tier) {
+        UserDefaults.standard.set(state, forKey: "autopilot.lastState")
+        UserDefaults.standard.set(tier.rawValue,
+                                  forKey: "autopilot.lastTier")
+    }
+
+    /// Reward for the PREVIOUS decision, judged by what the
+    /// device looks like now: frames delivered vs ceiling,
+    /// minus heat and battery pressure. This is the learning
+    /// signal — the model finds out which tier actually
+    /// worked on this phone, in this context.
+    private static func learnFromOutcome(_ s: Signals, state: String) {
+        guard let lastState = UserDefaults.standard
+                .string(forKey: "autopilot.lastState"),
+              let lastTier = UserDefaults.standard
+                .string(forKey: "autopilot.lastTier")
+        else { return }
+        let ceiling = max(5, min(s.fpsCeiling, 60))
+        let delivered = s.measuredFPS >= 8
+            ? min(1.0, s.measuredFPS / Double(ceiling)) : 0.5
+        var reward = delivered
+        reward -= Double(s.thermalSeverity) * 0.18
+        if s.lowPower { reward -= 0.25 }
+        if !s.charging, s.battery >= 0, s.battery < 0.15 {
+            reward -= 0.3
+        }
+        if s.engineMode == .tci { reward -= 0.05 }
+        LocalAI.recordReward(state: lastState, action: lastTier,
+                             reward: reward)
+        _ = state
+    }
+
+    private static func baseDecide(_ s: Signals) -> Decision {
         let ceiling = max(5, min(s.fpsCeiling, 60))
         // Static desktop guard (same as dynamic resolution):
         // near-zero FPS is an idle XFCE, not load. Only a guest

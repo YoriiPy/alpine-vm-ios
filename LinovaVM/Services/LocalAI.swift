@@ -43,7 +43,12 @@ enum LocalAI {
     static func mirrorScore(host: String) -> Double {
         let ok = emaValue("mirror.ok." + host) ?? 0.5
         let secs = emaValue("mirror.secs." + host) ?? 30
-        return ok * 100 - min(secs, 120) * 0.25
+        // UCB exploration bonus: mirrors never tried on this
+        // network get a chance to prove themselves; the bonus
+        // decays with every recorded attempt.
+        let tries = Double(patternCount("mirror.tries." + host))
+        let bonus = 12.0 / (1.0 + tries)
+        return ok * 100 - min(secs, 120) * 0.25 + bonus
     }
 
     static func rankMirrors(_ urls: [URL]) -> [URL] {
@@ -58,6 +63,7 @@ enum LocalAI {
 
     static func recordMirror(host: String, success: Bool,
                              seconds: Double) {
+        _ = recordPattern("mirror.tries." + host)
         _ = ema("mirror.ok." + host, sample: success ? 1 : 0)
         if success {
             _ = ema("mirror.secs." + host, sample: max(0.1, seconds))
@@ -88,5 +94,140 @@ enum LocalAI {
         case ..<70: return "высокий"
         default: return "критический"
         }
+    }
+
+    // MARK: - Tabular Q-learning + UCB exploration
+
+    /// Persisted Q-table: Q(state, action) learned from real
+    /// outcomes on this device. Reward is caller-defined
+    /// (AutoPilot: frames delivered minus heat/battery cost).
+    /// Update is EMA toward reward with a visit-decayed step,
+    /// so early samples move fast and a long history is stable
+    /// but never frozen — the device, guest and network change.
+    static func qValue(state: String, action: String) -> Double {
+        UserDefaults.standard.object(
+            forKey: prefix + "q.\(state).\(action)") as? Double ?? 0
+    }
+
+    static func visits(state: String, action: String) -> Int {
+        UserDefaults.standard.integer(
+            forKey: prefix + "n.\(state).\(action)")
+    }
+
+    static func recordReward(state: String, action: String,
+                             reward: Double) {
+        lock.lock()
+        defer { lock.unlock() }
+        let n = visits(state: state, action: action) + 1
+        UserDefaults.standard.set(
+            n, forKey: prefix + "n.\(state).\(action)")
+        let total = UserDefaults.standard.integer(
+            forKey: prefix + "n.total.\(state)") + 1
+        UserDefaults.standard.set(
+            total, forKey: prefix + "n.total.\(state)")
+        // Step 1/sqrt(n): fast early, calm later, never zero.
+        let step = max(0.05, 1.0 / sqrt(Double(n)))
+        let old = qValue(state: state, action: action)
+        UserDefaults.standard.set(
+            old + step * (reward - old),
+            forKey: prefix + "q.\(state).\(action)")
+    }
+
+    /// Upper-confidence-bound score: learned value plus an
+    /// exploration bonus that shrinks with visits. Rarely
+    /// tried safe actions stay attractive enough to be
+    /// re-tested as conditions drift — principled
+    /// unpredictability, not noise for its own sake.
+    static func ucbScore(state: String, action: String) -> Double {
+        let n = Double(visits(state: state, action: action))
+        let total = Double(max(1, UserDefaults.standard.integer(
+            forKey: prefix + "n.total.\(state)")))
+        return qValue(state: state, action: action)
+            + 0.35 * sqrt(log(total + 1) / (n + 1))
+    }
+
+    /// Epsilon-greedy coin, epsilon decaying with experience
+    /// in this state (12% fresh → 3% seasoned). Callers MUST
+    /// only explore inside a pre-filtered safe action set:
+    /// heat, battery and user limits are never explored.
+    static func shouldExplore(state: String) -> Bool {
+        let total = UserDefaults.standard.integer(
+            forKey: prefix + "n.total.\(state)")
+        let epsilon = max(0.03, 0.12 / (1 + Double(total) / 200))
+        var rng = SystemRandomNumberGenerator()
+        return Double.random(in: 0..<1, using: &rng) < epsilon
+    }
+
+    /// Softmax pick over scores with temperature: near-equal
+    /// options are chosen unpredictably, a clearly better
+    /// option still wins almost always. Returns index.
+    static func softmaxPick(scores: [Double],
+                            temperature: Double = 0.25) -> Int {
+        guard !scores.isEmpty else { return 0 }
+        let t = max(0.01, temperature)
+        let m = scores.max() ?? 0
+        let weights = scores.map { exp(($0 - m) / t) }
+        let sum = weights.reduce(0, +)
+        var rng = SystemRandomNumberGenerator()
+        var roll = Double.random(in: 0..<sum, using: &rng)
+        for (i, w) in weights.enumerated() {
+            roll -= w
+            if roll <= 0 { return i }
+        }
+        return scores.count - 1
+    }
+
+    // MARK: - Anomaly + trend forecasting
+
+    /// EMA mean/variance tracker. Returns z-score of the new
+    /// sample against history BEFORE absorbing it, so a sudden
+    /// FPS collapse or load spike is visible as |z| > 2.5
+    /// instead of being averaged away.
+    static func anomalyZ(_ key: String, sample: Double) -> Double {
+        lock.lock()
+        defer { lock.unlock() }
+        let mk = prefix + "anom.mean." + key
+        let vk = prefix + "anom.var." + key
+        let mean = UserDefaults.standard.object(forKey: mk) as? Double
+        let variance = UserDefaults.standard.object(forKey: vk) as? Double ?? 0
+        let z: Double
+        if let mean, variance > 0.01 {
+            z = (sample - mean) / sqrt(variance)
+        } else {
+            z = 0
+        }
+        let alpha = 0.15
+        let newMean = mean.map { $0 + alpha * (sample - $0) } ?? sample
+        let delta = sample - newMean
+        UserDefaults.standard.set(newMean, forKey: mk)
+        UserDefaults.standard.set(
+            variance + alpha * (delta * delta - variance), forKey: vk)
+        return max(-6, min(6, z))
+    }
+
+    /// Fast/slow EMA crossover forecast: positive = metric
+    /// rising, negative = falling, magnitude ≈ slope. Lets
+    /// AutoPilot react to FPS *falling* before it is low.
+    static func trend(_ key: String, sample: Double) -> Double {
+        let fast = ema("trend.fast." + key, sample: sample, alpha: 0.45)
+        let slow = ema("trend.slow." + key, sample: sample, alpha: 0.08)
+        return fast - slow
+    }
+
+    // MARK: - Pattern memory (crash signatures)
+
+    /// Count of a repeated pattern (e.g. crash signature).
+    /// Learned priors: a failure mode seen five times on this
+    /// phone outranks a textbook hypothesis seen never.
+    static func patternCount(_ key: String) -> Int {
+        UserDefaults.standard.integer(forKey: prefix + "pat." + key)
+    }
+
+    static func recordPattern(_ key: String) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        let n = patternCount(key) + 1
+        UserDefaults.standard.set(n, forKey: prefix + "pat." + key)
+        return n
     }
 }
