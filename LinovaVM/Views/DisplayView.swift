@@ -29,6 +29,10 @@ struct DisplayView: View {
     @StateObject private var replay = InstantReplay()
     @AppStorage("instantReplayEnabled") private var replayEnabled = false
     @AppStorage("instantReplaySeconds") private var replaySeconds = 15
+    /// Opt-in: save the clip automatically when the guest
+    /// crashes. Needs the buffer on — enabling it here
+    /// switches the buffer on too, never silently.
+    @AppStorage("instantReplayAutoClip") private var replayAutoClip = false
     @Environment(\.scenePhase) private var scenePhase
     @State private var showQuickMenu = false
     @State private var chromeVisible = false
@@ -342,11 +346,20 @@ struct DisplayView: View {
                             }
                         }
                     }
+                    Button(replayAutoClip
+                           ? "💥 Авто-клип при аварии: включён"
+                           : "💥 Авто-клип при аварии гостя") {
+                        replayAutoClip.toggle()
+                    }
                     Button("Выключить Instant Replay") {
                         replayEnabled = false
                     }
                 } else {
                     Button("🎬 Instant Replay: буфер последних 15 с") {
+                        replayEnabled = true
+                    }
+                    Button("💥 Авто-клип при аварии (включит буфер)") {
+                        replayAutoClip = true
                         replayEnabled = true
                     }
                 }

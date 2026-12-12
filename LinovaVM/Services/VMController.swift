@@ -244,6 +244,10 @@ final class VMController: ObservableObject {
             UserDefaults.standard.set(
                 doctor, forKey: "lastCrashDoctorReport")
             Stability.journal("crashdoctor:\n\(doctor)")
+            // 📨 Local AI prepares the ready-to-send report
+            // for Shopi by itself; sending stays manual
+            // (share/copy in settings), never automatic.
+            ShopiErrorReport.prepare()
             UserDefaults.standard.removeObject(forKey: "vmLaunchStage")
             // No console copy: the same text in the green
             // terminal below duplicated the overlay (screenshot).
@@ -284,6 +288,12 @@ final class VMController: ObservableObject {
             Task { @MainActor in
                 guard let self else { return }
                 self.engineFailed = true
+                // Before vnc.disconnect(): Instant Replay
+                // auto-clip must start its export while the
+                // rolling buffer still holds the crash.
+                NotificationCenter.default.post(
+                    name: InstantReplay.guestCrashNotification,
+                    object: nil)
                 self.vncWatchdog?.invalidate()
                 self.resetThermalLadder()
                 self.jitPausedForTunnel = false

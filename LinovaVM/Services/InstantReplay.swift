@@ -19,6 +19,11 @@ import ReplayKit
 /// the user's voice.
 @MainActor
 final class InstantReplay: ObservableObject {
+    /// Posted by VMController the moment the engine dies
+    /// unexpectedly, BEFORE the VNC disconnect that would
+    /// otherwise stop the buffer and erase the past.
+    static let guestCrashNotification =
+        Notification.Name("LinovaVMGuestCrashed")
     /// True while the system rolling buffer is actually running.
     @Published private(set) var isBuffering = false
     /// True between exportClip and the Photos save finishing.
@@ -31,8 +36,36 @@ final class InstantReplay: ObservableObject {
     @Published private(set) var failureCount = 0
 
     private let recorder = RPScreenRecorder.shared()
+    /// stop() arrived mid-export (crash disconnect): the
+    /// buffer must outlive exportClip or the clip is lost,
+    /// so the real stop is deferred to export completion.
+    private var stopAfterExport = false
 
     var isAvailable: Bool { recorder.isAvailable }
+
+    init() {
+        // COMBO (ShadowPlay x CrashDoctor): auto-clip the
+        // seconds before a guest crash, next to the crash
+        // journal. Opt-in, off by default, and only while
+        // the user already runs the rolling buffer — this
+        // never starts recording on its own.
+        NotificationCenter.default.addObserver(
+            forName: Self.guestCrashNotification,
+            object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.autoClipOnCrash() }
+        }
+    }
+
+    private func autoClipOnCrash() {
+        let defaults = UserDefaults.standard
+        guard defaults.bool(forKey: "instantReplayEnabled"),
+              defaults.bool(forKey: "instantReplayAutoClip"),
+              isBuffering, !isExporting else { return }
+        let seconds = defaults.integer(
+            forKey: "instantReplaySeconds")
+        saveClip(seconds: seconds == 0 ? 15 : seconds,
+                 auto: true)
+    }
 
     /// Export length is clamped to what the system buffer holds.
     static func clampedSeconds(_ seconds: Int) -> Int {
@@ -67,15 +100,33 @@ final class InstantReplay: ObservableObject {
     /// the buffer when the guest is live in the foreground again.
     func stop() {
         guard isBuffering else { return }
+        if isExporting {
+            stopAfterExport = true
+            return
+        }
         isBuffering = false
         statusText = ""
         recorder.stopClipBuffering { _ in }
     }
 
+    /// Export finished (success or failure): honour a stop
+    /// that arrived while the clip was being written.
+    private func finishExport() {
+        isExporting = false
+        if stopAfterExport {
+            stopAfterExport = false
+            isBuffering = false
+            recorder.stopClipBuffering { _ in }
+        }
+    }
+
     /// Exports the last `seconds` to Documents/Clips and copies
     /// it into Photos (same add-only permission as screenshots).
     /// The file stays in Clips even if Photos refuses.
-    func saveClip(seconds: Int) {
+    /// `auto` = crash auto-clip: named as such, and a failed
+    /// export does not flip the user's replay toggle off —
+    /// the buffer may be fine, only this export died.
+    func saveClip(seconds: Int, auto: Bool = false) {
         guard isBuffering, !isExporting else {
             if !isBuffering {
                 statusText = "Буфер клипа не включён — прошлого нет"
@@ -89,18 +140,27 @@ final class InstantReplay: ObservableObject {
         try? FileManager.default.createDirectory(
             at: clips, withIntermediateDirectories: true)
         let stamp = Int(Date().timeIntervalSince1970)
-        let url = clips.appendingPathComponent(
-            "LinovaVM-clip-\(stamp).mov")
+        let url = clips.appendingPathComponent(auto
+            ? "LinovaVM-crash-\(stamp).mov"
+            : "LinovaVM-clip-\(stamp).mov")
         isExporting = true
-        statusText = "Сохраняю клип \(length) с…"
+        statusText = auto
+            ? "💥 Авария гостя — сохраняю авто-клип \(length) с…"
+            : "Сохраняю клип \(length) с…"
         recorder.exportClip(to: url, duration: TimeInterval(length)) {
             [weak self] error in
             Task { @MainActor in
                 guard let self else { return }
                 if let error {
-                    self.isExporting = false
-                    self.fail("Клип не сохранился: "
-                              + error.localizedDescription)
+                    self.finishExport()
+                    if auto {
+                        self.statusText = "⚠️ Авто-клип аварии "
+                            + "не сохранился: "
+                            + error.localizedDescription
+                    } else {
+                        self.fail("Клип не сохранился: "
+                                  + error.localizedDescription)
+                    }
                     return
                 }
                 PHPhotoLibrary.shared().performChanges({
@@ -109,10 +169,16 @@ final class InstantReplay: ObservableObject {
                 }) { [weak self] saved, _ in
                     Task { @MainActor in
                         guard let self else { return }
-                        self.isExporting = false
-                        self.statusText = saved
-                            ? "🎬 Клип \(length) с сохранён в Фото"
-                            : "🎬 Клип сохранён в Файлы → LinovaVM → Clips"
+                        self.finishExport()
+                        if auto {
+                            self.statusText = saved
+                                ? "💥 Авто-клип аварии \(length) с — в Фото"
+                                : "💥 Авто-клип аварии — в Файлы → LinovaVM → Clips"
+                        } else {
+                            self.statusText = saved
+                                ? "🎬 Клип \(length) с сохранён в Фото"
+                                : "🎬 Клип сохранён в Файлы → LinovaVM → Clips"
+                        }
                     }
                 }
             }

@@ -346,6 +346,12 @@ struct SettingsView: View {
             Button("🩺 Отчёт ИИ-диагностики вылета") {
                 shareText = CrashDoctor.lastReport()
             }
+            Button("📨 Отчёт Шопи: ошибка и устранение") {
+                shareText = ShopiErrorReport.message()
+            }
+            Button("📋 Копировать отчёт Шопи") {
+                ShopiErrorReport.copyToPasteboard()
+            }
         }
     }
     @ViewBuilder private var section12: some View {
