@@ -204,11 +204,13 @@ enum Stability {
         return reserve
     }
 
-    /// 🧠 LocalAI crash risk 0…100 from structured recovery
-    /// events only. The flattened CrashDoctor report and the
-    /// word "crash" in ordinary journal lines are not events;
-    /// one recovery used to count two or three times.
-    static func crashRisk() -> Int {
+    /// 🧠 Structured crash events only (deep-II topics
+    /// 04/20): one source for LocalAI risk and readiness.
+    /// The flattened CrashDoctor report and the word
+    /// "crash" in ordinary journal lines are not events;
+    /// one recovery used to count two or three times, and
+    /// a report line alone deducted readiness points.
+    static func crashDates() -> [Date] {
         var dates: [Date] = []
         for line in journalText().split(separator: "\n") {
             guard line.contains("recovered after crash/kill")
@@ -221,7 +223,18 @@ enum Stability {
                abs(date.timeIntervalSince(last)) < 2 { continue }
             dates.append(date)
         }
-        return LocalAI.crashRisk(crashDates: dates)
+        return dates
+    }
+
+    static func crashRisk() -> Int {
+        LocalAI.crashRisk(crashDates: crashDates())
+    }
+
+    /// Crashes inside the window — readiness "recent"
+    /// means recent, not every crash since install.
+    static func recentCrashCount(days: Double = 7) -> Int {
+        let cutoff = Date().addingTimeInterval(-days * 86_400)
+        return crashDates().filter { $0 >= cutoff }.count
     }
 
     /// Crash-recovery ladder level from consecutive qemu_init

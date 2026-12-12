@@ -170,11 +170,10 @@ enum VMReadiness {
         if !UIDevice.current.isBatteryMonitoringEnabled {
             UIDevice.current.isBatteryMonitoringEnabled = true
         }
-        let journalTail = Stability.journalText()
-            .split(separator: "\n").suffix(50)
-        let crashes = journalTail.filter {
-            $0.contains("crash") || $0.contains("engine error")
-        }.count
+        // Structured events in the last 7 days, not the
+        // substring "crash": a flattened CrashDoctor
+        // report line used to deduct readiness by itself.
+        let crashes = Stability.recentCrashCount()
         return evaluate(Inputs(
             jitAvailable: JITManager.isAvailable,
             thermalSeverity: thermal,

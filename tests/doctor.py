@@ -206,6 +206,7 @@ def load_texts(root):
         "LinovaVM/Services/DeviceGovernor.swift",
         "LinovaVM/Services/LocalAI.swift",
         "LinovaVM/Views/AssistantChatView.swift",
+        "LinovaVM/Services/VMReadiness.swift",
     ]
     texts = {}
     for rel in rels:
@@ -613,6 +614,20 @@ def contract_results(texts):
         and "CrashDoctor.resetLearning()" in chat
         and "text: shortMessage()" in sr,
         "100 guides: reset learning, metrics, privacy, clear chat, short auto-report")
+    vr = strip_comments(texts.get(
+        "LinovaVM/Services/VMReadiness.swift", ""))
+    stab = strip_comments(texts.get(
+        "LinovaVM/Services/Stability.swift", ""))
+    add("ai-deep2",
+        "decayedFeedback" in cd
+        and "crashDoctorFeedbackAt" in cd
+        and "selfCheckLines" in cd
+        and "CrashDoctor.selfCheckLines()" in la
+        and "static func crashDates()" in stab
+        and "recentCrashCount" in stab
+        and "Stability.recentCrashCount()" in vr
+        and 'contains("crash")' not in vr,
+        "deep-II: feedback decay, structured recent crashes, self-check integrity")
     add("ai-100-no-cloud-confirm",
         "URLSession" not in localai
         and "URLSession" not in la
@@ -677,6 +692,10 @@ def mutant_results(texts):
          "LinovaVM/Services/CrashDoctor.swift",
          "resetLearning", "resetRemoved",
          "ai-guides100"),
+        ("ai feedback decay removed",
+         "LinovaVM/Services/CrashDoctor.swift",
+         "decayedFeedback", "decayRemoved",
+         "ai-deep2"),
         ("ai survival plan removed",
          "LinovaVM/Services/LocalAssistant.swift",
          "survivalMode", "survivalRemoved",

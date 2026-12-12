@@ -464,6 +464,7 @@ enum LocalAssistant {
             "· синтетические маркеры CrashDoctor: \(selfTest.passed)/\(selfTest.total)",
             "· сеть/облако: не использую, всё на устройстве",
         ]
+        lines += CrashDoctor.selfCheckLines()
         if !selfTest.failures.isEmpty {
             lines.append("⚠️ Провалы классификации: "
                 + selfTest.failures.joined(separator: ", "))

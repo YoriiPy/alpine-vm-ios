@@ -85,11 +85,35 @@ enum CrashDoctor {
         "stderrOptionalDevice", "stderrMemory", "other",
     ]
 
+    /// Decay (deep-II topic 06): a verdict from an old
+    /// version must not anchor ranking forever — the
+    /// adjustment walks 1 point per week back to zero.
+    /// Pure so the table is checkable without a device.
+    static func decayedFeedback(value: Int,
+                                ageDays: Double) -> Int {
+        let v = min(12, max(-12, value))
+        guard v != 0, ageDays > 0, ageDays.isFinite else {
+            return v
+        }
+        let steps = Int(ageDays / 7)
+        if v > 0 { return max(0, v - steps) }
+        return min(0, v + steps)
+    }
+
     static func feedbackAdjustment(kind: String) -> Int {
         guard feedbackKinds.contains(kind) else { return 0 }
-        let v = UserDefaults.standard.integer(
+        let defaults = UserDefaults.standard
+        let v = defaults.integer(
             forKey: "crashDoctorFeedback.\(kind)")
-        return min(12, max(-12, v))
+        // Weights stored before decay existed have no date:
+        // treat as fresh until the next feedback stamps one,
+        // never silently zero the user's verdict on update.
+        let stamp = defaults.double(
+            forKey: "crashDoctorFeedbackAt.\(kind)")
+        guard stamp > 0 else { return min(12, max(-12, v)) }
+        let ageDays = (Date().timeIntervalSince1970 - stamp)
+            / 86_400
+        return decayedFeedback(value: v, ageDays: ageDays)
     }
 
     @discardableResult
@@ -100,6 +124,9 @@ enum CrashDoctor {
             feedbackAdjustment(kind: kind) + (helpful ? 3 : -3)))
         UserDefaults.standard.set(
             next, forKey: "crashDoctorFeedback.\(kind)")
+        UserDefaults.standard.set(
+            Date().timeIntervalSince1970,
+            forKey: "crashDoctorFeedbackAt.\(kind)")
         return next
     }
 
@@ -110,6 +137,8 @@ enum CrashDoctor {
         for kind in feedbackKinds {
             UserDefaults.standard.removeObject(
                 forKey: "crashDoctorFeedback.\(kind)")
+            UserDefaults.standard.removeObject(
+                forKey: "crashDoctorFeedbackAt.\(kind)")
         }
         UserDefaults.standard.removeObject(
             forKey: "crashMarkerHistory")
@@ -129,6 +158,7 @@ enum CrashDoctor {
         for (kind, adj) in tuned.prefix(5) {
             lines.append("· \(kind): \(adj > 0 ? "+" : "")\(adj) из ±12")
         }
+        lines.append("Поправки сами затухают к нулю: 1 пункт в неделю, старый вердикт не держит ранжирование вечно.")
         lines.append("Точность топ-1 честно не считаю: нет размеченных исходов, только твой фидбек «помогло / не то».")
         return lines.joined(separator: "\n")
     }
@@ -142,6 +172,31 @@ enum CrashDoctor {
         · журнал аварий и хвост stderr QEMU для отчёта Шопи.
         Отчёт Шопи уходит только по твоей кнопке или в адрес, который ты сам ввёл и включил. Сбросить обучение: скажи «сбрось обучение» или кнопка в Настройки → Стабильность.
         """
+    }
+
+    /// Self-diagnostics integrity (deep-II topic 19):
+    /// the AI checks its own inputs, not just its rules —
+    /// a missing journal/stderr/report is named honestly
+    /// instead of a confident diagnosis from nothing.
+    static func selfCheckLines() -> [String] {
+        func sizeText(_ url: URL) -> String {
+            let attrs = try? FileManager.default
+                .attributesOfItem(atPath: url.path)
+            guard let size = attrs?[.size] as? NSNumber else {
+                return "нет файла"
+            }
+            return "\(size.intValue / 1024) КБ"
+        }
+        let stderr = URL(fileURLWithPath: NSHomeDirectory()
+            + "/Documents/qemu-stderr.log")
+        let report = UserDefaults.standard
+            .string(forKey: "lastCrashDoctorReport")
+        return [
+            "· журнал аварий: \(sizeText(Stability.journalURL))",
+            "· stderr QEMU: \(sizeText(stderr))",
+            "· последний отчёт диагноза: \(report == nil ? "нет" : "есть")",
+            "· история маркеров: \(markerHistory().count) из 10",
+        ]
     }
 
     /// Top hypothesis kind of the last recorded crash —
