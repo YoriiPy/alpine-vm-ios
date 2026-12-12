@@ -255,4 +255,64 @@ enum PadSkinStore {
     static func delete(id: String) {
         save(custom.filter { $0.id != id })
     }
+
+    /// Replace a custom skin in place (layout editor save).
+    /// Builtins and unknown ids are refused: the editor only
+    /// ever edits a custom- copy, and a stale editor sheet
+    /// must not resurrect a deleted skin. The id is kept, so
+    /// shortcuts and the Quick Menu selection keep pointing
+    /// at the edited skin. Returns false when refused.
+    @discardableResult
+    static func update(_ skin: PadSkin) -> Bool {
+        var skins = custom
+        guard skin.id.hasPrefix("custom-"),
+              let i = skins.firstIndex(where: { $0.id == skin.id })
+        else { return false }
+        var copy = skin
+        copy.sanitize()
+        guard copy.isValid else { return false }
+        copy.id = skin.id
+        skins[i] = copy
+        save(skins)
+        return true
+    }
+}
+
+/// Layout-editor placement math, kept pure so the mirror
+/// model in tests can pin it without a Mac: snap to a 1%
+/// grid, magnet to the screen center and neighbour centers
+/// within 0.8%, then clamp to the same bounds sanitize()
+/// enforces — the editor cannot place a button where the
+/// importer would move it. The clamp also keeps centers
+/// off the very edge, where iOS edge swipes (home indicator,
+/// app switcher) would fight the button (DeltaStyles Flex
+/// lesson).
+enum PadLayoutMath {
+    static let grid = 0.01
+    static let magnetRadius = 0.008
+
+    static func clampX(_ v: Double) -> Double {
+        min(max(v, 0.03), 0.97)
+    }
+
+    static func clampY(_ v: Double) -> Double {
+        min(max(v, 0.05), 0.95)
+    }
+
+    /// Place one axis: nearest magnet target inside the
+    /// radius wins, otherwise the 1% grid.
+    static func place(_ v: Double, targets: [Double])
+        -> (value: Double, magnet: Bool) {
+        var best: Double?
+        var bestDistance = magnetRadius
+        for target in targets {
+            let distance = abs(target - v)
+            if distance <= bestDistance {
+                best = target
+                bestDistance = distance
+            }
+        }
+        if let best { return (best, true) }
+        return ((v / grid).rounded() * grid, false)
+    }
 }

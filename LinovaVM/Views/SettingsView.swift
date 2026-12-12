@@ -29,6 +29,7 @@ struct SettingsView: View {
     @State private var showSkinImporter = false
     @State private var skinStatus = ""
     @State private var skinRefresh = 0
+    @State private var editingSkin: PadSkin?
     /// Cached body inputs: this Form re-evaluates on every
     /// VMController publish (download/boot progress), and
     /// body used to run JIT probes (sysctl + getifaddrs),
@@ -633,10 +634,9 @@ struct SettingsView: View {
         }
     }
 
-    /// Custom gamepad skins: duplicate a builtin, import/export
-    /// JSON, delete. The drag editor is still queued — JSON is
-    /// the honest editing path today, and skins travel between
-    /// devices as one small file.
+    /// Custom gamepad skins: drag layout editor, duplicate a
+    /// builtin, import/export JSON, delete. Editing a builtin
+    /// first makes its custom copy — builtins stay reference.
     @ViewBuilder private var section17: some View {
         Section(header: SectionTitle(text: "Скины геймпада",
                                      icon: "gamecontroller.fill",
@@ -653,6 +653,17 @@ struct SettingsView: View {
                     }
                     Spacer()
                     Menu {
+                        Button("Редактировать раскладку") {
+                            if skin.id.hasPrefix("custom-") {
+                                editingSkin = skin
+                            } else if let copy = PadSkinStore.add(skin) {
+                                skinStatus = "Копия «\(skin.name)» — правим её, встроенный не трогаем"
+                                editingSkin = copy
+                            } else {
+                                skinStatus = "Лимит своих скинов: \(PadSkinStore.maxCustom)"
+                            }
+                            skinRefresh += 1
+                        }
                         Button("Сделать копию") {
                             if PadSkinStore.add(skin) != nil {
                                 skinStatus = "Копия «\(skin.name)» добавлена"
@@ -682,7 +693,8 @@ struct SettingsView: View {
                 Text(skinStatus).font(.footnote)
                     .foregroundStyle(.secondary)
             }
-            Text("Свой скин выбирается в Quick Menu на экране Linux. Файл скина — обычный JSON: позиции кнопок, клавиши, hold/turbo.")
+            Text("Свой скин выбирается в Quick Menu на экране Linux. "
+                     + "Раскладка правится перетаскиванием; файл скина — JSON.")
                 .font(.footnote).foregroundStyle(.secondary)
         }
     }
@@ -926,6 +938,16 @@ struct SettingsView: View {
             .fileImporter(isPresented: $showSkinImporter,
                           allowedContentTypes: [.json]) { result in
                 handleSkinImport(result)
+            }
+            .sheet(item: $editingSkin) { skin in
+                PadSkinEditorView(skin: skin) { edited in
+                    if PadSkinStore.update(edited) {
+                        skinStatus = "Раскладка «\(edited.name)» сохранена"
+                    } else {
+                        skinStatus = "Не удалось сохранить раскладку"
+                    }
+                    skinRefresh += 1
+                }
             }
             .sheet(isPresented: shareURLPresented) { shareURLSheet }
             .sheet(isPresented: shareTextPresented) { shareTextSheet }
