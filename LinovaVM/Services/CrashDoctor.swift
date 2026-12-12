@@ -58,7 +58,7 @@ enum CrashDoctor {
     static func markerHistory() -> [String] {
         (UserDefaults.standard.stringArray(
             forKey: "crashMarkerHistory") ?? [])
-            .suffix(5).map { String($0.prefix(1024)) }
+            .suffix(10).map { String($0.prefix(1024)) }
     }
 
     private static func pushHistory(_ stage: String) {
@@ -67,7 +67,7 @@ enum CrashDoctor {
         var h = markerHistory()
         let s = String(stage.prefix(1024))
         if h.last != s { h.append(s) }
-        UserDefaults.standard.set(Array(h.suffix(5)),
+        UserDefaults.standard.set(Array(h.suffix(10)),
                                   forKey: "crashMarkerHistory")
     }
 
@@ -80,6 +80,7 @@ enum CrashDoctor {
         "bothEngines", "tunnelFresh", "script", "tunnel",
         "gate", "tci", "memory", "sound", "gpu",
         "invariant", "marker", "sequenceRepeat",
+        "breakerToTCI", "patternRepeat",
         "stderrDevice", "stderrSocket", "stderrSplitwx",
         "stderrOptionalDevice", "stderrMemory", "other",
     ]
@@ -115,6 +116,115 @@ enum CrashDoctor {
             return diagnose(stage: stage).first?.kind
         }
         return nil
+    }
+
+    /// Last recorded crash marker from the saved report,
+    /// for the personal guide and chat context.
+    static func lastStage() -> String? {
+        guard let saved = UserDefaults.standard
+            .string(forKey: "lastCrashDoctorReport") else {
+            return nil
+        }
+        for line in saved.split(separator: "\n")
+        where line.hasPrefix("Маркер: ") {
+            return String(line.dropFirst("Маркер: ".count))
+        }
+        return nil
+    }
+
+    static func lastTopTitle() -> String {
+        guard let stage = lastStage(),
+              let top = diagnose(stage: stage).first else {
+            return ""
+        }
+        return top.title
+    }
+
+    /// Compact launch history for chat context
+    /// (Grok deep guide 1.1.3): modes of the last
+    /// recorded crashes, oldest to newest.
+    static func recentLaunchSummary() -> String {
+        let hist = markerHistory()
+        guard !hist.isEmpty else { return "" }
+        let modes = hist.map { parse($0)["mode"] ?? "?" }
+        return "последние вылеты: "
+            + modes.joined(separator: " → ")
+            + " (всего маркеров: \(hist.count))"
+    }
+
+    /// Journal keyword signals (Grok deep guide
+    /// 1.1.1.2): direct witnesses in the journal tail
+    /// that raise the matching hypothesis class.
+    static func journalSignals(_ journal: String) -> [String] {
+        let j = journal.lowercased()
+        var out: [String] = []
+        if j.contains("circuit breaker")
+            || j.contains("предохранитель") {
+            out.append("circuit-breaker")
+        }
+        if j.contains("tci-resolve") { out.append("tci-resolve") }
+        if j.contains("pre-qemu_init")
+            || j.contains("pre_qemu_init") {
+            out.append("pre-qemu_init")
+        }
+        if j.contains("blocked") { out.append("gate-blocked") }
+        if j.contains("tunnel") && j.contains("changed") {
+            out.append("tunnel-changed")
+        }
+        return out
+    }
+
+    /// Personal 3-5 step guide for one crash
+    /// (Grok deep guide 5.6): steps follow the top
+    /// hypothesis kind, not a generic checklist.
+    static func personalGuide(stage: String) -> [String] {
+        guard let top = diagnose(stage: stage).first else {
+            return ["Записанного вылета нет: запусти Linux, а при вылете скажи «пошаговый гайд»."]
+        }
+        var steps = ["Диагноз ИИ: \(top.title)."]
+        switch top.kind {
+        case "script", "tunnelFresh":
+            steps += [
+                "1. В LiveContainer проверь: Launch with JIT вкл, JIT Launch Script = legacy.js (не No file selected), Use LiveContainer Bundle ID вкл.",
+                "2. Другой VPN выключи, LocalDevVPN включи и подожди 10 секунд, VPN больше не трогай.",
+                "3. Запусти LinovaVM кнопкой Run из LiveContainer, StikDebug не закрывай до рабочего стола.",
+            ]
+        case "tunnel", "gate":
+            steps += [
+                "1. Выключи чужой VPN, включи LocalDevVPN.",
+                "2. Подожди 10 секунд после включения туннеля.",
+                "3. Запусти из LiveContainer; если снова вылет — скажи «запусти без JIT».",
+            ]
+        case "breakerToTCI", "bothEngines", "patternRepeat",
+             "sequenceRepeat", "tci":
+            steps += [
+                "1. Не повторяй тот же запуск и не переключай JIT↔TCI туда-сюда.",
+                "2. Скажи в чате «почини запуск» — применю режим выживания.",
+                "3. Нажми «Отправить Шопи» на экране ошибки: нужен stderr QEMU.",
+                "4. Проверь обновление LinovaVM.",
+            ]
+        case "memory", "stderrMemory":
+            steps += [
+                "1. Закрой тяжёлые приложения и дай устройству остыть.",
+                "2. Поставь профиль «Экономия батареи» или «Холодный».",
+                "3. Запусти снова; при повторе пришли отчёт Шопи.",
+            ]
+        default:
+            steps += [
+                "1. \(top.action)",
+                "2. Если повторяется — «почини запуск» в чате ИИ.",
+                "3. Пришли отчёт кнопкой «Отправить Шопи».",
+            ]
+        }
+        steps.append("После попытки скажи «помогло» или «не то» — вес гипотезы скорректируется (максимум ±12).")
+        return steps
+    }
+
+    static func personalGuideForLastCrash() -> [String] {
+        guard let stage = lastStage() else {
+            return ["Записанного вылета пока нет. При вылете я соберу гайд именно под твой маркер, туннель и историю."]
+        }
+        return personalGuide(stage: stage)
     }
 
     static func diagnose(stage: String) -> [Hypothesis] {
@@ -297,6 +407,39 @@ enum CrashDoctor {
                 mechanism: "Один и тот же режим умирает повторно: лестница урезает ресурсы, но класс причины не меняется. Дальше информативен не ещё один такой же запуск, а stderr QEMU, смена класса эксперимента (другой режим один раз, безопасный режим, обновление) или отчёт разработчику.",
                 action: "Не повторяй тот же запуск. Пришли отчёт со stderr или включи режим выживания в чате ИИ."))
         }
+        // Breaker -> TCI (Grok deep guide 1.2.1): the
+        // journal proves the JIT circuit breaker sent
+        // this launch to the twin, and the twin died
+        // too. More specific than bothEngines: the
+        // experiment class must change, not the mode.
+        let signals = journalSignals(journal)
+        if mode == "tci", prevModes.last == "jit",
+           signals.contains("circuit-breaker") {
+            hs.append(Hypothesis(
+                kind: "breakerToTCI",
+                title: "Предохранитель JIT перевёл запуск на TCI, и TCI тоже вылетел",
+                score: 91,
+                evidence: ["prevMode=jit", "mode=tci",
+                           "журнал: circuit-breaker"],
+                mechanism: "JIT умер на brk, предохранитель честно увёл следующий запуск в TCI, но интерпретатор тоже не дошёл до гостя. Значит, причина не только в скрипте StikDebug: общее для обоих движков — устройства гостя, образ, память/jetsam или хост LiveContainer. Точный виновник — в stderr QEMU.",
+                action: "Не переключай режим туда-сюда. Режим выживания в чате и отчёт Шопи со stderr."))
+        }
+        // Repeating user pattern (Grok deep guide
+        // 1.2.3): the exact same signature crashed
+        // 3+ times — the pattern itself is the news.
+        let sameSignature = history.filter {
+            signature($0) == signature(stage)
+        }.count
+        if sameSignature >= 3 {
+            hs.append(Hypothesis(
+                kind: "patternRepeat",
+                title: "Повторяющийся паттерн: та же подпись вылета ×\(sameSignature)",
+                score: 87,
+                evidence: ["signature=\(signature(stage))",
+                           "sameSignatureHistory=\(sameSignature)"],
+                mechanism: "Режим, класс туннеля и движок совпадают в трёх и более вылетах: условия запуска воспроизводят смерть детерминированно. Менять надо условия (скрипт/туннель/профиль/обновление), а не повторять попытку.",
+                action: "Сделай шаги персонального гайда в чате («пошаговый гайд») и пришли отчёт, если паттерн повторится."))
+        }
         // Journal/stderr evidence (Grok guide): error_fatal
         // text is the only witness that names the device,
         // socket or split-wx path that actually died.
@@ -376,7 +519,13 @@ enum CrashDoctor {
                     "фидбек пользователя: \(bounded > 0 ? "+" : "")\(bounded)")
             }
         }
-        return hs.sorted { $0.score > $1.score }
+        var ranked = hs.sorted { $0.score > $1.score }
+        if !signals.isEmpty, !ranked.isEmpty {
+            ranked[0].evidence.append(
+                "сигналы журнала: "
+                + signals.joined(separator: ", "))
+        }
+        return ranked
     }
 
     private static func defaultAction(kind: String) -> String {
@@ -395,6 +544,8 @@ enum CrashDoctor {
             return "Не урезай дальше: пришли отчёт, причина вне параметров."
         case "marker":
             return "Пришли скрин ошибки и шаги; маркер появится после вылета."
+        case "breakerToTCI", "patternRepeat":
+            return "Режим выживания в чате и отчёт Шопи со stderr; режим не переключай."
         case "sequenceRepeat":
             return "Не повторяй тот же запуск: отчёт со stderr или режим выживания."
         case "stderrDevice", "stderrOptionalDevice":
@@ -552,6 +703,15 @@ enum CrashDoctor {
             ("qemu_init engine=dual mode=jit pTraced=true tunnel=10.7.0.2 tunnelAge=30 ios=27.2 app=1.5.34.64",
              [], "", "error: jit split-wx not supported",
              "stderrSplitwx"),
+            ("qemu_init engine=dual mode=tci accel=tcg,thread=single,tb-size=16,split-wx=off ios=27.2 app=1.5.35.65",
+             ["qemu_init engine=dual mode=jit pTraced=true tunnel=10.7.0.2"],
+             "jit circuit breaker: pause", "",
+             "breakerToTCI"),
+            ("qemu_init engine=dual mode=jit pTraced=true tunnel=10.7.0.2 tunnelAge=30 ios=27.2 app=1.5.35.65",
+             ["qemu_init engine=dual mode=jit pTraced=true tunnel=10.7.0.2",
+              "qemu_init engine=dual mode=jit pTraced=true tunnel=10.7.0.2",
+              "qemu_init engine=dual mode=jit pTraced=true tunnel=10.7.0.2"],
+             "", "", "patternRepeat"),
         ]
         var failures: [String] = []
         for (stage, history, journal, stderr, want) in cases {
@@ -984,6 +1144,11 @@ enum CrashDoctor {
         }
         if hs.isEmpty {
             lines.append("— модель не нашла гипотез по этому маркеру")
+        }
+        lines.append("")
+        lines.append("Персональный гайд:")
+        for step in personalGuide(stage: stage) {
+            lines.append("· \(step)")
         }
         lines.append("")
         let selfTest = syntheticSelfTest()

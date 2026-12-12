@@ -591,6 +591,19 @@ def contract_results(texts):
         and "crashCount" in chat
         and "CrashDoctor.recordFeedback" in chat,
         "multi-step plans + knowledge + rich live context")
+    add("ai-deep-guide",
+        "breakerToTCI" in cd and "patternRepeat" in cd
+        and "journalSignals" in cd
+        and "personalGuide" in cd
+        and "recentLaunchSummary" in cd
+        and "suffix(10)" in cd
+        and "bootStageText" in la
+        and "lastCrashTitle" in la
+        and "stableModeText" in la
+        and "screenText" in la
+        and "Пошаговый гайд" in chat
+        and "Помогло" in chat,
+        "deep guide: breaker->TCI, pattern, journal signals, personal guide, deep context, feedback buttons")
     add("ai-100-no-cloud-confirm",
         "URLSession" not in localai
         and "URLSession" not in la
@@ -647,6 +660,10 @@ def mutant_results(texts):
          "LinovaVM/Services/CrashDoctor.swift",
          "syntheticSelfTest", "syntheticRemoved",
          "ai-100-diagnosis-feedback"),
+        ("ai personal guide removed",
+         "LinovaVM/Services/CrashDoctor.swift",
+         "personalGuide", "guideRemoved",
+         "ai-deep-guide"),
         ("ai survival plan removed",
          "LinovaVM/Services/LocalAssistant.swift",
          "survivalMode", "survivalRemoved",

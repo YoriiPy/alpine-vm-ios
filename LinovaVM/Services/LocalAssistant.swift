@@ -35,6 +35,11 @@ enum LocalAssistant {
         var thermalSeverity: Int = 0
         var engineKind: String = "unknown"
         var hasTCI: Bool = false
+        // Deep context (Grok deep guide 2.1): boot
+        // stage, last crash hypothesis, launch history.
+        var bootStageText: String = ""
+        var lastCrashTitle: String = ""
+        var recentLaunchSummary: String = ""
     }
 
     enum Action: Equatable {
@@ -149,6 +154,29 @@ enum LocalAssistant {
                            "целостность", "здоровье ии"]) {
             return Reply(text: selfDiagnosisText(c),
                          action: .diagnostics)
+        }
+        if contains(text, ["пошаговый гайд", "гайд по ошибке",
+                           "что делать по шагам",
+                           "персональный гайд", "мини гайд",
+                           "мини-гайд"]) {
+            return Reply(text: CrashDoctor
+                .personalGuideForLastCrash()
+                .joined(separator: "\n"))
+        }
+        if contains(text, ["почему так долго", "долго грузится",
+                           "долго запускается", "завис запуск"]) {
+            return Reply(text: slowBootText(c))
+        }
+        if contains(text, ["какой режим стабильнее",
+                           "какой режим стабильный",
+                           "стабильный режим", "режим надежнее",
+                           "режим надёжнее"]) {
+            return Reply(text: stableModeText(c))
+        }
+        if contains(text, ["что на экране", "экран черный",
+                           "экран чёрный", "черный экран",
+                           "чёрный экран", "рабочий стол появился"]) {
+            return Reply(text: screenText(c))
         }
         if let knowledge = knowledgeAnswer(text) {
             return Reply(text: knowledge)
@@ -344,6 +372,10 @@ enum LocalAssistant {
                      "движок \(c.engineLabel)",
                      c.jitLive ? "JIT включён" : "JIT выключен",
                      "профиль «\(c.profileName)»"]
+        if (c.state == .booting || c.state == .downloading),
+           !c.bootStageText.isEmpty {
+            parts.append(c.bootStageText)
+        }
         if !c.autoText.isEmpty { parts.append(c.autoText) }
         if !c.governorText.isEmpty { parts.append(c.governorText) }
         if !c.lastError.isEmpty { parts.append("ошибка: \(c.lastError)") }
@@ -362,7 +394,15 @@ enum LocalAssistant {
 
     private static func crashReason(_ c: Context) -> String {
         if !c.lastError.isEmpty {
-            return "Последняя ошибка: \(c.lastError)\n\(tunnelText(c))\nПодробный разбор — кнопка «Отправить Шопи» на экране ошибки или скажи «скопируй диагностику»."
+            var out = "Последняя ошибка: \(c.lastError)"
+            if !c.lastCrashTitle.isEmpty {
+                out += "\nДиагноз ИИ: \(c.lastCrashTitle)."
+            }
+            if !c.recentLaunchSummary.isEmpty {
+                out += "\nИстория: \(c.recentLaunchSummary)."
+            }
+            out += "\n\(tunnelText(c))\nПошагово: скажи «пошаговый гайд». Подробный разбор — кнопка «Отправить Шопи»."
+            return out
         }
         return "Записанной ошибки сейчас нет. \(status(c))"
     }
@@ -406,6 +446,60 @@ enum LocalAssistant {
         }
         lines.append(launchAdviceText(c))
         return lines.joined(separator: "\n")
+    }
+
+    private static func slowBootText(_ c: Context) -> String {
+        var lines = ["Сейчас: \(stateText(c))"
+            + (c.bootStageText.isEmpty
+                ? "." : ", этап: \(c.bootStageText).")]
+        if !c.jitLive {
+            lines.append("Главная причина — нет JIT: TCI интерпретирует каждую инструкцию, загрузка в разы дольше. С legacy.js и LocalDevVPN будет быстро.")
+        }
+        if c.thermalSeverity >= 2 {
+            lines.append("Устройство горячее: губернатор режет FPS и разрешение, загрузка тоже медленнее.")
+        }
+        if c.state == .booting || c.state == .downloading {
+            lines.append("Чёрный экран до XFCE — норма; если процент не двигается несколько минут, скажи «диагностика».")
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    private static func stableModeText(_ c: Context) -> String {
+        let jit = CrashDoctor.launchForecast(
+            mode: "jit", tunnel: c.tunnel,
+            engine: c.engineKind)
+        let tci = CrashDoctor.launchForecast(
+            mode: "tci", tunnel: c.tunnel,
+            engine: c.engineKind)
+        let jitPct = Int((jit.probability * 100).rounded())
+        let tciPct = Int((tci.probability * 100).rounded())
+        let verdict = !c.hasTCI
+            ? "TCI-близнеца в этой сборке нет, доступен только JIT."
+            : (tciPct >= jitPct
+                ? "Стабильнее сейчас TCI без JIT (медленно, но без StikDebug и VPN); JIT быстрее, когда legacy.js выбран до запуска."
+                : "По истории этого устройства JIT сейчас надёжен и намного быстрее TCI.")
+        return "Прогноз чистого запуска по истории устройства: JIT ≈\(jitPct)%, TCI ≈\(tciPct)% (оценка модели, не замер). \(verdict)"
+    }
+
+    /// Honest perception (Grok deep guide 3.1): no
+    /// frame neural net — state from boot stage,
+    /// percent and serial milestones only.
+    private static func screenText(_ c: Context) -> String {
+        switch c.state {
+        case .running where c.bootPercent >= 100:
+            return "По этапам загрузки рабочий стол XFCE уже должен быть на экране. Картинку нейросетью я не смотрю: состояние знаю по serial и процентам загрузки, а не по пикселям."
+        case .booting, .downloading, .running:
+            return "Linux ещё грузится: \(c.bootPercent)%"
+                + (c.bootStageText.isEmpty
+                    ? "." : ", этап: \(c.bootStageText).")
+                + " Чёрный экран до рабочего стола — норма, особенно на TCI без JIT."
+        case .error:
+            return "Запуск завершился ошибкой: \(c.lastError) Скажи «пошаговый гайд» — соберу шаги под этот вылет."
+        case .waitingJIT:
+            return "Пауза перед запуском: проверь legacy.js и LocalDevVPN, потом «продолжи» или «запусти без JIT»."
+        case .stopped:
+            return "Linux выключен, экрана гостя нет. Скажи «запусти linux»."
+        }
     }
 
     /// Offline knowledge base (Grok guide): structured

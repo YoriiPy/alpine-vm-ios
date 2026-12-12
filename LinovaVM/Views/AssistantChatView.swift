@@ -34,6 +34,7 @@ struct AssistantChatView: View {
         "Сделай снапшот", "Профиль Баланс", "Что ты умеешь?",
         "Что сделать, чтобы не вылетало?", "Почини запуск",
         "Подготовь к играм", "Самодиагностика",
+        "Пошаговый гайд", "Помогло", "Не то",
     ]
 
     var body: some View {
@@ -229,7 +230,11 @@ struct AssistantChatView: View {
                 / 1024 / 1024),
             thermalSeverity: thermalSeverity,
             engineKind: JITManager.engineKind,
-            hasTCI: JITManager.hasTCIEngine)
+            hasTCI: JITManager.hasTCIEngine,
+            bootStageText: vm.bootStageText,
+            lastCrashTitle: CrashDoctor.lastTopTitle(),
+            recentLaunchSummary:
+                CrashDoctor.recentLaunchSummary())
     }
 
     private func send(_ raw: String) {
