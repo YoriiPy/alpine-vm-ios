@@ -55,6 +55,9 @@ final class GuestAudio {
     /// for writing blocks until a reader exists.
     @discardableResult
     func start(fifoPath: String) -> Bool {
+        // Idempotent: a restart after a JIT-gate refusal used
+        // to stack a second reader/node on the same engine.
+        stop()
         self.fifoPath = fifoPath
         flagLock.lock(); stopFlag = false; flagLock.unlock()
         unlink(fifoPath)
@@ -102,6 +105,11 @@ final class GuestAudio {
             try engine.start()
         } catch {
             onStatus?("Звук: AVAudioEngine не запустился (\(error.localizedDescription))")
+            // Detach before destroy: the node's render closure
+            // captures the ring pointer.
+            engine.disconnectNodeOutput(node)
+            engine.detach(node)
+            sourceNode = nil
             core_audio_destroy(ring)
             self.ring = nil
             return false
@@ -139,6 +147,10 @@ final class GuestAudio {
             // the engine runs once per process anyway.
             if readerFinished { core_audio_destroy(ring) }
             self.ring = nil
+        }
+        if let sourceNode {
+            engine.disconnectNodeOutput(sourceNode)
+            engine.detach(sourceNode)
         }
         sourceNode = nil
         if !fifoPath.isEmpty { unlink(fifoPath) }
@@ -202,6 +214,9 @@ final class GuestAudio {
                 // spin this loop until stop(). Before the first
                 // bytes it just means QEMU has not opened yet.
                 if announced { break }
+                // POLLHUP before QEMU opens: poll returns
+                // instantly, do not spin a core at 100%.
+                Thread.sleep(forTimeInterval: 0.02)
                 continue
             }
             var offset = 0

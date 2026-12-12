@@ -73,6 +73,20 @@ enum AssistantAccess {
         if normalized.contains("принудительно останови") {
             return "Принудительная остановка"
         }
+        // Broad net: perform() triggers on verbs + a resolvable
+        // target, so confirmation must too — exact phrases let
+        // «образы, восстанови 1» delete/restore unconfirmed.
+        // Guest execution and weakening protections confirm too.
+        let dangerous = ["удали", "восстанови", "сбрось", "сброс",
+                         "принудительно", "запусти ярлык",
+                         "пресет", "первая установка", "спасение",
+                         "ctrl+c", "контрол ц", "установи образ",
+                         "активируй образ", "выключи безопасный",
+                         "включи ssh", "включи общую папку",
+                         "выключи призрак", "добавь ярлык"]
+        if dangerous.contains(where: { normalized.contains($0) }) {
+            return "Опасное действие: \(normalized.prefix(60))"
+        }
         return nil
     }
 
@@ -423,7 +437,11 @@ enum AssistantAccess {
     }
 
     private static func after(_ marker: String, in raw: String) -> String {
-        guard let range = raw.lowercased().range(of: marker) else { return "" }
+        // Search raw itself: lowercased() can change character
+        // lengths (İ), shifting indices into other scalars.
+        guard let range = raw.range(of: marker,
+                                    options: .caseInsensitive)
+        else { return "" }
         return String(raw[range.upperBound...])
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
@@ -480,10 +498,12 @@ enum AssistantAccess {
         let clean = name.trimmingCharacters(in: .whitespaces)
         guard !clean.isEmpty, !clean.contains(".."),
               !clean.hasPrefix("/") else { return nil }
+        // Resolve symlinks: guest writes Shared/, a symlink
+        // there must not escape Documents into the container.
+        let base = documents.resolvingSymlinksInPath()
         let url = documents.appendingPathComponent(clean)
-            .standardizedFileURL
-        guard url.path.hasPrefix(documents.standardizedFileURL.path)
-        else { return nil }
+            .resolvingSymlinksInPath()
+        guard url.path.hasPrefix(base.path + "/") else { return nil }
         return url
     }
 
@@ -505,7 +525,11 @@ enum AssistantAccess {
     }
 
     private static func deleteFile(named name: String) -> String {
-        guard let url = resolve(name) else {
+        // Regular files only: deleting a folder here was a
+        // recursive tree wipe under a generic title.
+        guard let url = resolve(name),
+              (try? url.resourceValues(forKeys: [.isRegularFileKey])
+                .isRegularFile) == true else {
             return "Файл не найден: \(name)"
         }
         do {

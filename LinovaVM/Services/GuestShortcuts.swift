@@ -22,9 +22,13 @@ struct GuestShortcut: Codable, Identifiable, Equatable {
     var skinId: String? = nil
 
     var isValid: Bool {
+        // Control chars (Ctrl-C etc.) would break out of the
+        // DISPLAY=:0 wrapper line in serial.
         !name.trimmingCharacters(in: .whitespaces).isEmpty
             && !command.trimmingCharacters(in: .whitespaces).isEmpty
-            && !command.contains("\n")
+            && command.unicodeScalars.allSatisfy {
+                $0.value >= 0x20 && $0.value != 0x7F
+            }
     }
 
     /// Clamp imported/user values to survivable ranges. The
@@ -36,6 +40,10 @@ struct GuestShortcut: Codable, Identifiable, Equatable {
         command = String(command
             .components(separatedBy: .newlines).first ?? "")
             .trimmingCharacters(in: .whitespaces)
+        command = String(String.UnicodeScalarView(
+            command.unicodeScalars.filter {
+                $0.value >= 0x20 && $0.value != 0x7F
+            }))
         command = String(command.prefix(200))
         fpsLimit = min(max(fpsLimit, 0), 240)
         if let id = skinId, !PadSkin.builtins.contains(where: { $0.id == id }) {

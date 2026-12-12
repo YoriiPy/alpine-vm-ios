@@ -144,17 +144,27 @@ final class Engine {
         // the JIT copy, entering it without a debugger is the
         // exact qemu_init crash — refuse with a clear error.
         var info = Dl_info()
-        if dladdr(i, &info) != 0, let fname = info.dli_fname {
-            let image = String(cString: fname)
-            guard image.contains("qemu-tci-aarch64-softmmu") else {
-                throw EngineError.tciLoadFailed(
-                    "qemu_init разрешился в чужой образ \(image), а не в TCI-движок")
-            }
+        guard dladdr(i, &info) != 0, let fname = info.dli_fname
+        else {
+            throw EngineError.tciLoadFailed(
+                "qemu_init: образ не проверен, запуск отменён")
+        }
+        let image = String(cString: fname)
+        guard image.contains("qemu-tci-aarch64-softmmu") else {
+            throw EngineError.tciLoadFailed(
+                "qemu_init разрешился в чужой образ \(image), а не в TCI-движок")
         }
         fnInit = unsafeBitCast(i, to: QemuInit.self)
         fnMainLoop = unsafeBitCast(m, to: QemuVoid.self)
         fnCleanup = unsafeBitCast(c, to: QemuVoid.self)
     }
+
+    /// Serial/QMP writes run here, never on the main actor:
+    /// a guest that stops reading serial filled the socket
+    /// buffer and froze UI in write() until watchdog kill.
+    private let sendQueue = DispatchQueue(label: "engine.send")
+    private var sendPendingBytes = 0
+    private let sendLock = NSLock()
 
     func start(config rawConfig: VMConfig, paths: Paths,
                mode: EngineMode = .jit) throws {
@@ -162,6 +172,9 @@ final class Engine {
         // TextField): a negative diskGB would trap in UInt64()
         // below and an out-of-range port makes QEMU refuse to
         // start with no useful message.
+        // write() to a socket QEMU closed must return EPIPE,
+        // not kill the app with SIGPIPE.
+        signal(SIGPIPE, SIG_IGN)
         var config = rawConfig
         config.sanitize()
         guard !running else { return }
@@ -274,6 +287,7 @@ final class Engine {
                 UserDefaults.standard.removeObject(forKey: "vmLaunchStage")
                 UserDefaults.standard.synchronize()
                 Stability.journalNow("qemu_init blocked: debugger/tunnel gate")
+                self?.guestAudio.stop()
                 self?.onError?("JIT отвалился. Запуск ещё раз.")
                 cArgs.forEach { free($0) }
                 cEnv.forEach { free($0) }
@@ -285,6 +299,7 @@ final class Engine {
             guard let fnInit = self?.fnInit,
                   let fnMainLoop = self?.fnMainLoop,
                   let fnCleanup = self?.fnCleanup else {
+                self?.guestAudio.stop()
                 self?.onError?("Ошибка движка.")
                 cArgs.forEach { free($0) }
                 cEnv.forEach { free($0) }
@@ -357,19 +372,34 @@ final class Engine {
     }
 
     func send(_ text: String) {
-        guard socketFD >= 0, !text.isEmpty else { return }
-        // Full write loop: a partial write silently truncates a
-        // guest command (or a base64 inbox chunk) mid-line.
+        let fd = socketFD
+        guard fd >= 0, !text.isEmpty else { return }
         let bytes = Array(text.utf8)
-        bytes.withUnsafeBufferPointer { buf in
-            var sent = 0
-            while sent < buf.count {
-                let n = write(socketFD, buf.baseAddress! + sent,
-                              buf.count - sent)
-                if n < 0, errno == EINTR { continue }
-                if n <= 0 { return }
-                sent += n
+        sendLock.lock()
+        // Cap queued bytes: a wedged guest must not grow memory.
+        guard sendPendingBytes + bytes.count <= 4_194_304 else {
+            sendLock.unlock()
+            return
+        }
+        sendPendingBytes += bytes.count
+        sendLock.unlock()
+        sendQueue.async { [weak self] in
+            // Full write loop: a partial write silently
+            // truncates a guest command mid-line. fd is never
+            // closed (number-reuse guard), snapshot is safe.
+            bytes.withUnsafeBufferPointer { buf in
+                var sent = 0
+                while sent < buf.count {
+                    let n = write(fd, buf.baseAddress! + sent,
+                                  buf.count - sent)
+                    if n < 0, errno == EINTR { continue }
+                    if n <= 0 { break }
+                    sent += n
+                }
             }
+            self?.sendLock.lock()
+            self?.sendPendingBytes -= bytes.count
+            self?.sendLock.unlock()
         }
     }
 
@@ -606,7 +636,11 @@ final class Engine {
         // Drain greeting/responses so the socket buffer never blocks QEMU.
         let t = Thread {
             var buf = [UInt8](repeating: 0, count: 4096)
-            while read(fd, &buf, buf.count) > 0 {}
+            while true {
+                let n = read(fd, &buf, buf.count)
+                if n < 0, errno == EINTR { continue }
+                if n <= 0 { break }
+            }
         }
         t.name = "qmp-reader"
         t.start()
@@ -690,23 +724,25 @@ final class Engine {
                 if n < 0, errno == EINTR { continue }
                 if n <= 0 { break }
                 pending.append(contentsOf: buf[0..<n])
-                var cut = pending.count
-                while cut > 0,
-                      String(bytes: pending[0..<cut],
-                             encoding: .utf8) == nil {
-                    cut -= 1
-                    // Only an incomplete trailing scalar (<=3
-                    // bytes) is worth waiting for; genuinely
-                    // invalid bytes are dropped, not buffered.
-                    if pending.count - cut > 3 { break }
+                // Lossy-decode all but a possible incomplete
+                // trailing scalar (<=3 bytes). Binary guest
+                // output used to grow pending without bound
+                // and re-decode it O(n^2).
+                var keep = 0
+                for back in 1...min(3, pending.count) {
+                    let b = pending[pending.count - back]
+                    if b & 0xC0 != 0x80 {
+                        let need = b >= 0xF0 ? 4 : b >= 0xE0 ? 3
+                            : b >= 0xC0 ? 2 : 1
+                        if need > back { keep = back }
+                        break
+                    }
                 }
-                if cut > 0,
-                   let text = String(bytes: pending[0..<cut],
-                                     encoding: .utf8) {
-                    self?.onOutput?(text)
+                let cut = pending.count - keep
+                if cut > 0 {
+                    self?.onOutput?(String(
+                        decoding: pending[0..<cut], as: UTF8.self))
                     pending.removeFirst(cut)
-                } else if pending.count > 3 {
-                    pending.removeFirst()
                 }
             }
         }

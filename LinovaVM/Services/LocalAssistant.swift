@@ -61,10 +61,19 @@ enum LocalAssistant {
             return Reply(text: "Напиши вопрос или команду. Например: «статус», «почему медленно?» или «перезапусти VM».")
         }
 
-        // Explicit refusal / "how to" questions never execute.
-        if contains(text, ["не перезапуск", "не выключай", "не останавливай",
-                           "не делай снапшот", "не запускай"]) {
-            return Reply(text: "Хорошо, ничего не делаю.")
+        // Explicit refusal / questions never execute — any
+        // command, not a five-phrase list: «что делает пресет
+        // python?» used to install the preset.
+        let words = Set(text.split(separator: " ").map(String.init))
+        if words.contains("не") || text.contains("не надо")
+            || text.hasPrefix("что ") || text.hasPrefix("почему")
+            || text.hasSuffix("?") {
+            if AssistantAccess.isCommand(text)
+                || contains(text, ["перезапуск", "запуск", "выключ",
+                                   "снапшот", "профил", "пауз",
+                                   "авторежим", "авто режим"]) {
+                return Reply(text: "Ничего не делаю. Если нужна команда — напиши её прямо, без вопроса и без «не».")
+            }
         }
         let asksHow = text.hasPrefix("как ") || text.contains(" как ")
         if asksHow, contains(text, ["перезапуск", "запуск", "выключ",

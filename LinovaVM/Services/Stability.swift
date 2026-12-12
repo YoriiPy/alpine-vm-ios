@@ -65,7 +65,9 @@ enum Stability {
         let url = FileManager.default.urls(for: .documentDirectory,
                                            in: .userDomainMask)[0]
         let values = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
-        return values?.volumeAvailableCapacityForImportantUsage ?? Int64.max
+        // Unknown free space must not read as infinite in
+        // preflight; 0 fails safe with a clear message.
+        return values?.volumeAvailableCapacityForImportantUsage ?? 0
     }
 
     /// Preflight before engine start. Returns a user-facing

@@ -315,6 +315,10 @@ struct VMConfig: Codable, Equatable {
             fpsLimit = 0
         }
         sshPort = max(1024, min(65535, sshPort))
+        // Imported JSON could collide SSH hostfwd with VNC.
+        if (5900...5999).contains(sshPort) || sshPort == vncPort {
+            sshPort = 2222
+        }
         vncPort = max(5900, min(5999, vncPort))
         autoSnapshotKeep = max(1, min(10, autoSnapshotKeep))
         idleTimeoutSec = max(30, min(1800, idleTimeoutSec))
@@ -588,7 +592,7 @@ enum Preset: String, CaseIterable {
         case .devTools:
             return "apk add build-base git curl wget nano htop"
         case .codeServer:
-            return "apk add code-server && code-server --bind-addr 0.0.0.0:8080 --auth none &"
+            return "apk add code-server && code-server --bind-addr 127.0.0.1:8080 --auth none &"
         case .ssh:
             return "apk add openssh && rc-update add sshd && rc-service sshd start"
         case .office:

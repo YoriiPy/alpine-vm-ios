@@ -18,6 +18,8 @@ enum LocalAI {
     /// dominate, old history decays instead of anchoring.
     static func ema(_ key: String, sample: Double,
                     alpha: Double = 0.3) -> Double {
+        // One NaN sample poisoned the persisted EMA forever.
+        guard sample.isFinite else { return emaValue(key) ?? 0 }
         lock.lock()
         defer { lock.unlock() }
         let k = prefix + "ema." + key
@@ -164,7 +166,9 @@ enum LocalAI {
     static func softmaxPick(scores: [Double],
                             temperature: Double = 0.25) -> Int {
         guard !scores.isEmpty else { return 0 }
-        let t = max(0.01, temperature)
+        // NaN/Inf scores made sum NaN and random(in: 0..<NaN) trap.
+        let scores = scores.map { $0.isFinite ? $0 : -1e9 }
+        let t = max(0.01, temperature.isFinite ? temperature : 0.25)
         let m = scores.max() ?? 0
         let weights = scores.map { exp(($0 - m) / t) }
         let sum = weights.reduce(0, +)
@@ -184,6 +188,7 @@ enum LocalAI {
     /// FPS collapse or load spike is visible as |z| > 2.5
     /// instead of being averaged away.
     static func anomalyZ(_ key: String, sample: Double) -> Double {
+        guard sample.isFinite else { return 0 }
         lock.lock()
         defer { lock.unlock() }
         let mk = prefix + "anom.mean." + key

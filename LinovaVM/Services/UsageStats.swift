@@ -72,6 +72,8 @@ final class UsageStats: ObservableObject {
         var days = defaults.stringArray(forKey: "usage.launchDays") ?? []
         if !days.contains(todayKey) {
             days.append(todayKey)
+            // Cap history: streak beyond ~400 days is not shown.
+            if days.count > 400 { days.removeFirst(days.count - 400) }
             defaults.set(days, forKey: "usage.launchDays")
         }
         streakDays = Self.streak(from: Set(days))
