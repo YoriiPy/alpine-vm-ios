@@ -122,6 +122,17 @@ enum ShopiErrorReport {
             lines.append("Хвост журнала аварий:")
             lines.append(String(journal.suffix(1500)))
         }
+        // QEMU stderr tail: error_fatal names the exact
+        // device/property/socket that killed qemu_init.
+        let errPath = NSHomeDirectory()
+            + "/Documents/qemu-stderr.log"
+        if let err = try? String(contentsOfFile: errPath,
+                                 encoding: .utf8),
+           !err.isEmpty {
+            lines.append("")
+            lines.append("stderr QEMU (хвост):")
+            lines.append(String(err.suffix(1500)))
+        }
         lines.append("")
         lines.append("Журнал отсканирован на явные токены/пароли; пользовательский контекст в нём всё равно может быть.")
         return redact(lines.joined(separator: "\n"))

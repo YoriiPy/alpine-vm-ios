@@ -249,9 +249,11 @@ def contract_results(texts):
     # 2 accel truth table
     accel = func_body(eng, "static func accelArg") or ""
     add("accel-tci", "split-wx=off" in accel
-        and "thread=multi" in accel
+        and "effectiveCores > 1" in accel
+        and "qemu-stderr.log" in eng
+        and "everProvenBoot" in eng
         and re.search(r"min\(max\(config\.effectiveTBSizeMB, 8\), 32\)", accel),
-        "TCI: thread=multi, tb<=32, split-wx=off")
+        "TCI: thread by cores, tb<=32, split-wx=off, stderr capture, balloon/QGA after proven boot")
     add("accel-jit-txm", "thread=single" in accel
         and "level >= 2 ? 8" in accel,
         "JIT TXM: thread=single, ladder tb cap")

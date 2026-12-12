@@ -422,6 +422,15 @@ if [ "${ALPINE_GPU_ENGINE:-0}" != "1" ]; then
       || { echo "ERROR: TCI twin does not export $sym" >&2; exit 1; }
   done
   echo "TCI twin exports qemu_init/qemu_main_loop/qemu_cleanup OK"
+  # Identity is not TCI-ness: if the ios-tci platform flags
+  # did not apply, the twin is a second JIT engine and the
+  # no-JIT launch dies in qemu_init exactly like JIT.
+  # Interpreter builds carry TCI strings; JIT builds do not.
+  if ! strings "$TCI_DST/qemu-tci-aarch64-softmmu" | grep -qi "tcg interpreter\|threaded interpreter\|CONFIG_TCG_INTERPRETER"; then
+    echo "ERROR: TCI twin has no interpreter strings — platform flags did not apply, refusing dual stamp" >&2
+    exit 1
+  fi
+  echo "TCI twin interpreter strings OK"
   echo "TCI engine dependencies (must be inside the shared closure):"
   otool -L "$TCI_DST/qemu-tci-aarch64-softmmu"
   python3 - "$FRAMEWORKS_DIR" <<'PYEOF2'

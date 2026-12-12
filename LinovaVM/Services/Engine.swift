@@ -520,6 +520,22 @@ final class Engine {
                 self?.onExit?()
                 return
             }
+            // Capture QEMU stderr to a file BEFORE qemu_init:
+            // error_fatal (unknown device/property, socket
+            // bind, drive option) exits the process with the
+            // exact reason on stderr — until 1.5.27 it was
+            // thrown away and every death looked identical.
+            // Next launch journal/report shows the tail.
+            let errPath = NSHomeDirectory()
+                + "/Documents/qemu-stderr.log"
+            let errFD = open(errPath,
+                             O_WRONLY | O_CREAT | O_TRUNC, 0o644)
+            if errFD >= 0 {
+                dup2(errFD, STDERR_FILENO)
+                close(errFD)
+            }
+            Stability.journalNow(
+                "qemu argv: " + args.joined(separator: " "))
             let rc = fnInit(Int32(args.count), &cArgs, &cEnv)
             Stability.journalNow("qemu_init rc=\(rc)")
             if rc == 0 {
@@ -717,7 +733,9 @@ final class Engine {
             // brk #0x69 region-prepare (legacy.js) never
             // runs — dual-protocol hunk was dead code.
             let tb = min(max(config.effectiveTBSizeMB, 8), 32)
-            return "tcg,thread=multi,tb-size=\(tb),split-wx=off"
+            let thread = config.effectiveCores > 1
+                ? "multi" : "single"
+            return "tcg,thread=\(thread),tb-size=\(tb),split-wx=off"
         }
         // iOS 26/27 TXM + legacy.js: the code-cache region is
         // prepared through the debugger breakpoint protocol.
@@ -878,7 +896,13 @@ final class Engine {
             // the host constantly; 1 KB/s is plenty for a desktop.
             a += ["-device", "virtio-rng-pci,max-bytes=1024,period=1000"]
         }
-        if !config.minimalDevices {
+        if !config.minimalDevices,
+           UserDefaults.standard.bool(forKey: "everProvenBoot") {
+            // Balloon/QGA are NEW in 1.5.25 and unproven on
+            // device: both 1.5.27 launches (JIT+TCI, ladder=1,
+            // minimal=false) died in qemu_init with them in
+            // the device set. First proven boot runs without
+            // them; they join only after a login-proven launch.
             // QEMU-native layers (docs/QEMU-CORE.md): balloon
             // returns guest pages under jetsam pressure instead
             // of only pausing; QGA virtio-serial port is the

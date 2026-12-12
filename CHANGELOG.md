@@ -1,13 +1,14 @@
 # История версий LinovaVM
 
 Нумерация с 2026-12-12: первая версия — **1.0**, дальше по значимым
-изменениям 1.1, 1.2, текущая — **1.5.27**. Старые теги GitHub
+изменениям 1.1, 1.2, текущая — **1.5.28**. Старые теги GitHub
 (v0.1.0…v0.1.8) не переписываются; соответствие — в таблице.
 Номер сборки (build) идёт отдельно и только растёт, чтобы обновление
 поверх старой версии всегда проходило.
 
 | Новая | Что это | Старые теги |
 |---|---|---|
+| **1.5.28** | 🔬 Оба вылета 1.5.27: JIT — legacy.js выбран позже запуска (brk никто не слушал); TCI — общий error_fatal невидим без stderr. Захват stderr QEMU в файл + хвост в отчёте Шопи, полный argv в журнал; balloon/QGA только после доказанной загрузки; TCI 1 ядро = thread=single; CI проверяет interpreter-строки близнеца, а не только экспорты |
 | **1.5.27** | 🔧 Сборка движка: убран явный `--enable-png` из 1.5.25 — libpng.pc требует zlib, а в UTM sysroot нет zlib.pc (системный libz), meson setup падал `Package 'zlib' not found`; png снова auto (выкл, как во всех успешных сборках до 1.5.25), VNC jpeg на месте |
 | **1.5.26** | 🧩 Совместимость всего стека (docs/COMPATIBILITY.md): аудит QEMU/JIT/LiveContainer/Alpine/протоколов; memory-pressure observer один раз вместо пересоздания на каждый тоггл (утечка dispatch sources), пауза по давлению памяти отделена от фоновой (deadlock resume), balloon от запущенной RAM а не сохранённого конфига, QGA-сокет unlink перед стартом, per-instance теги сокетов (два гостя LC делят pid), apk-канал совпадает с активным образом (v3.21/latest-stable/edge, в госте из /etc/alpine-release), доки JIT приведены к коду (RTLD_NOW, split-wx явно); doctor 45/45 контрактов |
 | **1.5.25** | ⚙️ Ядро QEMU под все слои (docs/QEMU-CORE.md): JIT accel split-wx=on — без него brk #0x69/legacy.js вообще не задействован (форк default off, UTM-путь), TCI split-wx=off; QMP ack-гейтинг + события/ошибки в журнал вместо fire-and-forget; virtio-balloon при давлении памяти; QGA virtio-serial порт + qemu-guest-agent в SetupScript; выключение serial poweroff (ACPI мёртв); диск werror=enospc, slirp ipv6=off; configure явные enable/disable балласта |

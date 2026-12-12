@@ -2236,6 +2236,8 @@ final class VMController: ObservableObject {
                 forKey: "lastQemuCrashSignature")
             UserDefaults.standard.set(true,
                                       forKey: "lastLaunchProven")
+            UserDefaults.standard.set(true,
+                                      forKey: "everProvenBoot")
             jitLostAutoRetried = false
         }
         let done: Int = min(bootMilestones.count, bootMilestoneTotal)
