@@ -202,6 +202,7 @@ def load_texts(root):
         "LinovaVM/Services/GamepadMonitor.swift",
         "LinovaVM/Views/ContentView.swift",
         "LinovaVM/Services/LaunchDecider.swift",
+        "LinovaVM/Services/DeviceGovernor.swift",
     ]
     texts = {}
     for rel in rels:
@@ -301,9 +302,10 @@ def contract_results(texts):
         f"planner order positions={ppos} for {porder}")
     eng = texts.get("LinovaVM/Services/Engine.swift", "")
     add("engine-actual-mode-sync",
-        "throws -> EngineMode" in eng
-        and "let actualMode = try engine.start" in vm
-        and "engineMode = actualMode" in vm,
+        "-> (mode: EngineMode, config: VMConfig)" in eng
+        and "let launched = try engine.start" in vm
+        and "engineMode = launched.mode" in vm
+        and "launchedConfig = launched.config" in vm,
         "Engine downgrade reaches controller engineMode")
     add("jit-lost-second-error",
         "JIT отвалился повторно" in vm,
@@ -312,6 +314,16 @@ def contract_results(texts):
         "Counted once here" in eng
         and "tunnelAge < 2.5" in eng,
         "rc!=0 crash counted once, freshness threshold 2.5 everywhere")
+    gov = texts.get("LinovaVM/Services/DeviceGovernor.swift", "")
+    add("governor-min-caps-idle",
+        "Every cap applies at once" in gov
+        and "if vnc.idleThrottled { fps = min(fps, 5) }" in vm
+        and "256 МБ" not in gov,
+        "min(thermal,saver,tci,user), idle cap survives governor, tb honest 32")
+    add("resume-tunnel-freshness",
+        "jitPausedForTunnel, snap.stable" in vm
+        and "engine.hasRun" in vm,
+        "guest resumes only on stable tunnel, spent engine refused early")
     add("pre-marker", "pre_qemu_init" in start
         and start.find("pre_qemu_init") < start.find("engine.start"),
         "marker before synchronous engine work")

@@ -239,13 +239,16 @@ final class Engine {
     private var sendPendingBytes = 0
     private let sendLock = NSLock()
 
-    /// Returns the ACTUAL mode after the entry downgrade
-    /// check: controller engineMode/bootStatus must match
-    /// the engine that really runs, or the tunnel monitor
-    /// QMP-pauses a TCI guest when LocalDevVPN dies.
+    /// Returns the ACTUAL mode + effective config after the
+    /// entry downgrade/normalization: controller engineMode,
+    /// dynRes ceiling and fullscreen budget must match the
+    /// engine that really runs, or the tunnel monitor
+    /// QMP-pauses a TCI guest when LocalDevVPN dies and
+    /// dynRes steps a TCI guest back up to the JIT plan.
     @discardableResult
     func start(config rawConfig: VMConfig, paths: Paths,
-               mode: EngineMode = .jit) throws -> EngineMode {
+               mode: EngineMode = .jit) throws
+        -> (mode: EngineMode, config: VMConfig) {
         // Never trust numeric fields blindly (sshPort is a free
         // TextField): a negative diskGB would trap in UInt64()
         // below and an out-of-range port makes QEMU refuse to
@@ -614,7 +617,7 @@ final class Engine {
         t.qualityOfService = .userInitiated
         thread = t
         t.start()
-        return mode
+        return (mode: mode, config: config)
     }
 
     /// Graceful ACPI powerdown via QMP; the guest shuts itself down.

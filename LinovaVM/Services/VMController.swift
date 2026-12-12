@@ -56,6 +56,11 @@ final class VMController: ObservableObject {
     /// The tunnel monitor only pauses a JIT guest; a TCI
     /// guest does not care about LocalDevVPN at all.
     @Published var engineMode: EngineMode = .jit
+    /// Effective config Engine actually launched (after its
+    /// downgrade/normalization): dynRes ceiling and
+    /// fullscreen pixel budget read this, not the saved
+    /// profile, so thermal/TCI/safe shrink cannot be undone.
+    private(set) var launchedConfig: VMConfig?
     /// One-shot "Без JIT" button: force TCI for the next
     /// launch only, without flipping the persisted toggle.
     private var forceTCINextLaunch = false
@@ -95,12 +100,13 @@ final class VMController: ObservableObject {
             // FPS/governor/profile changes apply live, not only
             // at the next 30 s idle-timer tick.
             if state == .running, !vnc.idleThrottled,
-               oldValue.fpsLimit != config.fpsLimit
+               (oldValue.fpsLimit != config.fpsLimit
                 || oldValue.governorAggressiveness
                     != config.governorAggressiveness
                 || oldValue.thermalLimit != config.thermalLimit
                 || oldValue.profile != config.profile
-                || oldValue.autoModeEnabled != config.autoModeEnabled {
+                || oldValue.autoModeEnabled
+                    != config.autoModeEnabled) {
                 if !config.autoModeEnabled {
                     autoFPSCap = nil
                     autoTier = nil
@@ -487,7 +493,10 @@ final class VMController: ObservableObject {
             && attached && snap.live
         if jitAttachedNow != attached { jitAttachedNow = attached }
         if tunnelLive != tunnel { tunnelLive = tunnel }
-        guard jitLive != live else { return }
+        // Re-check while paused for tunnel: live may return
+        // before the tunnel is stable enough to resume.
+        guard jitLive != live || (live && jitPausedForTunnel)
+        else { return }
         let wasLive = jitLive
         jitLive = live
         Stability.journal("jit live \(wasLive) -> \(live) tunnel=\(tunnel)")
@@ -500,7 +509,10 @@ final class VMController: ObservableObject {
             engine.pause()
             bootStatus = "JIT выключен, гость на паузе."
             append("\n[JIT выключен, пауза.]\n")
-        } else if live, jitPausedForTunnel {
+        } else if live, jitPausedForTunnel, snap.stable {
+            // Resume only on a stable tunnel (>=2.5 s): a
+            // fresh half-alive tunnel + first TCG translation
+            // is the same brk crash class as at launch.
             jitPausedForTunnel = false
             if !autoPaused, !manualPaused, !memoryPaused {
                 engine.resume()
@@ -613,6 +625,15 @@ final class VMController: ObservableObject {
               !diskBusy else {
             forceTCINextLaunch = false
             forceJITNextLaunch = false
+            return
+        }
+        if engine.hasRun {
+            // One qemu_init per process: honest refusal now,
+            // not after image/snapshot/preflight work.
+            lastError = "Движок уже отработал в этом процессе. Перезапусти приложение — Linux и данные на месте."
+            bootStatus = lastError
+            append("[\(lastError)]\n")
+            state = .error
             return
         }
         let continuingAfterJITWait = state == .waitingJIT
@@ -872,14 +893,15 @@ final class VMController: ObservableObject {
         UserDefaults.standard.set(true, forKey: "vmWasRunning")
         UserDefaults.standard.synchronize()
         do {
-            let actualMode = try engine.start(
+            let launched = try engine.start(
                 config: plan.config, paths: paths, mode: mode)
-            if actualMode != mode {
-                engineMode = actualMode
-                append("[Движок сам ушёл в \(actualMode.label): JIT не живой на входе.]\n")
+            launchedConfig = launched.config
+            if launched.mode != mode {
+                engineMode = launched.mode
+                append("[Движок сам ушёл в \(launched.mode.label): JIT не живой на входе.]\n")
             }
             markBootMilestone("engine", "Движок QEMU запущен")
-            Stability.journal("guest started mode=\(mode.rawValue) profile=\(config.profile.rawValue) gpu=\(plan.config.graphicsMode.rawValue) safe=\(config.safeMode)")
+            Stability.journal("guest started mode=\(engineMode.rawValue) profile=\(config.profile.rawValue) gpu=\(plan.config.graphicsMode.rawValue) safe=\(config.safeMode)")
             state = .running
             bootStatus = "Движок запущен, жду первый кадр экрана (VNC)…"
             startVNCWatchdog()
@@ -893,7 +915,7 @@ final class VMController: ObservableObject {
             // not from the first thermal notification.
             applyThermalLadder()
             startIdleSaver()
-            startDynamicResolution(plan: plan.config)
+            startDynamicResolution(plan: launched.config)
             if plan.config.enableNetwork, plan.config.sshForwarding {
                 let ssh = engine.selectedSSHPort ?? config.sshPort
                 append("SSH: ssh gasan@localhost -p \(ssh) (после первой установки)\n")
@@ -1139,6 +1161,9 @@ final class VMController: ObservableObject {
         if config.autoModeEnabled, let autoCap = autoFPSCap {
             fps = min(fps, autoCap)
         }
+        // Idle saver is a cap like any other: a thermal
+        // notification must not raise an idle guest to 45.
+        if vnc.idleThrottled { fps = min(fps, 5) }
         vnc.fpsLimit = fps
         var text = "\(fps) FPS · \(decision.reason)"
         if config.autoModeEnabled, !autoText.isEmpty {
@@ -1411,7 +1436,8 @@ final class VMController: ObservableObject {
     func enterFullscreen(viewSize: CGSize, force: Bool = false) {
         fullscreenActive = true
         guard viewSize.width > 0, viewSize.height > 0 else { return }
-        let budget = min(max(Double(config.displayWidth * config.displayHeight),
+        let base = launchedConfig ?? config
+        let budget = min(max(Double(base.displayWidth * base.displayHeight),
                              640 * 360), 1920 * 1080)
         let ratio = Double(viewSize.width / viewSize.height)
         func round8(_ v: Double, _ lo: Int, _ hi: Int) -> Int {

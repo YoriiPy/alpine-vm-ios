@@ -46,41 +46,38 @@ enum DeviceGovernor {
         case .balanced: caps = [60, 45, 20, 10]
         case .aggressive: caps = [45, 30, 15, 5]
         }
-        // Explicit user/profile choice wins normally — but
-        // critical heat is always respected (see header): a
-        // profile-pinned 30 FPS must not cook the phone, and the
-        // cap must never *raise* a lower manual limit either.
-        if userLimit > 0, severity < 3 {
-            return Decision(fpsCap: userLimit, reason: "лимит задан вручную")
-        }
-        if severity > 0 {
-            let why = ["", "тёплое устройство, держим sustained-скорость без троттлинга",
-                       "устройство горячее, снижаем FPS",
-                       "устройство перегрето, бережём CPU для JIT"][severity]
-            let cap = userLimit > 0 ? min(userLimit, caps[severity])
-                                    : caps[severity]
-            return Decision(fpsCap: cap, reason: why)
+        // Every cap applies at once (min), never early-return
+        // past the others: warm TCI must not present faster
+        // than cold TCI, and a profile-pinned limit must not
+        // bypass low-power/TCI caps. Critical heat included.
+        var cap = caps[severity]
+        var reason = severity > 0
+            ? ["", "тёплое устройство, держим sustained-скорость без троттлинга",
+               "устройство горячее, снижаем FPS",
+               "устройство перегрето, бережём CPU для JIT"][severity]
+            : "JIT включён, устройство холодное"
+        if userLimit > 0, severity < 3, userLimit < cap {
+            cap = userLimit
+            reason = "лимит задан вручную"
         }
         let saverCap = config.governorAggressiveness == .aggressive ? 15
             : config.governorAggressiveness == .gentle ? 30 : 20
-        if lowPower {
-            return Decision(fpsCap: saverCap, reason: "режим энергосбережения")
-        }
-        if !charging, battery >= 0, battery < 0.15 {
-            return Decision(fpsCap: saverCap, reason: "батарея ниже 15%")
+        if (lowPower || (!charging && battery >= 0 && battery < 0.15)),
+           saverCap < cap {
+            cap = saverCap
+            reason = lowPower ? "режим энергосбережения"
+                              : "батарея ниже 15%"
         }
         if engineMode == .tci || !JITManager.isAvailable {
-            // Interpreted guest: every presented frame costs
-            // guest software rendering + Raw VNC rects on host
-            // cores the interpreter threads need. 20 FPS
-            // balanced (30 gentle / 15 aggressive) leaves those
-            // cores to TCI; a forced-TCI launch with JIT live
-            // must not present at the JIT 60 FPS cap either.
-            let cap = config.governorAggressiveness == .gentle ? 30
+            // Interpreted guest: frames yield cores to TCI.
+            let tciCap = config.governorAggressiveness == .gentle ? 30
                 : config.governorAggressiveness == .aggressive ? 15 : 20
-            return Decision(fpsCap: cap, reason: "без JIT: кадры уступают ядра интерпретатору")
+            if tciCap < cap {
+                cap = tciCap
+                reason = "без JIT: кадры уступают ядра интерпретатору"
+            }
         }
-        return Decision(fpsCap: caps[0], reason: "JIT включён, устройство холодное")
+        return Decision(fpsCap: cap, reason: reason)
     }
 
     /// Profile recommendation from the same signals, shown in
@@ -123,9 +120,9 @@ extension DeviceGovernor {
             || UIDevice.current.batteryState == .full
 
         if thermal == .critical {
-            c.cpuOverride = 1; c.jitCacheOverrideMB = 128
+            c.cpuOverride = 1; c.jitCacheOverrideMB = 32
             shrinkDisplay(&c, toWidth: 854, height: 480)
-            return (c, "перегрев: 1 ядро, кэш JIT 128 МБ, 854×480 — холод важнее пика")
+            return (c, "перегрев: 1 ядро, кэш JIT 32 МБ, 854×480 — холод важнее пика")
         }
         // Thermal limit: cool shrinks already when merely warm,
         // performance tolerates serious heat at the fair tier.
@@ -136,14 +133,14 @@ extension DeviceGovernor {
                 || config.governorAggressiveness == .aggressive)
         if shrinkHard || shrinkWarm || lowPower || (!charging && battery >= 0 && battery < 0.15) {
             c.cpuOverride = 2
-            c.jitCacheOverrideMB = JITManager.isAvailable ? 256 : 128
+            c.jitCacheOverrideMB = 32
             shrinkDisplay(&c, toWidth: 960, height: 540)
-            return (c, "тепло/батарея: до 2 ядер, кэш JIT до 256 МБ, 960×540 — sustained без троттлинга")
+            return (c, "тепло/батарея: до 2 ядер, кэш JIT 32 МБ, 960×540 — sustained без троттлинга")
         }
         if !JITManager.isAvailable {
             // Interpreter: extra vCPUs mostly burn heat, and the TB
             // code cache is barely used without JIT code generation.
-            c.cpuOverride = 2; c.jitCacheOverrideMB = 128
+            c.cpuOverride = 2; c.jitCacheOverrideMB = 32
             return (c, "без JIT: до 2 ядер и кэш 128 МБ — меньше тепла впустую")
         }
         if c.graphicsMode.isHardware, thermal == .fair || thermal == .serious {
