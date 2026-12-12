@@ -326,8 +326,8 @@ struct SettingsView: View {
     @ViewBuilder private var section11: some View {
         Section(header: SectionTitle(text: "Стабильность", icon: "shield.fill", color: .green)) {
             Toggle("Безопасный режим запуска", isOn: $vm.config.safeMode)
-            Toggle("Запуск без JIT (медленно, где возможно)", isOn: $vm.config.allowNoJITLaunch)
-            Text("1 ядро, 512 МБ, программная графика — для восстановления после сбоев профиля или экспериментальной графики. Перед стартом проверяются свободное место, диск и память; обрыв экрана сам переподключается.")
+            Toggle("Всегда без JIT (TCI, медленно)", isOn: $vm.config.allowNoJITLaunch)
+            Text("По умолчанию движок выбирается сам: JIT включён — полная скорость, JIT выключен — Linux всё равно запустится на медленном TCI-интерпретаторе (до 2 ядер, 768 МБ, 960×540). Тоггл выше заставляет всегда идти без JIT. Безопасный режим: 1 ядро, 512 МБ, программная графика.")
                 .font(.footnote).foregroundStyle(.secondary)
             Button("Экспорт журнала аварий") {
                 shareText = Stability.journalText()
@@ -395,7 +395,7 @@ struct SettingsView: View {
             Text(JITManager.statusText)
                 .font(.footnote)
                 .foregroundStyle(vm.jitLive ? .green : .orange)
-            Text("iOS 26/27, A15+ (TXM): нужен StikDebug + legacy.js (не universal.js). LiveContainer: Settings → JIT → StikDebug; долгое нажатие LinovaVM → Settings → Launch with JIT → JIT Launch Script → legacy.js из папки StikDebug/scripts; LocalDevVPN включён; Run из LiveContainer. Без JIT Linux работает, но заметно медленнее.")
+            Text("Два движка в одном приложении: с JIT — полная скорость, без JIT — TCI-интерпретатор, Linux запускается сам, но в разы медленнее (загрузка — минуты). Для JIT на iOS 26/27: StikDebug + legacy.js (universal.js тоже поддерживается), LocalDevVPN включён; в LiveContainer — Launch with JIT в настройках LinovaVM, Run из LiveContainer. JIT для самого LiveContainer вручную не включай.")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
         }

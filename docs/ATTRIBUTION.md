@@ -27,9 +27,15 @@ Nothing here is relicensed; each component keeps its own license.
 
 ## Linked frameworks
 
-Plan A (built from source, minimal): qemu-aarch64-softmmu and its
-dependency closure — pixman, libjpeg-turbo, libpng, glib/gio/gobject/
-gmodule, gettext (intl), libiconv, libffi, zstd, libslirp.
+Plan A (built from source, minimal, dual-engine):
+qemu-aarch64-softmmu (JIT, platform `ios`) and
+qemu-tci-aarch64-softmmu (threaded TCI interpreter, platform
+`ios-tci`, renamed framework, dlopen'ed for no-JIT launches) —
+both are the same utmapp/qemu sources above under the same
+GPLv2/LGPL terms, differing only in build flags. Their shared
+dependency closure — pixman, libjpeg-turbo, libpng,
+glib/gio/gobject/gmodule, gettext (intl), libiconv, libffi,
+zstd, libslirp — is bundled once.
 
 Plan B (extracted from UTM SE) additionally includes: epoxy,
 spice-server, virglrenderer, vulkan loader, openssl (ssl/crypto),

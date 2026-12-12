@@ -78,6 +78,7 @@ definitions:
           fi
         fi
         ACTUAL_KIND="$(cut -d: -f1 Frameworks/.engine-stamp 2>/dev/null || echo "$ENGINE")"
+        if [ "$ACTUAL_KIND" = "source" ] && [ -f Frameworks/qemu-tci-aarch64-softmmu.framework/qemu-tci-aarch64-softmmu ]; then ACTUAL_KIND="dual"; fi
         echo "$ACTUAL_KIND" > LinovaVM/Resources/engine-kind.txt
         echo "Engine kind stamped: $ACTUAL_KIND"
     - name: Verify engine dependencies
@@ -112,9 +113,12 @@ definitions:
         import pathlib, re
         present = sorted(p.name[:-len(".framework")]
                          for p in pathlib.Path("Frameworks").glob("*.framework"))
+        # qemu-tci-* embed-only (same qemu_* symbols as the
+        # linked JIT engine; dlopen'ed at runtime for no-JIT)
         deps = "\n".join(
             f"      - framework: Frameworks/{fw}.framework\n"
             f"        embed: true\n        codeSign: true"
+            + ("\n        link: false" if fw.startswith("qemu-tci-") else "")
             for fw in present)
         if "qemu-aarch64-softmmu" not in present:
             raise SystemExit(f"qemu-aarch64-softmmu.framework missing, present: {present}")

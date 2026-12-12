@@ -93,6 +93,8 @@ jobs:
         run: |
           KIND="${{ inputs.engine || 'source' }}"
           if [ "${{ steps.build-engine.outcome }}" = "failure" ]; then KIND="extract"; fi
+          # Successful source build = dual engine (JIT + TCI twin)
+          if [ "$KIND" = "source" ] && [ -f Frameworks/qemu-tci-aarch64-softmmu.framework/qemu-tci-aarch64-softmmu ]; then KIND="dual"; fi
           echo "$KIND" > LinovaVM/Resources/engine-kind.txt
           echo "Engine kind: $KIND" >> "$GITHUB_STEP_SUMMARY"
           cat LinovaVM/Resources/engine-kind.txt
@@ -142,9 +144,12 @@ jobs:
           import pathlib, re
           present = sorted(p.name[:-len(".framework")]
                            for p in pathlib.Path("Frameworks").glob("*.framework"))
+          # qemu-tci-* embed-only (same qemu_* symbols as the
+          # linked JIT engine; dlopen'ed at runtime for no-JIT)
           deps = "\n".join(
               f"      - framework: Frameworks/{fw}.framework\n"
               f"        embed: true\n        codeSign: true"
+              + ("\n        link: false" if fw.startswith("qemu-tci-") else "")
               for fw in present)
           if "qemu-aarch64-softmmu" not in present:
               raise SystemExit(f"qemu-aarch64-softmmu.framework missing, present: {present}")
@@ -189,6 +194,7 @@ jobs:
           APP=build/Build/Products/Release-iphoneos/LinovaVM.app
           test -d "$APP" || { echo "::error::LinovaVM.app not produced"; find build -maxdepth 4; exit 1; }
           test -d "$APP/Frameworks/qemu-aarch64-softmmu.framework" || { echo "::error::QEMU engine missing from app bundle"; ls "$APP"; exit 1; }
+          if [ "$(cat LinovaVM/Resources/engine-kind.txt)" = "dual" ]; then test -f "$APP/Frameworks/qemu-tci-aarch64-softmmu.framework/qemu-tci-aarch64-softmmu" || { echo "::error::dual stamp but TCI engine missing from app bundle"; ls "$APP/Frameworks"; exit 1; }; echo "Dual engine packaged: JIT + TCI"; fi
           plutil -p "$APP/Info.plist" | head -30 || true
           # Ad-hoc sign with entitlements (Xcode built unsigned):
           # otherwise the IPA carries no entitlements for

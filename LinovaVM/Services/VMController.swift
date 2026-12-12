@@ -51,6 +51,19 @@ final class VMController: ObservableObject {
     /// pill/lightning in the UI) without an app restart, a
     /// re-download or a crash — JIT simply turns off/on.
     @Published var jitLive = false
+    /// Engine chosen for the current/last launch: JIT when
+    /// the debugger+tunnel were live at start, TCI otherwise.
+    /// The tunnel monitor only pauses a JIT guest; a TCI
+    /// guest does not care about LocalDevVPN at all.
+    @Published var engineMode: EngineMode = .jit
+    /// One-shot "Без JIT" button: force TCI for the next
+    /// launch only, without flipping the persisted toggle.
+    private var forceTCINextLaunch = false
+
+    func startWithoutJIT() async {
+        forceTCINextLaunch = true
+        await start()
+    }
     @Published var tunnelLive = "none"
     /// Guest was QMP-paused by us because the tunnel died
     /// mid-run: new TCG translations would brk into a dead
@@ -291,8 +304,7 @@ final class VMController: ObservableObject {
     private func refreshJITLive() {
         let attached = JITManager.isDebuggerAttachedNow
         let tunnel = JITManager.tunnelState
-        let live = (JITManager.engineKind == "source"
-                    || JITManager.engineKind == "gpu")
+        let live = JITManager.hasJITEngine
             && attached && tunnel != "none"
         if jitAttachedNow != attached { jitAttachedNow = attached }
         if tunnelLive != tunnel { tunnelLive = tunnel }
@@ -300,7 +312,7 @@ final class VMController: ObservableObject {
         let wasLive = jitLive
         jitLive = live
         Stability.journal("jit live \(wasLive) -> \(live) tunnel=\(tunnel)")
-        guard state == .running else { return }
+        guard state == .running, engineMode == .jit else { return }
         if wasLive, !live, !jitPausedForTunnel, !manualPaused {
             // Tunnel/debugger died mid-run: pause the guest
             // instead of letting QEMU die on the next legacy
@@ -465,36 +477,52 @@ final class VMController: ObservableObject {
         let justDownloaded = UserDefaults.standard
             .bool(forKey: "imageJustDownloaded")
         jitAttachedNow = JITManager.isDebuggerAttachedNow
+        // Dual-engine selection, automatic and honest:
+        // JIT live (debugger + tunnel) -> JIT engine, full
+        // speed. JIT off -> TCI interpreter engine, Linux
+        // still launches, slowly, no crash and no waiting
+        // screen. allowNoJITLaunch now means "always TCI"
+        // (force slow), it no longer gates the fallback.
+        // The only pause left is the 15 s post-download one:
+        // downloading usually means another VPN replaced
+        // LocalDevVPN, so give the user that window to
+        // restore JIT; after it, whichever engine matches
+        // the live JIT state starts by itself. Continue /
+        // "Без JIT" buttons skip the pause either way.
         let jitReady = JITManager.isReadyNow
-        let noJITOK = config.allowNoJITLaunch && JITManager.canRunWithoutJIT
-        if (JITManager.engineKind == "source" || JITManager.engineKind == "gpu"),
-           #available(iOS 26.0, *),
-           !noJITOK,
-           !jitReady || (justDownloaded && !continuingAfterJITWait) {
-            // Not an error and not a crash: pause here. The
-            // image is already downloaded (that part works
-            // without LocalDevVPN); the user can now turn
-            // LocalDevVPN + StikDebug/legacy.js on and press
-            // Continue — or we notice the debugger ourselves
-            // and continue automatically. No app restart, no
-            // re-download.
+        let forceTCI = (config.allowNoJITLaunch
+            || forceTCINextLaunch)
+            && JITManager.canRunWithoutJIT
+        if justDownloaded, !continuingAfterJITWait,
+           JITManager.hasJITEngine {
             lastError = ""
-            jitWaitManualOnly = justDownloaded
-            if justDownloaded, !continuingAfterJITWait {
-                jitWaitCountdown = 15
-            }
-            if config.allowNoJITLaunch, !JITManager.canRunWithoutJIT {
-                append("[Без JIT] \(JITManager.noJITExplanation)\n")
-            }
-            bootStatus = jitWaitManualOnly
-                ? "Образ скачан. Если качал через другой VPN — выключи его, включи LocalDevVPN и проверь StikDebug (legacy.js), затем нажми «JIT включён — продолжить». Сам запуск не пойдёт: P_TRACED мог остаться от мёртвого туннеля."
-                : "Образ готов. Включи LocalDevVPN и StikDebug (legacy.js), затем нажми «Продолжить» — перезапуск и повторная загрузка не нужны."
-            append("Пауза перед запуском: образ готов, жду подтверждения JIT (\(JITManager.diagnosticText)).\n")
-            Stability.journalNow("waiting for JIT manual=\(jitWaitManualOnly) \(JITManager.diagnosticText)")
+            jitWaitManualOnly = true
+            jitWaitCountdown = 15
+            bootStatus = "Образ скачан. Пауза 15 с: если качал через другой VPN — выключи его и включи LocalDevVPN + StikDebug (legacy.js) для запуска с JIT. Ничего не трогать — после паузы сам запущусь без JIT на медленном TCI."
+            append("Пауза 15 с после загрузки образа (\(JITManager.diagnosticText)).\n")
+            Stability.journalNow("post-download pause \(JITManager.diagnosticText)")
             state = .waitingJIT
             startJITWaitPoll()
             return
         }
+        if !jitReady, !JITManager.canRunWithoutJIT,
+           JITManager.hasJITEngine, #available(iOS 26.0, *) {
+            // JIT-only build (no TCI framework in bundle):
+            // old behaviour — pause with instructions instead
+            // of a qemu_init crash.
+            lastError = ""
+            jitWaitManualOnly = false
+            jitWaitCountdown = 0
+            bootStatus = "Образ готов. В этой сборке нет TCI-движка: включи LocalDevVPN и StikDebug (legacy.js), затем нажми «Продолжить»."
+            append("[Без JIT] \(JITManager.noJITExplanation)\n")
+            state = .waitingJIT
+            startJITWaitPoll()
+            return
+        }
+        let mode: EngineMode = (jitReady && !forceTCI
+            && JITManager.hasJITEngine) ? .jit : .tci
+        forceTCINextLaunch = false
+        engineMode = mode
         UserDefaults.standard.removeObject(forKey: "imageJustDownloaded")
         jitWaitManualOnly = false
         jitWaitCountdown = 0
@@ -507,10 +535,12 @@ final class VMController: ObservableObject {
             await makeGhostBackup()
         }
         state = .booting
-        bootStatus = JITManager.isAvailable
-            ? "Запуск движка QEMU…"
-            : "Запуск движка QEMU без JIT — загрузка может занять несколько минут…"
-        append("Загрузка Alpine Linux…\n")
+        bootStatus = mode == .jit
+            ? "Запуск движка QEMU с JIT…"
+            : "Запуск без JIT (TCI-интерпретатор) — Linux загрузится, но медленно, первый кадр может занять несколько минут…"
+        append(mode == .jit
+            ? "Загрузка Alpine Linux с JIT…\n"
+            : "Загрузка Alpine Linux без JIT (TCI, медленно). Для полной скорости включи LocalDevVPN + StikDebug и перезапусти приложение с JIT.\n")
         let paths = Engine.Paths(
             kernel: await store.kernelPath,
             initrd: await store.initrdPath,
@@ -528,8 +558,9 @@ final class VMController: ObservableObject {
                     reason: "безопасный режим: 1 ядро, до 512 МБ, программная графика")
             append("[Безопасный режим включён]\n")
         }
-        let ladderLevel = Stability.crashLadderLevel(
-            crashCount: JITManager.qemuInitCrashCount)
+        let ladderLevel = mode == .jit
+            ? Stability.crashLadderLevel(
+                crashCount: JITManager.qemuInitCrashCount) : 0
         if ladderLevel > 0 {
             // Crash-recovery ladder after qemu_init crashes:
             // each consecutive crash shrinks the next launch
@@ -540,15 +571,23 @@ final class VMController: ObservableObject {
                                                level: ladderLevel)
             append("[Лестница восстановления после вылета qemu_init: ступень \(ladderLevel)/3]\n")
         }
-        if config.allowNoJITLaunch, !JITManager.isReadyNow,
-           JITManager.canRunWithoutJIT {
+        if mode == .tci {
+            // Interpreter plan: threaded TCI still benefits
+            // from a second vCPU thread for guest background
+            // work, but 4 interpreted cores mostly heat the
+            // phone. Cap 2 cores / 768 MB / software GPU /
+            // 960x540 — XFCE stays usable, boot is minutes.
             var slow = plan.config
-            slow.cpuOverride = 1
-            slow.memoryMB = min(slow.memoryMB, 512)
+            slow.cpuOverride = min(slow.effectiveCores, 2)
+            slow.memoryMB = min(slow.memoryMB, 768)
             slow.jitCacheOverrideMB = 16
             slow.graphicsMode = .software
+            if slow.displayWidth > 960 {
+                slow.displayOverrideWidth = 960
+                slow.displayOverrideHeight = 540
+            }
             plan = (config: slow,
-                    reason: "без JIT: медленный режим, 1 ядро, до 512 МБ")
+                    reason: "без JIT (TCI): до 2 ядер, до 768 МБ, 960×540, программная графика — в разы медленнее JIT")
         }
         append("[JIT/тепло: \(plan.reason)]\n")
         // Preflight the *planned* config: checking the full
@@ -564,10 +603,11 @@ final class VMController: ObservableObject {
             return
         }
         do {
-            try engine.start(config: plan.config, paths: paths)
+            try engine.start(config: plan.config, paths: paths,
+                             mode: mode)
             markBootMilestone("engine", "Движок QEMU запущен")
             UserDefaults.standard.set(true, forKey: "vmWasRunning")
-            Stability.journal("guest started profile=\(config.profile.rawValue) gpu=\(plan.config.graphicsMode.rawValue) safe=\(config.safeMode)")
+            Stability.journal("guest started mode=\(mode.rawValue) profile=\(config.profile.rawValue) gpu=\(plan.config.graphicsMode.rawValue) safe=\(config.safeMode)")
             state = .running
             bootStatus = "Движок запущен, жду первый кадр экрана (VNC)…"
             startVNCWatchdog()
@@ -615,21 +655,17 @@ final class VMController: ObservableObject {
                 if self.jitWaitCountdown > 0 {
                     self.jitWaitCountdown -= 1
                     if self.jitWaitCountdown > 0 { return }
-                    // Countdown over: auto-continue only with a
-                    // live debugger AND tunnel; otherwise stay
-                    // paused for the Continue button (no crash).
-                    if self.jitAttachedNow,
-                       JITManager.tunnelState != "none" {
-                        self.append("Пауза 15 с после загрузки окончена, JIT и туннель живые — продолжаю запуск.\n")
-                        await self.start()
-                    } else {
-                        self.bootStatus = "Пауза 15 с окончена, но JIT/туннель не готовы. Включи LocalDevVPN + StikDebug (legacy.js), другой VPN выключи и нажми «JIT включён — продолжить»."
-                        self.append("Пауза 15 с окончена, JIT/туннель не готовы — жду кнопку продолжения.\n")
-                    }
+                    // Pause over: start() itself picks JIT if
+                    // debugger+tunnel are live now, TCI if not.
+                    // No dead-tunnel qemu_init, no infinite wait.
+                    self.append(JITManager.isReadyNow
+                        ? "Пауза 15 с окончена, JIT живой — запускаю с JIT.\n"
+                        : "Пауза 15 с окончена, JIT нет — запускаю без JIT на TCI (медленно).\n")
+                    await self.start()
                     return
                 }
-                if self.jitAttachedNow, !self.jitWaitManualOnly {
-                    self.append("JIT подключён — продолжаю запуск.\n")
+                if JITManager.isReadyNow {
+                    self.append("JIT подключён — продолжаю запуск с JIT.\n")
                     await self.start()
                 }
             }
@@ -706,7 +742,7 @@ final class VMController: ObservableObject {
         for line in SetupScript.lines {
             send(line)
         }
-        if JITManager.isAvailable {
+        if engineMode == .jit {
             send(SetupScript.warmupLine)
         }
     }
@@ -998,7 +1034,7 @@ final class VMController: ObservableObject {
         append("\n[Контрольная точка перед пресетом «\(preset.rawValue)»…]\n")
         send("LBU_BACKUPDIR=/media/vda1 lbu commit -d 2>/dev/null; echo \"preset-checkpoint $(date +%s) \(preset.rawValue)\" >> /root/.preset-history")
         send(preset.command)
-        if JITManager.isAvailable {
+        if engineMode == .jit {
             send(preset.warmupCommand)
         }
         send("LBU_BACKUPDIR=/media/vda1 lbu commit -d 2>/dev/null; echo [пресет установлен и сохранён]")

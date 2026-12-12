@@ -248,9 +248,10 @@ struct VMConfig: Codable, Equatable {
     /// bars) from app launch. Display preference only — not
     /// profile-owned, profiles never flip it.
     var fullscreenDefault: Bool = false
-    /// Honest no-JIT launch: slow interpreter/legacy path where
-    /// the engine supports it; on iOS 26/27 TXM source engine it
-    /// shows instructions instead of crashing in qemu_init.
+    /// Always launch on the TCI interpreter engine, even
+    /// when JIT is live. Default off: engine auto-selects
+    /// (JIT live -> JIT engine, JIT off -> TCI, slow but
+    /// launches). Persisted key name kept from 1.4.1.
     var allowNoJITLaunch: Bool = false
 
     var profileDisplayName: String {

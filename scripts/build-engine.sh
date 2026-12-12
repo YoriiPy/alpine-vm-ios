@@ -10,10 +10,17 @@
 #
 # What we change vs UTM, by patching their script in a pinned clone:
 #   * target-list=aarch64-softmmu only (UTM SE ships 7 guest arches)
-#   * platform "ios", NOT "ios-tci": ios-tci is the interpreter-only
-#     build for the App Store; "ios" keeps TCG JIT, which activates
-#     when the app is launched with a debugger attached
-#     (AltStore/SideStore/StikDebug). Without JIT it still runs, slower.
+#   * DUAL ENGINE (1.4.2): platform "ios" (TCG JIT, activates
+#     with a debugger attached via AltStore/SideStore/StikDebug)
+#     AND platform "ios-tci" (threaded interpreter, generates
+#     no executable code, runs with no JIT at all). Both are
+#     the same minimal QEMU/config/dependencies; the TCI copy
+#     is renamed qemu-tci-aarch64-softmmu.framework and
+#     dlopen'ed at launch only for a no-JIT start (UTM ships
+#     several qemu-*-softmmu frameworks and dlopens one the
+#     same way). JIT live -> JIT engine; JIT off -> TCI,
+#     Linux still launches, in honest slow mode. The GPU
+#     experiment stays JIT-only (no second GPU stack).
 #   * graphics kept, but only what VNC needs: --enable-vnc (+jpeg),
 #     virtio-gpu/ramfb are guest devices compiled into softmmu, pixman
 #     for software rendering. Spice, VirGL, OpenGL, Vulkan/MoltenVK,
@@ -228,7 +235,9 @@ print(f"remove_shared_gst_plugins calls neutralized: {n}")
 # --- QEMU configure: one target, VNC graphics, TCG JIT, everything else off ---
 sub(
     'QEMU_PLATFORM_BUILD_FLAGS="--enable-shared-lib --disable-cocoa --disable-sdl --disable-coreaudio --disable-slirp-smbd --enable-ucontext --with-coroutine=libucontext $HVF_FLAGS $TCI_BUILD_FLAGS"',
-    'QEMU_PLATFORM_BUILD_FLAGS="--enable-shared-lib --target-list=aarch64-softmmu '
+    'QEMU_PLATFORM_BUILD_FLAGS="--enable-shared-lib '
+    '$(case "$PLATFORM" in *-tci) echo --enable-tcg-threaded-interpreter;; esac) '
+    '--target-list=aarch64-softmmu '
     '--enable-vnc --enable-vnc-jpeg --enable-slirp --disable-slirp-smbd '
     '--enable-ucontext --with-coroutine=libucontext '
     '--disable-spice ' + ('--enable-virglrenderer --enable-opengl ' if GPU else '--disable-virglrenderer --disable-opengl ') + '--disable-gtk '
@@ -309,7 +318,82 @@ for fw in "$FRAMEWORKS_DIR"/*.framework; do
   rm -rf "$fw/Headers" "$fw/Modules" "$fw/PrivateHeaders"
 done
 
-if [ "${ALPINE_GPU_ENGINE:-0}" = "1" ]; then echo "source-gpu-$UTM_TAG" > "$FRAMEWORKS_DIR/.utm-version"; else echo "source-$UTM_TAG" > "$FRAMEWORKS_DIR/.utm-version"; fi
+# --- Dual engine: TCI twin for no-JIT launches ---
+# Same patched UTM tree, platform ios-tci. Seed its build dir
+# with the already-downloaded tarballs/clones from the JIT
+# build so download_all does not hit the network twice;
+# dependencies rebuild into sysroot-iOS-TCI-arm64 (same pins,
+# same minimal set), but only the QEMU framework itself is
+# shipped from there — the dependency closure is shared with
+# the JIT engine, exactly one copy of glib/pixman/slirp/…
+# TCI twin failure must not sink the working JIT engine:
+# ship JIT-only (stamp stays source, app waits for JIT)
+# with a loud warning instead of falling back to extract.
+if [ "${ALPINE_GPU_ENGINE:-0}" != "1" ]; then
+( set -e
+  echo "Building TCI twin engine (ios-tci, interpreter, no JIT)..."
+  mkdir -p build-iOS-TCI-arm64
+  for f in build-iOS-arm64/*.tar.*; do
+    [ -f "$f" ] && cp -n "$f" build-iOS-TCI-arm64/ || true
+  done
+  for d in build-iOS-arm64/*.git; do
+    [ -d "$d" ] && [ ! -d "build-iOS-TCI-arm64/$(basename "$d")" ] \
+      && cp -R "$d" build-iOS-TCI-arm64/ || true
+  done
+  ./scripts/build_dependencies.sh -p ios-tci -a arm64
+  TCI_SYSROOT="$(pwd)/sysroot-iOS-TCI-arm64"
+  TCI_SRC="$TCI_SYSROOT/Frameworks/qemu-aarch64-softmmu.framework"
+  if [ ! -f "$TCI_SRC/qemu-aarch64-softmmu" ]; then
+    echo "ERROR: TCI qemu-aarch64-softmmu.framework not produced. Contents:" >&2
+    ls "$TCI_SYSROOT/Frameworks" >&2 || true
+    exit 1
+  fi
+  TCI_DST="$FRAMEWORKS_DIR/qemu-tci-aarch64-softmmu.framework"
+  rm -rf "$TCI_DST"
+  cp -R "$TCI_SRC" "$TCI_DST"
+  mv "$TCI_DST/qemu-aarch64-softmmu" "$TCI_DST/qemu-tci-aarch64-softmmu"
+  rm -rf "$TCI_DST/_CodeSignature" "$TCI_DST/Headers" \
+         "$TCI_DST/Modules" "$TCI_DST/PrivateHeaders"
+  # New install name so dyld treats it as a distinct library
+  # from the linked JIT engine (same exported qemu_* symbols,
+  # resolved by dlopen RTLD_LOCAL|RTLD_FIRST + dlsym).
+  install_name_tool -id \
+    "@rpath/qemu-tci-aarch64-softmmu.framework/qemu-tci-aarch64-softmmu" \
+    "$TCI_DST/qemu-tci-aarch64-softmmu"
+  if [ -f "$TCI_DST/Info.plist" ]; then
+    /usr/libexec/PlistBuddy \
+      -c "Set :CFBundleExecutable qemu-tci-aarch64-softmmu" \
+      "$TCI_DST/Info.plist" 2>/dev/null || true
+    /usr/libexec/PlistBuddy \
+      -c "Set :CFBundleIdentifier com.gasan.alpinevm.qemu-tci-aarch64-softmmu" \
+      "$TCI_DST/Info.plist" 2>/dev/null || true
+  fi
+  strip -x "$TCI_DST/qemu-tci-aarch64-softmmu" || true
+  echo "TCI engine dependencies (must be inside the shared closure):"
+  otool -L "$TCI_DST/qemu-tci-aarch64-softmmu"
+  python3 - "$FRAMEWORKS_DIR" <<'PYEOF2'
+import pathlib, re, subprocess, sys
+fw_dir = pathlib.Path(sys.argv[1])
+present = {p.name[:-len(".framework")] for p in fw_dir.glob("*.framework")}
+binary = fw_dir / "qemu-tci-aarch64-softmmu.framework" / "qemu-tci-aarch64-softmmu"
+out = subprocess.run(["otool", "-L", str(binary)],
+                     capture_output=True, text=True, check=True).stdout
+deps = set(re.findall(r"@rpath/([^/]+)\.framework/", out))
+missing = deps - present
+if missing:
+    sys.exit(f"ERROR: TCI engine needs frameworks outside the "
+             f"shared closure: {sorted(missing)} (present: {sorted(present)})")
+print("TCI engine deps inside shared closure:", sorted(deps))
+PYEOF2
+) || {
+    echo "WARNING: TCI twin build failed — shipping JIT-only engine (no-JIT launches will wait for JIT). Fix the ios-tci build."
+    rm -rf "$FRAMEWORKS_DIR/qemu-tci-aarch64-softmmu.framework"
+  }
+fi
+
+if [ "${ALPINE_GPU_ENGINE:-0}" = "1" ]; then echo "source-gpu-$UTM_TAG" > "$FRAMEWORKS_DIR/.utm-version";
+elif [ -f "$FRAMEWORKS_DIR/qemu-tci-aarch64-softmmu.framework/qemu-tci-aarch64-softmmu" ]; then echo "dual-$UTM_TAG" > "$FRAMEWORKS_DIR/.utm-version";
+else echo "source-$UTM_TAG" > "$FRAMEWORKS_DIR/.utm-version"; fi
 echo "Engine frameworks:"
 du -sh "$FRAMEWORKS_DIR"/* | sort -h
 echo "Total:"

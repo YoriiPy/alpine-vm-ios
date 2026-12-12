@@ -27,6 +27,22 @@ import Darwin
 /// limitation): after the guest exits, the app must be relaunched
 /// before starting again. `hasRun` enforces that honestly instead of
 /// aborting inside QEMU on a second qemu_init.
+/// Which of the two bundled QEMU engines runs this launch.
+/// .jit = linked source engine (TCG JIT, needs the debugger
+/// on iOS 26/27 TXM). .tci = renamed interpreter framework
+/// dlopen'ed at launch (threaded TCI, generates no code,
+/// runs with no JIT at all — slowly). Same guest, disk,
+/// devices and arguments either way; only the translator
+/// differs. UTM ships several qemu-*-softmmu frameworks in
+/// one app and dlopens the chosen one the same way.
+enum EngineMode: String {
+    case jit
+    case tci
+    var label: String {
+        self == .jit ? "JIT" : "без JIT (TCI)"
+    }
+}
+
 final class Engine {
     var onOutput: ((String) -> Void)?
     var onExit: (() -> Void)?
@@ -54,12 +70,77 @@ final class Engine {
 
     enum EngineError: LocalizedError {
         case alreadyRan
+        case tciLoadFailed(String)
         var errorDescription: String? {
-            "QEMU уже запускался в этом процессе. Закрой и снова открой приложение, чтобы запустить Linux ещё раз (ограничение движка, как в UTM)."
+            switch self {
+            case .alreadyRan:
+                return "QEMU уже запускался в этом процессе. Закрой и снова открой приложение, чтобы запустить Linux ещё раз (ограничение движка, как в UTM)."
+            case .tciLoadFailed(let why):
+                return "TCI-движок без JIT не загрузился: \(why). Включи JIT (LocalDevVPN + StikDebug legacy.js) и запусти с JIT, либо переустанови приложение."
+            }
         }
     }
 
-    func start(config rawConfig: VMConfig, paths: Paths) throws {
+    // Resolved entry points for the chosen engine. The JIT
+    // engine is linked (bridging header); the TCI engine
+    // exports the same symbol names, so it must NOT be
+    // linked — dlopen RTLD_LOCAL + dlsym, exactly like UTM's
+    // QEMULauncher. Two-level Mach-O namespaces keep each
+    // engine's internal references bound to itself; the
+    // shared dependency closure (glib, pixman, slirp, …)
+    // is loaded once and used by both.
+    private typealias QemuInit = @convention(c) (
+        Int32, UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?,
+        UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?) -> Int32
+    private typealias QemuVoid = @convention(c) () -> Void
+    private var fnInit: QemuInit?
+    private var fnMainLoop: QemuVoid?
+    private var fnCleanup: QemuVoid?
+    private(set) var mode: EngineMode = .jit
+
+    private func resolveEngine(_ mode: EngineMode) throws {
+        self.mode = mode
+        // Pre-iOS 26 JIT-only build: the linked engine itself
+        // falls back to interpretation without a debugger.
+        var linkedFallback = false
+        if #available(iOS 26.0, *) {} else { linkedFallback = true }
+        if mode == .jit || JITManager.engineKind == "extract"
+            || (linkedFallback && JITManager.tciEngineURL == nil) {
+            // Linked framework: JIT engine in dual/source/gpu
+            // builds, the TCI engine itself in extract builds.
+            fnInit = { qemu_init($0, $1, $2) }
+            fnMainLoop = { qemu_main_loop() }
+            fnCleanup = { qemu_cleanup() }
+            return
+        }
+        guard let url = JITManager.tciEngineURL else {
+            throw EngineError.tciLoadFailed(
+                "qemu-tci-aarch64-softmmu.framework нет в бандле")
+        }
+        // RTLD_FIRST: the TCI binary's own qemu_* symbols win
+        // over the already-loaded JIT engine's.
+        guard let handle = dlopen(url.path,
+                                  RTLD_LOCAL | RTLD_LAZY | RTLD_FIRST)
+        else {
+            throw EngineError.tciLoadFailed(
+                String(cString: dlerror()))
+        }
+        // Intentionally never dlclose: QEMU runs once per
+        // process and its threads/globals outlive the guest.
+        guard let i = dlsym(handle, "qemu_init"),
+              let m = dlsym(handle, "qemu_main_loop"),
+              let c = dlsym(handle, "qemu_cleanup") else {
+            throw EngineError.tciLoadFailed(
+                "нет qemu_init/qemu_main_loop/qemu_cleanup: "
+                + String(cString: dlerror()))
+        }
+        fnInit = unsafeBitCast(i, to: QemuInit.self)
+        fnMainLoop = unsafeBitCast(m, to: QemuVoid.self)
+        fnCleanup = unsafeBitCast(c, to: QemuVoid.self)
+    }
+
+    func start(config rawConfig: VMConfig, paths: Paths,
+               mode: EngineMode = .jit) throws {
         // Never trust numeric fields blindly (sshPort is a free
         // TextField): a negative diskGB would trap in UInt64()
         // below and an out-of-range port makes QEMU refuse to
@@ -68,6 +149,10 @@ final class Engine {
         config.sanitize()
         guard !running else { return }
         guard !hasRun else { throw EngineError.alreadyRan }
+        // Resolve before hasRun: a dlopen failure is a clean,
+        // retryable error (enable JIT and launch again), not
+        // a spent one-shot engine.
+        try resolveEngine(mode)
         try? FileManager.default.removeItem(at: paths.serialSocket)
         try? FileManager.default.removeItem(at: paths.qmpSocket)
         try FileManager.default.createDirectory(
@@ -96,7 +181,8 @@ final class Engine {
                 config.soundEnabled = false
             }
         }
-        let args = Self.arguments(config: config, paths: paths)
+        let args = Self.arguments(config: config, paths: paths,
+                                  mode: mode)
         running = true
         hasRun = true
 
@@ -116,7 +202,7 @@ final class Engine {
             // inside it (TXM/JIT brk without legacy.js) kills
             // the process, so the reason must already be on
             // disk for the next launch to show it on screen.
-            let stage = "qemu_init engine=\(JITManager.engineKind) pTraced=\(JITManager.isDebuggerAttachedNow) csDebugged=\(JITManager.isDebuggerAttached) tunnel=\(JITManager.tunnelState) attempt=\(JITManager.qemuInitCrashCount + 1) liveContainer=\(JITManager.isLiveContainer) accel=\(Self.accelArg(config)) sound=\(config.soundEnabled) gpu=\(config.graphicsMode.rawValue) cores=\(config.effectiveCores) ramMB=\(config.memoryMB) ladder=\(Stability.crashLadderLevel(crashCount: JITManager.qemuInitCrashCount)) cpu=\(config.cpuModelOverride ?? "max") minimal=\(config.minimalDevices)"
+            let stage = "qemu_init engine=\(JITManager.engineKind) mode=\(mode.rawValue) pTraced=\(JITManager.isDebuggerAttachedNow) csDebugged=\(JITManager.isDebuggerAttached) tunnel=\(JITManager.tunnelState) attempt=\(JITManager.qemuInitCrashCount + 1) liveContainer=\(JITManager.isLiveContainer) accel=\(Self.accelArg(config, mode: mode)) sound=\(config.soundEnabled) gpu=\(config.graphicsMode.rawValue) cores=\(config.effectiveCores) ramMB=\(config.memoryMB) ladder=\(Stability.crashLadderLevel(crashCount: JITManager.qemuInitCrashCount)) cpu=\(config.cpuModelOverride ?? "max") minimal=\(config.minimalDevices)"
             UserDefaults.standard.set(stage, forKey: "vmLaunchStage")
             UserDefaults.standard.set(true, forKey: "vmWasRunning")
             // Flush now: UserDefaults writes are async, and a
@@ -137,15 +223,17 @@ final class Engine {
             // No tunnel at all = legacy brk has nobody to
             // answer it — clear error, never a crash. An
             // "other-utun" proceeds: tunnel IP may be custom.
+            // TCI generates no executable code: no debugger,
+            // no tunnel, no gate — it just runs, slowly.
             let tunnelDead = JITManager.tunnelState == "none"
-            if #available(iOS 26.0, *),
+            if mode == .jit, #available(iOS 26.0, *),
                JITManager.engineKind != "extract",
                !JITManager.isDebuggerAttachedNow || tunnelDead {
                 UserDefaults.standard.set(false, forKey: "vmWasRunning")
                 UserDefaults.standard.removeObject(forKey: "vmLaunchStage")
                 UserDefaults.standard.synchronize()
                 Stability.journalNow("qemu_init blocked: debugger/tunnel gate")
-                self?.onError?("JIT не готов — запуск остановлен, чтобы приложение не вылетело. \(JITManager.diagnosticText). Включи LocalDevVPN (туннель 10.7.*) + StikDebug (legacy.js), другой VPN выключи, и нажми «Продолжить».")
+                self?.onError?("JIT отвалился между выбором движка и стартом — запуск остановлен, чтобы приложение не вылетело. Нажми «Запуск» ещё раз: с живым JIT пойдёт JIT-движок, без него сам запустится медленный TCI. \(JITManager.diagnosticText)")
                 cArgs.forEach { free($0) }
                 cEnv.forEach { free($0) }
                 self?.running = false
@@ -153,7 +241,18 @@ final class Engine {
                 self?.onExit?()
                 return
             }
-            let rc = qemu_init(Int32(args.count), &cArgs, &cEnv)
+            guard let fnInit = self?.fnInit,
+                  let fnMainLoop = self?.fnMainLoop,
+                  let fnCleanup = self?.fnCleanup else {
+                self?.onError?("Движок не разрешён (внутренняя ошибка выбора JIT/TCI). Перезапусти приложение.")
+                cArgs.forEach { free($0) }
+                cEnv.forEach { free($0) }
+                self?.running = false
+                self?.hasRun = false
+                self?.onExit?()
+                return
+            }
+            let rc = fnInit(Int32(args.count), &cArgs, &cEnv)
             Stability.journalNow("qemu_init rc=\(rc)")
             if rc == 0 {
                 UserDefaults.standard.set("running", forKey: "vmLaunchStage")
@@ -164,8 +263,8 @@ final class Engine {
             if rc == 0 {
                 self?.connectSerial(path: paths.serialSocket.path)
                 self?.connectQMP(path: paths.qmpSocket.path)
-                qemu_main_loop()
-                qemu_cleanup()
+                fnMainLoop()
+                fnCleanup()
             } else {
                 self?.onError?("Движок QEMU не запустился (код \(rc)). Проверь настройки VM и перезапусти приложение.")
             }
@@ -236,7 +335,15 @@ final class Engine {
     /// MTTCG only pays with >1 vCPU and real JIT. One core,
     /// no-JIT or the TCI extract engine: single-thread TCG,
     /// less heat and no pointless host threads.
-    static func accelArg(_ config: VMConfig) -> String {
+    static func accelArg(_ config: VMConfig,
+                         mode: EngineMode = .jit) -> String {
+        if mode == .tci {
+            // Threaded interpreter: no code cache to prepare,
+            // no debugger brk. Single TCG thread — extra vCPU
+            // threads only contend in the interpreter; the
+            // launch plan already caps cores/RAM for TCI.
+            return "tcg,thread=single,tb-size=16"
+        }
         // iOS 26/27 TXM + legacy.js: the code-cache region is
         // prepared through the debugger breakpoint protocol.
         // MTTCG vCPU threads racing into first translation
@@ -252,7 +359,7 @@ final class Engine {
         // code cache for Alpine/XFCE. After a qemu_init
         // crash, auto safe mode drops to 16 MB.
         if #available(iOS 26.0, *),
-           JITManager.engineKind != "extract" {
+           JITManager.hasJITEngine {
             // Ladder: 16 MB after the first qemu_init crash,
             // 8 MB from the second (Stability.crashLadderConfig
             // asks for the same via jitCacheOverrideMB; the cap
@@ -267,7 +374,8 @@ final class Engine {
         return "tcg,thread=\(multi ? "multi" : "single"),tb-size=\(config.effectiveTBSizeMB)"
     }
 
-    static func arguments(config rawConfig: VMConfig, paths: Paths) -> [String] {
+    static func arguments(config rawConfig: VMConfig, paths: Paths,
+                          mode: EngineMode = .jit) -> [String] {
         var config = rawConfig
         config.sanitize()
         // Diskless Alpine: no root=, network repo, DHCP over slirp.
@@ -321,7 +429,7 @@ final class Engine {
             // incompatible with MTTCG and serialises vCPUs), no
             // one-insn-per-tb. split-wx is left to the UTM fork:
             // on iOS it is the MAP_JIT W^X mechanism, not a knob.
-            "-accel", accelArg(config),
+            "-accel", accelArg(config, mode: mode),
             "-smp", "\(config.effectiveCores)",
             "-m", "\(config.memoryMB)",
             "-kernel", paths.kernel.path,

@@ -698,10 +698,8 @@ struct LoadingOverlayView: View {
                         .padding(14)
                         .liquidGlassTinted(.green, cornerRadius: 999)
                     Text(vm.jitWaitCountdown > 0
-                         ? "Пауза после загрузки: \(vm.jitWaitCountdown) с. Выключи VPN загрузки, включи LocalDevVPN + StikDebug (legacy.js). Кнопка ниже продолжит раньше."
-                         : vm.jitWaitManualOnly
-                         ? "Образ скачан. Выключи VPN загрузки, включи LocalDevVPN + StikDebug (legacy.js) и нажми кнопку ниже."
-                         : "Образ готов. Включи LocalDevVPN и JIT в LiveContainer — запуск продолжится сам.")
+                         ? "Пауза после загрузки: \(vm.jitWaitCountdown) с. Включи LocalDevVPN + StikDebug (legacy.js) для запуска с JIT — или ничего не трогай, после паузы сам запущусь без JIT на медленном TCI."
+                         : "Образ готов. Включи LocalDevVPN и JIT — или запусти без JIT на медленном TCI.")
                         .font(.footnote)
                         .foregroundStyle(.primary)
                         .multilineTextAlignment(.center)
@@ -714,11 +712,19 @@ struct LoadingOverlayView: View {
                     Button {
                         Task { await vm.start() }
                     } label: {
-                        Label("JIT включён — продолжить",
+                        Label(vm.jitLive ? "JIT включён — продолжить" : "Продолжить",
                               systemImage: "bolt.fill")
                             .font(.headline)
                     }
                     .buttonStyle(AccentPillButtonStyle(color: .green))
+                    Button {
+                        Task { await vm.startWithoutJIT() }
+                    } label: {
+                        Label("Без JIT — медленно, но запустится",
+                              systemImage: "tortoise.fill")
+                            .font(.headline)
+                    }
+                    .buttonStyle(AccentPillButtonStyle(color: .orange))
                 }
                 if !vm.jitLive {
                     DisclosureGroup(isExpanded: $showJITHelp) {

@@ -70,6 +70,12 @@ targets:
       - framework: Frameworks/qemu-aarch64-softmmu.framework
         embed: true
         codeSign: true
+      # TCI twin: embed-only, never linked (same qemu_* symbols
+      # as the JIT engine); dlopen'ed for no-JIT launches.
+      - framework: Frameworks/qemu-tci-aarch64-softmmu.framework
+        embed: true
+        codeSign: true
+        link: false
       - framework: Frameworks/slirp.0.framework
         embed: true
         codeSign: true
@@ -115,8 +121,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.gasan.alpinevm
-        MARKETING_VERSION: "1.4.1"
-        CURRENT_PROJECT_VERSION: "21"
+        MARKETING_VERSION: "1.4.2"
+        CURRENT_PROJECT_VERSION: "22"
         SWIFT_VERSION: "5.9"
         TARGETED_DEVICE_FAMILY: "1,2"
         # Unsigned from Xcode; CI ad-hoc signs the packaged app

@@ -89,9 +89,46 @@ enum JITManager {
     /// "unknown" (CI did not stamp) must not promise JIT.
     /// Computed, not cached: the debugger can attach after the
     /// app opens (StikDebug waits for the VM start breakpoint).
+    /// Dual-engine IPA (1.4.2): the linked framework is the
+    /// JIT QEMU, a second renamed framework
+    /// (qemu-tci-aarch64-softmmu) is the TCI interpreter,
+    /// dlopen'ed only for a no-JIT launch. "dual" is what CI
+    /// stamps for a source build; "source"/"gpu" are older
+    /// single-engine stamps, "extract" is TCI-only.
+    static var hasJITEngine: Bool {
+        engineKind == "dual" || engineKind == "source"
+            || engineKind == "gpu"
+    }
+
+    /// TCI framework actually present in the bundle (not just
+    /// promised by the stamp): a cache/CI mixup must degrade
+    /// to the JIT-wait screen, never to a dlopen crash.
+    static var tciEngineURL: URL? {
+        let rel = "qemu-tci-aarch64-softmmu.framework/"
+            + "qemu-tci-aarch64-softmmu"
+        var bases: [URL] = []
+        if let u = Bundle.main.privateFrameworksURL { bases.append(u) }
+        bases.append(Bundle.main.bundleURL
+            .appendingPathComponent("Frameworks"))
+        if let exe = Bundle.main.executableURL {
+            bases.append(exe.deletingLastPathComponent()
+                .appendingPathComponent("Frameworks"))
+        }
+        for base in bases {
+            let url = base.appendingPathComponent(rel)
+            if FileManager.default.fileExists(atPath: url.path) {
+                return url
+            }
+        }
+        return nil
+    }
+
+    static var hasTCIEngine: Bool {
+        engineKind == "extract" || tciEngineURL != nil
+    }
+
     static var isAvailable: Bool {
-        (engineKind == "source" || engineKind == "gpu")
-            && isDebuggerAttachedNow
+        hasJITEngine && isDebuggerAttachedNow
     }
 
     /// Host page size: the TCG code cache is page-aligned by QEMU;
@@ -124,10 +161,12 @@ enum JITManager {
             || ProcessInfo.processInfo.environment["LC_HOME_PATH"] != nil
     }()
 
-    /// Which QEMU engine CI bundled (engine-kind.txt, written by
-    /// the workflow). "extract" = UTM SE TCI engine: it has no
-    /// JIT at all, no script can enable it. Say so plainly
-    /// instead of sending the user through StikDebug steps.
+    /// Which QEMU engine(s) CI bundled (engine-kind.txt).
+    /// "dual" = JIT engine linked + TCI interpreter framework
+    /// for no-JIT launches. "extract" = UTM SE TCI only: no
+    /// JIT at all, no script can enable it. "source"/"gpu" =
+    /// older JIT-only stamps. Say so plainly instead of
+    /// sending the user through StikDebug steps.
     static let engineKind: String = {
         guard let url = Bundle.main.url(forResource: "engine-kind",
                                         withExtension: "txt"),
@@ -181,39 +220,41 @@ enum JITManager {
     /// in which the TXM source engine may enter qemu_init.
     static var isReadyNow: Bool {
         if engineKind == "extract" { return true }
-        return isDebuggerAttachedNow && tunnelState != "none"
+        return hasJITEngine && isDebuggerAttachedNow
+            && tunnelState != "none"
     }
 
-    /// Can this engine honestly run without JIT? Extract (TCI
-    /// interpreter) always can, slowly. Source engine on
-    /// iOS < 26 can fall back. Source on iOS 26/27 TXM cannot:
-    /// executable code pages must be prepared via debugger,
-    /// otherwise first TB dies in qemu_init — no setting fixes it.
+    /// Can this build honestly run without JIT? Dual/extract
+    /// carry the TCI interpreter: yes, slowly, on any iOS
+    /// including 26/27 TXM — TCI generates no executable code,
+    /// so no debugger preparation is needed. A JIT-only
+    /// source build on iOS 26/27 cannot (first TB dies in
+    /// qemu_init); on iOS < 26 it can fall back.
     static var canRunWithoutJIT: Bool {
-        if engineKind == "extract" { return true }
+        if hasTCIEngine { return true }
         if #available(iOS 26.0, *) { return false }
-        return true
+        return hasJITEngine
     }
 
     static var noJITExplanation: String {
         canRunWithoutJIT
-            ? "Запуск без JIT: медленный режим, 1 ядро, до 512 МБ. Linux загрузится, но заметно медленнее."
-            : "Без JIT на iOS 26/27 этот движок честно не запустится: Apple требует подготовку исполняемых страниц через отладчик, иначе вылет в qemu_init. Не включай JIT вручную для LiveContainer в StikDebug — в LiveContainer открой настройки LinovaVM, Launch with JIT + legacy.js (universal.js тоже поддерживается), Use LiveContainer Bundle ID, затем Run LinovaVM из LiveContainer. LocalDevVPN включён, другой VPN выключен."
+            ? "Без JIT запускается второй движок — интерпретатор TCI: Linux работает, но в разы медленнее, загрузка может занять несколько минут. Включи JIT (LocalDevVPN + StikDebug legacy.js) для полной скорости."
+            : "В этой сборке нет TCI-движка, а JIT-движок без отладчика на iOS 26/27 не запустится. Не включай JIT вручную для LiveContainer в StikDebug — в LiveContainer открой настройки LinovaVM, Launch with JIT + legacy.js (universal.js тоже поддерживается), Use LiveContainer Bundle ID, затем Run LinovaVM из LiveContainer. LocalDevVPN включён, другой VPN выключен."
     }
 
     static var statusText: String {
         if engineKind == "extract" {
-            return "В этой сборке движок UTM SE без JIT (план Б): Linux работает медленно, скрипты не помогут. Нужна сборка с движком из исходников (план А)."
+            return "В этой сборке только TCI-движок UTM SE без JIT (план Б): Linux работает медленно, скрипты не помогут. Нужна двухдвижковая сборка."
         }
-        if engineKind != "source" && engineKind != "gpu" {
-            return "Вид движка не определён (CI не поставил штамп): JIT не обещаем. Нужна сборка плана А."
+        if !hasJITEngine {
+            return "Вид движка не определён (CI не поставил штамп): JIT не обещаем. Нужна двухдвижковая сборка."
         }
         if isAvailable {
-            return "Отладчик подключён сейчас — JIT должен работать (iOS 26/27: нужен legacy.js, не universal.js)"
+            return "Отладчик подключён сейчас — запуск пойдёт на JIT-движке с полной скоростью (legacy.js предпочтителен, universal.js тоже поддерживается). Без JIT тот же запуск сам уйдёт на медленный TCI-движок."
         }
         if isLiveContainer {
-            return "JIT выключен — на iOS 26/27 Linux без StikDebug+legacy.js не запустится (source-движок требует отладчик при старте VM). одного Launch with JIT мало, нужен скрипт. LiveContainer: Settings → JIT → enabler StikDebug; долгое нажатие LinovaVM → Settings → Launch with JIT вкл → JIT Launch Script → Select → legacy.js из On My iPhone → StikDebug → scripts (НЕ universal.js: движок QEMU UTM говорит на legacy-протоколе). В StikDebug включи Silent Audio и Always Run Scripts, LocalDevVPN подключён, затем Run LinovaVM из LiveContainer, включи Use LiveContainer Bundle ID в настройках гостя, StikDebug и LocalDevVPN не закрывай до загрузки гостя (скрипт ждёт нажатия «Запуск» VM). JIT для самого LiveContainer заранее не включай."
+            return "JIT выключен — Linux запустится на медленном TCI-движке без StikDebug; для полной скорости нужен JIT. LiveContainer-порядок для JIT: одного Launch with JIT мало, нужен скрипт. LiveContainer: Settings → JIT → enabler StikDebug; долгое нажатие LinovaVM → Settings → Launch with JIT вкл → JIT Launch Script → Select → legacy.js из On My iPhone → StikDebug → scripts (НЕ universal.js: движок QEMU UTM говорит на legacy-протоколе). В StikDebug включи Silent Audio и Always Run Scripts, LocalDevVPN подключён, затем Run LinovaVM из LiveContainer, включи Use LiveContainer Bundle ID в настройках гостя, StikDebug и LocalDevVPN не закрывай до загрузки гостя (скрипт ждёт нажатия «Запуск» VM). JIT для самого LiveContainer заранее не включай."
         }
-        return "JIT выключен — на iOS 26/27 Linux без StikDebug+legacy.js не запустится: запусти через StikDebug с назначенным legacy.js (не universal.js), LocalDevVPN включён. SideStore Enable JIT на TXM не работает."
+        return "JIT выключен — Linux запустится на медленном TCI-движке; для полной скорости запусти через StikDebug с назначенным legacy.js (не universal.js), LocalDevVPN включён. SideStore Enable JIT на TXM не работает."
     }
 }

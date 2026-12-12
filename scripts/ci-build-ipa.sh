@@ -70,6 +70,11 @@ fi
 # workflow): without this, non-GitHub CI shipped the stale
 # engine-kind.txt and the app lied about JIT availability.
 ACTUAL_KIND="$(cut -d: -f1 Frameworks/.engine-stamp 2>/dev/null || echo "$ENGINE")"
+# A successful source build is now dual-engine (JIT + TCI
+# twin); stamp what is actually in the bundle.
+if [ "$ACTUAL_KIND" = "source" ] && [ -f Frameworks/qemu-tci-aarch64-softmmu.framework/qemu-tci-aarch64-softmmu ]; then
+  ACTUAL_KIND="dual"
+fi
 echo "$ACTUAL_KIND" > LinovaVM/Resources/engine-kind.txt
 echo "Engine kind stamped: $ACTUAL_KIND"
 
@@ -101,8 +106,12 @@ echo "== Sync project.yml framework list =="
 python3 - <<'PYEOF'
 import pathlib, re
 present = sorted(p.name[:-len(".framework")] for p in pathlib.Path("Frameworks").glob("*.framework"))
+# qemu-tci-* is embed-only: it exports the same qemu_*
+# symbols as the linked JIT engine, linking both would
+# duplicate-symbol the app. Runtime dlopens it for no-JIT.
 deps = "\n".join(
     f"      - framework: Frameworks/{fw}.framework\n        embed: true\n        codeSign: true"
+    + ("\n        link: false" if fw.startswith("qemu-tci-") else "")
     for fw in present)
 if "qemu-aarch64-softmmu" not in present:
     raise SystemExit(f"qemu-aarch64-softmmu.framework missing, present: {present}")
@@ -130,6 +139,10 @@ echo "== Package IPA =="
 APP=build/Build/Products/Release-iphoneos/LinovaVM.app
 test -d "$APP" || { echo "ERROR: LinovaVM.app not produced"; find build -maxdepth 4; exit 1; }
 test -d "$APP/Frameworks/qemu-aarch64-softmmu.framework" || { echo "ERROR: QEMU engine missing from app bundle"; ls "$APP"; exit 1; }
+if [ "$ACTUAL_KIND" = "dual" ]; then
+  test -f "$APP/Frameworks/qemu-tci-aarch64-softmmu.framework/qemu-tci-aarch64-softmmu" || { echo "ERROR: dual stamp but TCI engine missing from app bundle"; ls "$APP/Frameworks"; exit 1; }
+  echo "Dual engine packaged: JIT + TCI (no-JIT launches work)"
+fi
 plutil -p "$APP/Info.plist" | head -30 || true
 # Ad-hoc sign with entitlements: Xcode built unsigned
 # (CODE_SIGNING_ALLOWED=NO), so without this the IPA carries no

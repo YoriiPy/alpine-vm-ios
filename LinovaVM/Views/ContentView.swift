@@ -101,7 +101,7 @@ VStack(spacing: 0) {
         Button {
             Task { await vm.start() }
         } label: {
-            Label(vm.state == .waitingJIT ? "JIT включён — продолжить" : "Запуск",
+            Label(vm.state == .waitingJIT ? "Продолжить" : "Запуск",
                   systemImage: vm.state == .waitingJIT
                       ? "bolt.fill" : "play.fill")
         }
@@ -110,10 +110,9 @@ VStack(spacing: 0) {
         .disabled(vm.state == .running || vm.state == .booting || vm.state == .downloading)
         if vm.state == .waitingJIT {
             Button {
-                vm.config.allowNoJITLaunch = true
-                Task { await vm.start() }
+                Task { await vm.startWithoutJIT() }
             } label: {
-                Label("Без JIT", systemImage: "tortoise.fill")
+                Label("Без JIT (медленно)", systemImage: "tortoise.fill")
             }
             .tint(.orange)
         }
@@ -175,11 +174,9 @@ VStack(spacing: 0) {
         case .booting: return "Запуск Linux · \(pct)%"
         case .running:
             if vm.bootProgress < 1 {
-                return "Запуск Linux · \(pct)%"
-                    + (vm.jitLive ? " · JIT" : " · без JIT")
+                return "Запуск Linux · \(pct)% · \(vm.engineMode.label)"
             }
-            return "Работает"
-                + (vm.jitLive ? " · JIT" : " · без JIT")
+            return "Работает · \(vm.engineMode.label)"
         }
     }
     private var statusColor: Color {
@@ -202,8 +199,11 @@ VStack(spacing: 0) {
                 .foregroundStyle(.primary)
             Spacer()
             if vm.state == .waitingJIT || vm.state == .running {
-                StatusPill(text: vm.jitLive ? "⚡ JIT" : "без JIT",
-                           color: vm.jitLive ? .green : .orange)
+                StatusPill(text: vm.state == .running
+                               ? vm.engineMode.label
+                               : (vm.jitLive ? "⚡ JIT" : "без JIT → TCI"),
+                           color: vm.jitLive || vm.engineMode == .jit
+                               ? .green : .orange)
             }
             Text("\(vm.config.profileDisplayName) · \(vm.config.cpuCores) CPU · \(vm.config.memoryMB) МБ")
                 .font(.footnote)
