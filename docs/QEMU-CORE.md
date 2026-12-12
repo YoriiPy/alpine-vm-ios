@@ -22,6 +22,7 @@ JIT-entitlement (SideStore/LiveContainer его срезают).
 | CPU/JIT | TCG thread/tb-size/split-wx, max,sve=off,pmu=off | адаптировано |
 | Машина | virt,gic-version=3,highmem=off,secure/virtualization=off | ок |
 | Диск | virtio-blk-pci+iothread+discard, werror=enospc (1.5.25) | ок |
+| argv совместимость | БЕЗ `-global virtio-pci.disable-legacy=on`: global бьёт по всем подклассам, virtio-net-pci-non-transitional свойства не имеет — fatal в qemu_init (1.5.38 stderr); modern-only устройства в global не нуждаются | исправлено 1.5.39, doctor qemu-argv-compat |
 | Сеть | slirp user, hostfwd loopback SSH, ipv6=off (1.5.25) | ок |
 | Дисплей | virtio-gpu → VNC loopback Raw/CopyRect → Metal | ок, Tight/Cursor/resize — спайк |
 | Ввод | xhci+usb-kbd/tablet через RFB keysym | virtio-input — спайк |

@@ -916,8 +916,24 @@ final class Engine {
             "-device", "virtio-blk-pci,drive=disk0,iothread=io1,num-queues=\(virtioQueues(config, mode: mode))",
             "-drive", "file=\(qemuOptionPath(paths.modloop.path)),format=raw,if=none,id=modloop0,readonly=on,cache=unsafe,aio=threads",
             "-device", "virtio-blk-pci,drive=modloop0,iothread=io1,num-queues=\(virtioQueues(config, mode: mode))",
-            // Modern virtio only: no legacy transport emulation.
-            "-global", "virtio-pci.disable-legacy=on",
+            // NO "-global virtio-pci.disable-legacy=on":
+            // a global property is applied to every
+            // virtio-pci subclass, and modern-only /
+            // non-transitional types (virtio-net-pci on
+            // this machine resolves to
+            // virtio-net-pci-non-transitional, likewise
+            // gpu/rng/balloon/sound/serial) do not expose
+            // disable-legacy at all — QEMU dies in
+            // qemu_init with "can't apply global
+            // virtio-pci.disable-legacy=on: Property
+            // 'virtio-net-pci-non-transitional.
+            // disable-legacy' not found" (device report
+            // 1.5.38, stderr exact). Those devices are
+            // already modern-only; transitional blk/net
+            // negotiate virtio 1.x with the Alpine
+            // kernel. Legacy transport stays available
+            // but unused — removing the global is the
+            // compatibility fix, not a feature cut.
             "-chardev", "socket,id=ser0,path=\(qemuOptionPath(paths.serialSocket.path)),server=on,wait=off",
             "-serial", "chardev:ser0",
             "-chardev", "socket,id=qmp0,path=\(qemuOptionPath(paths.qmpSocket.path)),server=on,wait=off",

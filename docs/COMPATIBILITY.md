@@ -22,7 +22,7 @@
 |---|---|---|
 | JIT-движок (linked) + TCI-близнец (dlopen RTLD_NOW, identity всех 3 символов, один образ) | Одинаковые экспорты qemu_* — линковать оба нельзя | Engine.resolveEngine 🩺 |
 | accel JIT `split-wx=on`, TCI `split-wx=off` | Форк default off: без on legacy.js мёртв; TCI splitwx убивает | Engine.accelArg 🩺 |
-| Устройства: virtio-blk/net/rng/balloon/sound/gpu(-gl)/serial+QGA, qemu-xhci+usb-kbd/tablet, slirp, VNC, wav audiodev | Все должны быть собраны в движке: configure явные enable/disable, GPU-устройство только на gpu-сборке, иначе software до qemu_init 🩺 | scripts/build-engine.sh, Engine |
+| Устройства: virtio-blk/net/rng/balloon/sound/gpu(-gl)/serial+QGA, qemu-xhci+usb-kbd/tablet, slirp, VNC, wav audiodev | Все должны быть собраны в движке: configure явные enable/disable, GPU-устройство только на gpu-сборке, иначе software до qemu_init; БЕЗ `-global virtio-pci.disable-legacy` (fatal на non-transitional, 1.5.38) 🩺 | scripts/build-engine.sh, Engine |
 | QMP | Handshake greeting→capabilities→ack, очередь до ack, события в журнал 🩺 | Engine QMP |
 | Сборка: arm64 only, рекурсивная подпись Mach-O, @loader_path rpath | arm64e убил бы до UI; в LC @executable_path = каталог хоста | CI, build-engine.sh |
 | CI: GitHub Actions (основной), Codemagic/Bitrise/CircleCI (запасные) | Везде Xcode 26 SDK обязателен; штамп engine-kind dual обязателен для публикации | .github/workflows, codemagic.yaml |
