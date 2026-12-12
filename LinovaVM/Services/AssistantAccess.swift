@@ -94,14 +94,17 @@ enum AssistantAccess {
 
     // MARK: - Execute
 
-    static func perform(_ raw: String, vm: VMController) async -> String {
-        let text = raw.lowercased()
-            .replacingOccurrences(of: "ё", with: "е")
+    static func perform(_ raw: String,
+                        normalized: String? = nil,
+                        vm: VMController) async -> String {
+        let text = (normalized ?? raw.lowercased()
+            .replacingOccurrences(of: "ё", with: "е"))
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
         // ---- Linux guest control + guest logs ----
         if GuestControl.isCommand(text) {
-            return await GuestControl.perform(raw, vm: vm)
+            return await GuestControl.perform(
+                raw, normalized: text, vm: vm)
         }
 
         // ---- Read everything, every letter ----
@@ -144,14 +147,23 @@ enum AssistantAccess {
             return "Отправила в гость: \(cmd)\nОтвет смотри в консоли: спроси «консоль»."
         }
         if text.contains("ctrl+c") || text.contains("контрол ц") {
+            guard vm.state == .running else {
+                return "Linux не работает."
+            }
             vm.sendControlC()
             return "Ctrl+C отправлен в гость."
         }
         if text.contains("принудительно останови") {
+            guard vm.state == .running else {
+                return "Linux не работает."
+            }
             vm.forceStop()
             return "Принудительно останавливаю Linux."
         }
         if text.contains("первая установка") {
+            guard vm.state == .running else {
+                return "Linux не работает."
+            }
             vm.runFirstSetup()
             return "Первая установка запущена в госте."
         }
@@ -166,7 +178,7 @@ enum AssistantAccess {
         }
 
         // ---- Settings: numbers ----
-        if let n = number(in: text) {
+        if let n = numberAfterSetting(in: text) {
             var cfg = vm.config
             if text.contains("ядр") {
                 cfg.cpuCores = n
@@ -234,19 +246,21 @@ enum AssistantAccess {
         }
         if let snap = snapshot(in: text, vm: vm) {
             if text.contains("восстанови") {
-                await vm.restoreSnapshot(snap)
-                return "Снапшот «\(snap.name)» восстановлен."
+                return await vm.restoreSnapshot(snap)
+                    ? "Снапшот «\(snap.name)» восстановлен."
+                    : "Не восстановила снапшот «\(snap.name)». Причина в консоли."
             }
             if text.contains("удали") {
-                await vm.deleteSnapshot(snap)
-                return "Снапшот «\(snap.name)» удалён."
+                return await vm.deleteSnapshot(snap)
+                    ? "Снапшот «\(snap.name)» удалён."
+                    : "Не удалила снапшот «\(snap.name)»."
             }
             if text.contains("заблокируй") || text.contains("замок") {
                 vm.toggleSnapshotLock(snap)
                 return "Замок снапшота «\(snap.name)» переключён."
             }
             if text.contains("переименуй") {
-                let name = after("в", in: raw)
+                let name = after(" в ", in: raw)
                 guard !name.isEmpty else { return "Скажи: «переименуй снапшот 1 в имя»." }
                 vm.renameSnapshot(snap, to: name)
                 return "Снапшот переименован в «\(name)»."
@@ -293,8 +307,18 @@ enum AssistantAccess {
                     text.contains($0.name.lowercased())
                 }) else { return "Такого ярлыка нет. Спроси «ярлыки»." }
                 if text.contains("удали") {
+                    guard vm.guestShortcuts.contains(
+                        where: { $0.id == hit.id }) else {
+                        return "Встроенный ярлык «\(hit.name)» не удаляется."
+                    }
                     vm.deleteShortcut(hit)
-                    return "Ярлык «\(hit.name)» удалён."
+                    return vm.guestShortcuts.contains(
+                        where: { $0.id == hit.id })
+                        ? "Не удалила ярлык «\(hit.name)»."
+                        : "Ярлык «\(hit.name)» удалён."
+                }
+                guard vm.state == .running else {
+                    return "Linux не работает. Ярлык не запущен."
                 }
                 vm.launchShortcut(hit)
                 return "Запускаю ярлык «\(hit.name)»."
@@ -315,20 +339,23 @@ enum AssistantAccess {
                     || text.contains($0.title.lowercased())
             }) {
                 if text.contains("удали") {
-                    await vm.deleteImagePack(pack)
-                    return "Образ «\(pack.title)» удалён."
+                    return await vm.deleteImagePack(pack)
+                        ? "Образ «\(pack.title)» удалён."
+                        : "Не удалила образ «\(pack.title)». \(vm.imageStatus)"
                 }
                 if text.contains("активируй") {
-                    await vm.activateImagePack(pack)
-                    return "Активный образ: \(pack.title)."
+                    return await vm.activateImagePack(pack)
+                        ? "Активный образ: \(pack.title)."
+                        : "Не активировала образ. \(vm.imageStatus)"
                 }
                 await vm.installImagePack(pack)
                 return vm.imageStatus.isEmpty
                     ? "Образ «\(pack.title)» готов." : vm.imageStatus
             }
             if text.contains("сброс") || text.contains("сбрось") {
-                await vm.resetImage()
-                return "Образ сброшен, скачается заново при запуске."
+                return await vm.resetImage()
+                    ? "Образ сброшен, скачается заново при запуске."
+                    : "Образ не сброшен. Причина в консоли."
             }
             return packs.map {
                 "\($0.title) (\($0.channel))\(vm.activeImagePackID == $0.id ? " · активный" : "")"
@@ -450,6 +477,20 @@ enum AssistantAccess {
             .compactMap { Int($0) }.first
     }
 
+    private static func numberAfterSetting(in text: String)
+        -> Int? {
+        for marker in ["ядр", "память", "ram", "диск", "fps",
+                       "фпс", "кэш", "кеш", "tb-size"] {
+            guard let range = text.range(of: marker) else {
+                continue
+            }
+            if let n = number(in: String(text[range.upperBound...])) {
+                return n
+            }
+        }
+        return nil
+    }
+
     private static func after(_ marker: String, in raw: String) -> String {
         // Search raw itself: lowercased() can change character
         // lengths (İ), shifting indices into other scalars.
@@ -535,7 +576,7 @@ enum AssistantAccess {
             return "\(name): бинарный файл, \(data.count) байт."
         }
         return text + (data.count > capped.count
-            ? "\n…обрезано, всего \(data.count) байт." : "")
+            ? "\n…обрезано на 64 КБ." : "")
     }
 
     private static func deleteFile(named name: String) -> String {

@@ -71,6 +71,11 @@ enum Profile: String, CaseIterable, Codable {
 enum GraphicsMode: String, CaseIterable, Codable {
     case software = "Программная"
     case hardwareExperimental = "Аппаратная (эксперимент)"
+    /// Stable marker code: rawValue is UI text with spaces and
+    /// must never enter the space-separated launch marker.
+    var machineCode: String {
+        self == .hardwareExperimental ? "virgl" : "software"
+    }
 }
 
 /// Guest resolution preset. `.auto` keeps the per-profile default
@@ -196,7 +201,7 @@ struct VMConfig: Codable, Equatable {
     /// them can move it 64…1024 MB. Mechanism-based choice, not a
     /// measured optimum — see docs/OPTIMIZATION.md.
     var jitCacheMB: Int = 256
-    var tbSizeMB: Int { max(64, min(1024, jitCacheMB)) }
+    var tbSizeMB: Int { max(64, min(512, jitCacheMB)) }
 
     /// 0 = auto (governor: 60 with JIT, 30 without), else cap.
     var fpsLimit: Int = 0

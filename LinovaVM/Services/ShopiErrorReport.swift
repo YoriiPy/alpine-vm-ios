@@ -57,8 +57,11 @@ enum ShopiErrorReport {
         var lines: [String] = []
         lines.append("Шопи, привет. Это отчёт локального ИИ LinovaVM об ошибке — сам разобрал, ниже причина, как устранить полностью и что делать.")
         lines.append("")
-        lines.append("LinovaVM \(version) (\(build)) · \(UIDevice.current.model) · iOS \(UIDevice.current.systemVersion)")
-        lines.append("Дата: \(ISO8601DateFormatter().string(from: Date()))")
+        lines.append("Текущая LinovaVM \(version) (\(build)) · \(UIDevice.current.model) · iOS \(UIDevice.current.systemVersion)")
+        lines.append("Отчёт собран: \(ISO8601DateFormatter().string(from: Date()))")
+        if let stage, let app = CrashDoctor.parse(stage)["app"] {
+            lines.append("Маркер вылета от версии: \(app)")
+        }
         lines.append("")
 
         guard let stage, !stage.isEmpty,
@@ -70,13 +73,13 @@ enum ShopiErrorReport {
         }
 
         let hs = CrashDoctor.diagnose(stage: stage)
-        let conf = CrashDoctor.confidences(hs)
+        let conf = CrashDoctor.rankShares(hs)
         lines.append(stage.hasPrefix("qemu_init") ? "Ошибка: вылет в qemu_init." : "Ошибка: приложение завершилось.")
         lines.append("Маркер: \(stage)")
         lines.append("")
         lines.append("Главная причина по ИИ:")
         if let top = hs.first {
-            lines.append("\(top.title) — уверенность \(conf.first ?? 0)%.")
+            lines.append("\(top.title) — доля ранга \(conf.first ?? 0)% (не вероятность).")
             lines.append("Доказательства: "
                 + top.evidence.joined(separator: ", "))
             lines.append("Механизм: \(top.mechanism)")
@@ -92,9 +95,9 @@ enum ShopiErrorReport {
         }
 
         lines.append("")
-        lines.append("Как устранить полностью:")
+        lines.append("Как устранить этот класс ошибки:")
         lines.append(contentsOf: eliminationPlan(
-            stage: stage, top: hs.first?.title ?? ""))
+            stage: stage, topKind: hs.first?.kind ?? "other"))
         let cf = CrashDoctor.counterfactuals(stage: stage)
         if !cf.isEmpty {
             lines.append("")
@@ -120,15 +123,30 @@ enum ShopiErrorReport {
             lines.append(String(journal.suffix(1500)))
         }
         lines.append("")
-        lines.append("Паролей и токенов в отчёте нет.")
-        return lines.joined(separator: "\n")
+        lines.append("Журнал отсканирован на явные токены/пароли; пользовательский контекст в нём всё равно может быть.")
+        return redact(lines.joined(separator: "\n"))
+    }
+
+    private static func redact(_ text: String) -> String {
+        var out = text
+        let patterns = [
+            "ghp_[A-Za-z0-9]{20,}",
+            "sk-[A-Za-z0-9]{20,}",
+            "(?i)(password|passwd|token|api[_-]?key)\\s*[:=]\\s*\\S+",
+        ]
+        for pattern in patterns {
+            out = out.replacingOccurrences(
+                of: pattern, with: "[скрыто]",
+                options: .regularExpression)
+        }
+        return out
     }
 
     /// Concrete elimination steps for the user, by the
     /// top hypothesis class. Short: the detailed why is
     /// in the mechanism above.
     private static func eliminationPlan(
-        stage: String, top: String) -> [String] {
+        stage: String, topKind: String) -> [String] {
         let f = CrashDoctor.parse(stage)
         var steps: [String] = []
         if f["mode"] == "tci" {
@@ -142,13 +160,13 @@ enum ShopiErrorReport {
             steps.append("В StikDebug: Silent Audio и Always Run Scripts включены, приложение не закрывать до загрузки Linux.")
             steps.append("На паузе после загрузки нажми «JIT включён — продолжить» только когда LocalDevVPN уже включён.")
         }
-        if top.contains("TCI") {
+        if topKind == "tci" {
             steps.append("Падение TCI чинится только новой сборкой: проверь обновление LinovaVM, до него запускай с JIT по шагам выше.")
         }
-        if top.contains("памяти") || top.contains("код-кэша") {
+        if topKind == "memory" {
             steps.append("Выбери профиль полегче (меньше RAM/ядер) до новой сборки.")
         }
-        if top.contains("устройство") {
+        if topKind == "sound" || topKind == "gpu" {
             steps.append("Выключи звук и экспериментальную графику в настройках до новой сборки.")
         }
         steps.append("Пришли этот отчёт Шопи — дальше он чинит код и выпускает сборку.")
@@ -200,14 +218,26 @@ enum ShopiAutoReport {
             ?? "Авто-отправка не настроена."
     }
 
+    private static let lock = NSLock()
+
     private static func loadQueue() -> [Item] {
         guard let data = UserDefaults.standard
-            .data(forKey: queueKey),
-              let items = try? JSONDecoder()
+            .data(forKey: queueKey) else { return [] }
+        guard let items = try? JSONDecoder()
                 .decode([Item].self, from: data) else {
+            // Quarantine corrupt data instead of overwriting
+            // unsent reports with an empty queue.
+            UserDefaults.standard.set(
+                data, forKey: queueKey + ".corrupt")
             return []
         }
         return items
+    }
+
+    private static func dedupKey(_ stage: String) -> String {
+        stage.split(separator: " ")
+            .filter { !$0.hasPrefix("attempt=") }
+            .joined(separator: " ")
     }
 
     private static func saveQueue(_ items: [Item]) {
@@ -227,15 +257,24 @@ enum ShopiAutoReport {
     /// endpoint. Same crash stage never sends twice.
     static func enqueue(stage: String, text: String) {
         guard isEnabled, endpoint != nil else { return }
+        let key = dedupKey(stage)
+        lock.lock()
         let sent = UserDefaults.standard
             .stringArray(forKey: sentKey) ?? []
-        guard !sent.contains(stage) else { return }
+        if sent.contains(key) {
+            lock.unlock()
+            return
+        }
         var queue = loadQueue()
-        guard !queue.contains(where: { $0.stage == stage })
-        else { flush(); return }
+        if queue.contains(where: { dedupKey($0.stage) == key }) {
+            lock.unlock()
+            flush()
+            return
+        }
         queue.append(Item(stage: stage,
                           text: String(text.prefix(24000))))
         saveQueue(queue)
+        lock.unlock()
         flush()
     }
 
@@ -248,11 +287,19 @@ enum ShopiAutoReport {
     private static var flushInFlight = false
 
     static func flush() {
-        guard isEnabled, let url = endpoint,
-              !flushInFlight else { return }
+        guard isEnabled, let url = endpoint else { return }
+        lock.lock()
+        guard !flushInFlight else {
+            lock.unlock()
+            return
+        }
         let queue = loadQueue()
-        guard let item = queue.first else { return }
+        guard let item = queue.first else {
+            lock.unlock()
+            return
+        }
         flushInFlight = true
+        lock.unlock()
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.timeoutInterval = 15
@@ -267,19 +314,22 @@ enum ShopiAutoReport {
             let code = (resp as? HTTPURLResponse)?
                 .statusCode ?? 0
             DispatchQueue.main.async {
+                lock.lock()
                 flushInFlight = false
                 if err == nil, (200..<300).contains(code) {
                     var sent = UserDefaults.standard
                         .stringArray(forKey: sentKey) ?? []
-                    sent.append(item.stage)
+                    sent.append(dedupKey(item.stage))
                     UserDefaults.standard.set(
                         Array(sent.suffix(50)), forKey: sentKey)
                     saveQueue(loadQueue().filter {
                         $0.stage != item.stage
                     })
+                    lock.unlock()
                     setStatus("Отчёт отправлен автоматически.")
                     flush()
                 } else {
+                    lock.unlock()
                     // Stays queued; retried next launch.
                     setStatus("Отчёт в очереди, отправка не прошла. Повтор при следующем запуске.")
                 }

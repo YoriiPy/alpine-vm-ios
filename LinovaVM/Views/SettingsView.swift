@@ -186,7 +186,7 @@ struct SettingsView: View {
             Stepper("Диск: \(vm.config.diskGB) ГБ",
                     value: $vm.config.diskGB, in: 1...32)
             Stepper("JIT-кэш (tb-size): \(vm.config.jitCacheMB) МБ",
-                    value: $vm.config.jitCacheMB, in: 64...1024, step: 64)
+                    value: $vm.config.jitCacheMB, in: 64...512, step: 64)
             if vm.config.memoryMB + vm.config.jitCacheMB > 2048 {
                 Text("Память гостя + JIT-кэш больше 2 ГБ: проверка перед стартом может заблокировать запуск, если iOS не даст столько памяти.")
                     .font(.footnote)

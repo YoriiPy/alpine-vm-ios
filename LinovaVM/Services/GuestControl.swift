@@ -53,10 +53,12 @@ enum GuestControl {
             || normalized.contains("обнови систему гостя") {
             return "Пакеты в госте"
         }
-        if normalized.contains("службу ")
-            && (normalized.contains("останови")
-                || normalized.contains("перезапусти")) {
+        if normalized.contains("службу ") {
             return "Служба в госте"
+        }
+        if normalized.contains("открой в госте")
+            || normalized.contains("запусти в госте") {
+            return "Программа в госте"
         }
         return nil
     }
@@ -64,43 +66,74 @@ enum GuestControl {
     /// Run one guest command, capture its real output.
     /// maxLines/pollMs: file listing and chunked download
     /// need more lines and faster polling than chat logs.
+    private static var commandBusy = false
+
     static func run(_ command: String, vm: VMController,
                     timeout: TimeInterval = 20,
                     maxLines: Int = 60,
                     pollMs: UInt64 = 400) async -> String {
         guard vm.state == .running else { return "Linux не работает." }
-        let tag = "LINOVA\(Int(Date().timeIntervalSince1970) % 100000)"
+        let timeout = timeout.isFinite
+            ? min(300, max(1, timeout)) : 20
+        let maxLines = min(500, max(1, maxLines))
+        let pollMs = min(1000, max(50, pollMs))
+        // One shell, one command at a time. MainActor alone
+        // does not serialize across await points.
+        while commandBusy {
+            if Task.isCancelled { return "Команда отменена." }
+            try? await Task.sleep(nanoseconds: 50_000_000)
+            guard vm.state == .running else {
+                return "Linux не работает."
+            }
+        }
+        commandBusy = true
+        defer { commandBusy = false }
+        let tag = "LINOVA" + String(UUID().uuidString
+            .replacingOccurrences(of: "-", with: "")
+            .prefix(16))
         let start = vm.consoleStore.text.count
-        vm.send("echo \(tag)-BEGIN; \(command); echo \(tag)-END-$?")
+        // Line-anchored markers: the echoed command contains
+        // the tag inside quotes, but never as a whole line.
+        // Old substring search found END in its own echo and
+        // returned empty before the guest answered.
+        vm.send("printf '\\n\(tag)-BEGIN\\n'; { \(command); }; "
+            + "__linova_rc=$?; printf '\\n\(tag)-END-%s\\n' "
+            + "\"$__linova_rc\"")
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
+            if Task.isCancelled { return "Команда отменена." }
             try? await Task.sleep(nanoseconds: pollMs * 1_000_000)
             let text = vm.consoleStore.text
-            // Console history is trimmed to a suffix, so
-            // `start` can point past the end after a flood —
-            // then search the whole (unique-tagged) window
-            // instead of never seeing END. Cap the copied
-            // window so a 180 s apk run does not recopy an
-            // ever-growing tail 2.5x/s.
             let fresh = text.count > start
                 ? String(text.dropFirst(start).suffix(32_000))
                 : String(text.suffix(32_000))
-            if let end = fresh.range(of: "\(tag)-END-") {
-                let body = fresh[..<end.lowerBound]
-                let lines = body.split(separator: "\n")
-                    .map(String.init)
-                    .filter { !$0.contains(tag) }
-                let out = lines.suffix(maxLines).joined(separator: "\n")
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                return out.isEmpty ? "Гость ответил пусто." : out
-            }
+            let lines = fresh.split(separator: "\n",
+                                    omittingEmptySubsequences: false)
+                .map { $0.trimmingCharacters(
+                    in: .whitespacesAndNewlines) }
+            guard let begin = lines.firstIndex(of: "\(tag)-BEGIN")
+            else { continue }
+            guard let end = lines[(begin + 1)...].firstIndex(
+                where: {
+                    $0.hasPrefix("\(tag)-END-")
+                        && $0.dropFirst(tag.count + 5)
+                            .allSatisfy(\.isNumber)
+                }) else { continue }
+            let body = lines[(begin + 1)..<end]
+                .filter { !$0.contains(tag) }
+            let out = body.suffix(maxLines)
+                .joined(separator: "\n")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return out.isEmpty ? "Гость ответил пусто." : out
         }
         return "Гость не ответил за \(Int(timeout)) с. "
-            + "Спроси «консоль»."
+            + "Команда могла продолжить работу в госте."
     }
 
-    static func perform(_ raw: String, vm: VMController) async -> String {
-        let text = raw.lowercased()
+    static func perform(_ raw: String,
+                        normalized: String? = nil,
+                        vm: VMController) async -> String {
+        let text = normalized ?? raw.lowercased()
             .replacingOccurrences(of: "ё", with: "е")
 
         // ---- Guest logs, every letter ----
@@ -171,41 +204,51 @@ enum GuestControl {
         // ---- Guest control ----
         if text.contains("перезагрузи linux")
             || text.contains("перезагрузи гостя") {
+            guard vm.state == .running else {
+                return "Linux не работает."
+            }
             vm.send("reboot")
             return "Перезагружаю Linux."
         }
         if text.contains("выключи linux")
             || text.contains("выключи гостя") {
+            guard vm.state == .running else {
+                return "Linux не работает."
+            }
             vm.send("poweroff")
             return "Выключаю Linux."
         }
         if text.contains("убей процесс") {
-            let name = word(after: "убей процесс", in: raw)
+            let name = shellSafe(word(after: "убей процесс",
+                                      in: text))
             guard !name.isEmpty else { return "Какой процесс?" }
-            return await run("pkill -f \(shellSafe(name)); echo killed",
-                             vm: vm)
+            return await run(
+                "for p in $(pidof \(name)); do kill $p; done; echo killed",
+                vm: vm)
         }
         if text.contains("службу ") {
-            let name = word(after: "службу", in: raw)
+            let name = shellSafe(word(after: "службу", in: text))
             guard !name.isEmpty else { return "Какую службу?" }
             let verb = text.contains("останови") ? "stop"
                 : text.contains("перезапусти") ? "restart" : "start"
             return await run(
-                "rc-service \(shellSafe(name)) \(verb) 2>&1 | tail -n 20",
+                "rc-service \(name) \(verb) 2>&1 | tail -n 20",
                 vm: vm, timeout: 30)
         }
         if text.contains("установи пакет") {
-            let name = word(after: "установи пакет", in: raw)
+            let name = shellSafe(word(after: "установи пакет",
+                                      in: text))
             guard !name.isEmpty else { return "Какой пакет?" }
             return await run(
-                "apk add \(shellSafe(name)) 2>&1 | tail -n 30",
+                "apk add -- \(name) 2>&1 | tail -n 30",
                 vm: vm, timeout: 120)
         }
         if text.contains("удали пакет") {
-            let name = word(after: "удали пакет", in: raw)
+            let name = shellSafe(word(after: "удали пакет",
+                                      in: text))
             guard !name.isEmpty else { return "Какой пакет?" }
             return await run(
-                "apk del \(shellSafe(name)) 2>&1 | tail -n 30",
+                "apk del -- \(name) 2>&1 | tail -n 30",
                 vm: vm, timeout: 60)
         }
         if text.contains("обнови пакеты")
@@ -216,9 +259,12 @@ enum GuestControl {
         }
         if text.contains("открой в госте")
             || text.contains("запусти в госте") {
-            let app = word(after: "в госте", in: raw)
+            guard vm.state == .running else {
+                return "Linux не работает."
+            }
+            let app = shellSafe(word(after: "в госте", in: text))
             guard !app.isEmpty else { return "Что открыть?" }
-            vm.send("DISPLAY=:0 \(shellSafe(app)) >/dev/null 2>&1 &")
+            vm.send("DISPLAY=:0 \(app) >/dev/null 2>&1 &")
             return "Открываю в госте: \(app)."
         }
         return "Не поняла команду гостю. Спроси «все команды»."
@@ -237,8 +283,9 @@ enum GuestControl {
     // MARK: - Helpers
 
     private static func word(after marker: String, in raw: String) -> String {
-        let lower = raw.lowercased()
-        guard let range = lower.range(of: marker) else { return "" }
+        guard let range = raw.range(of: marker,
+                                    options: .caseInsensitive)
+        else { return "" }
         let rest = raw[range.upperBound...]
             .trimmingCharacters(in: .whitespacesAndNewlines)
         return rest.split(separator: " ").first.map(String.init) ?? ""
@@ -246,8 +293,10 @@ enum GuestControl {
 
     /// One shell word only: letters, digits, - _ . +
     private static func shellSafe(_ word: String) -> String {
-        String(word.filter {
+        let clean = String(word.filter {
             $0.isLetter || $0.isNumber || "-_.+".contains($0)
         })
+        // No option injection: --force is not a package name.
+        return clean.hasPrefix("-") ? "" : clean
     }
 }

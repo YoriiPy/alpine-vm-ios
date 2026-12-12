@@ -64,6 +64,8 @@ enum JITManager {
             cur = ifa.pointee.ifa_next
             let name = String(cString: ifa.pointee.ifa_name)
             guard name.hasPrefix("utun"),
+                  (ifa.pointee.ifa_flags & UInt32(IFF_UP)) != 0,
+                  (ifa.pointee.ifa_flags & UInt32(IFF_RUNNING)) != 0,
                   let addr = ifa.pointee.ifa_addr,
                   addr.pointee.sa_family == sa_family_t(AF_INET)
             else { continue }
@@ -174,6 +176,8 @@ enum JITManager {
     /// tb-size allocation would fail, so probe a full page.
     static let pageSize = max(4096, Int(sysconf(_SC_PAGESIZE)))
 
+    static let hasEntitlementJIT: Bool = probe()
+
     private static func probe() -> Bool {
         // Try to allocate JIT memory the same way QEMU's TCG does.
         // Allocation success is necessary, not sufficient: on newer
@@ -258,8 +262,14 @@ enum JITManager {
     /// in which the TXM source engine may enter qemu_init.
     static var isReadyNow: Bool {
         if engineKind == "extract" { return true }
-        return hasJITEngine && isDebuggerAttachedNow
-            && hasLiveTunnel
+        if #available(iOS 26.0, *) {
+            return hasJITEngine && isDebuggerAttachedNow
+                && hasLiveTunnel
+        }
+        // Pre-TXM entitlement JIT (TrollStore) needs no tunnel.
+        return hasJITEngine
+            && (hasEntitlementJIT
+                || (isDebuggerAttachedNow && hasLiveTunnel))
     }
 
     /// JIT must be STABLE, not just live at one instant:
@@ -289,9 +299,10 @@ enum JITManager {
     /// source build on iOS 26/27 cannot (first TB dies in
     /// qemu_init); on iOS < 26 it can fall back.
     static var canRunWithoutJIT: Bool {
-        if hasTCIEngine { return true }
-        if #available(iOS 26.0, *) { return false }
-        return hasJITEngine
+        // Only an actual interpreter can run without JIT.
+        // A JIT-only build on old iOS must use JIT mode, not
+        // select .tci and then fail resolving a missing twin.
+        hasTCIEngine
     }
 
     static var noJITExplanation: String {

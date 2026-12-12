@@ -16,22 +16,37 @@ enum LocalAI {
     /// Exponential moving average persisted per key. First
     /// sample seeds the average; alpha 0.3 ≈ last ~3 samples
     /// dominate, old history decays instead of anchoring.
+    private static func sane(_ value: Double?,
+                             range: ClosedRange<Double>)
+        -> Double? {
+        guard let value, value.isFinite else { return nil }
+        return min(range.upperBound, max(range.lowerBound, value))
+    }
+
     static func ema(_ key: String, sample: Double,
                     alpha: Double = 0.3) -> Double {
-        // One NaN sample poisoned the persisted EMA forever.
-        guard sample.isFinite else { return emaValue(key) ?? 0 }
+        guard sample.isFinite, alpha.isFinite else {
+            return emaValue(key) ?? 0
+        }
+        let sample = min(1_000_000, max(-1_000_000, sample))
+        let alpha = min(1, max(0, alpha))
         lock.lock()
         defer { lock.unlock() }
         let k = prefix + "ema." + key
-        let old = UserDefaults.standard.object(forKey: k) as? Double
-        let value = old.map { $0 + alpha * (sample - $0) } ?? sample
+        let old = sane(UserDefaults.standard.object(forKey: k)
+            as? Double, range: -1_000_000...1_000_000)
+        let value = old.map { $0 + alpha * (sample - $0) }
+            ?? sample
         UserDefaults.standard.set(value, forKey: k)
         return value
     }
 
     static func emaValue(_ key: String) -> Double? {
-        UserDefaults.standard.object(forKey: prefix + "ema." + key)
-            as? Double
+        lock.lock()
+        defer { lock.unlock() }
+        return sane(UserDefaults.standard.object(
+            forKey: prefix + "ema." + key) as? Double,
+            range: -1_000_000...1_000_000)
     }
 
     // MARK: - Mirror ranking (multi-armed bandit, greedy+EMA)
@@ -54,21 +69,30 @@ enum LocalAI {
     }
 
     static func rankMirrors(_ urls: [URL]) -> [URL] {
-        urls.enumerated()
-            .sorted {
-                let a = mirrorScore(host: $0.element.host ?? "")
-                let b = mirrorScore(host: $1.element.host ?? "")
-                return a != b ? a > b : $0.offset < $1.offset
-            }
-            .map(\.element)
+        // Precompute: comparator must not reread mutable
+        // UserDefaults and break strict weak ordering.
+        let scored = urls.enumerated().map {
+            (offset: $0.offset, url: $0.element,
+             score: mirrorScore(host: $0.element.host ?? ""))
+        }
+        return scored.sorted {
+            $0.score != $1.score ? $0.score > $1.score
+                : $0.offset < $1.offset
+        }.map(\.url)
     }
 
     static func recordMirror(host: String, success: Bool,
                              seconds: Double) {
         _ = recordPattern("mirror.tries." + host)
-        _ = ema("mirror.ok." + host, sample: success ? 1 : 0)
-        if success {
-            _ = ema("mirror.secs." + host, sample: max(0.1, seconds))
+        // Blend first sample with neutral prior instead of
+        // seeding ok at exactly 0/1 from one attempt.
+        let oldOK = emaValue("mirror.ok." + host) ?? 0.5
+        _ = ema("mirror.ok." + host,
+                sample: oldOK * 0.5 + (success ? 0.5 : 0),
+                alpha: 1)
+        if success, seconds.isFinite {
+            _ = ema("mirror.secs." + host,
+                    sample: min(600, max(0.1, seconds)))
         }
     }
 
@@ -107,31 +131,40 @@ enum LocalAI {
     /// so early samples move fast and a long history is stable
     /// but never frozen — the device, guest and network change.
     static func qValue(state: String, action: String) -> Double {
-        UserDefaults.standard.object(
-            forKey: prefix + "q.\(state).\(action)") as? Double ?? 0
+        lock.lock()
+        defer { lock.unlock() }
+        return sane(UserDefaults.standard.object(
+            forKey: prefix + "q.\(state).\(action)") as? Double,
+            range: -2...2) ?? 0
     }
 
     static func visits(state: String, action: String) -> Int {
-        UserDefaults.standard.integer(
-            forKey: prefix + "n.\(state).\(action)")
+        lock.lock()
+        defer { lock.unlock() }
+        return min(1_000_000, max(0, UserDefaults.standard.integer(
+            forKey: prefix + "n.\(state).\(action)")))
     }
 
     static func recordReward(state: String, action: String,
                              reward: Double) {
+        guard reward.isFinite else { return }
+        let reward = min(2, max(-2, reward))
         lock.lock()
         defer { lock.unlock() }
-        let n = visits(state: state, action: action) + 1
+        let n = min(1_000_000, max(0, UserDefaults.standard.integer(
+            forKey: prefix + "n.\(state).\(action)")) + 1)
         UserDefaults.standard.set(
             n, forKey: prefix + "n.\(state).\(action)")
-        let total = UserDefaults.standard.integer(
-            forKey: prefix + "n.total.\(state)") + 1
+        let total = min(1_000_000, max(0, UserDefaults.standard
+            .integer(forKey: prefix + "n.total.\(state)")) + 1)
         UserDefaults.standard.set(
             total, forKey: prefix + "n.total.\(state)")
-        // Step 1/sqrt(n): fast early, calm later, never zero.
         let step = max(0.05, 1.0 / sqrt(Double(n)))
-        let old = qValue(state: state, action: action)
+        let old = sane(UserDefaults.standard.object(
+            forKey: prefix + "q.\(state).\(action)") as? Double,
+            range: -2...2) ?? 0
         UserDefaults.standard.set(
-            old + step * (reward - old),
+            min(2, max(-2, old + step * (reward - old))),
             forKey: prefix + "q.\(state).\(action)")
     }
 
@@ -142,8 +175,11 @@ enum LocalAI {
     /// unpredictability, not noise for its own sake.
     static func ucbScore(state: String, action: String) -> Double {
         let n = Double(visits(state: state, action: action))
-        let total = Double(max(1, UserDefaults.standard.integer(
-            forKey: prefix + "n.total.\(state)")))
+        lock.lock()
+        let totalRaw = UserDefaults.standard.integer(
+            forKey: prefix + "n.total.\(state)")
+        lock.unlock()
+        let total = Double(min(1_000_000, max(1, totalRaw)))
         return qValue(state: state, action: action)
             + 0.35 * sqrt(log(total + 1) / (n + 1))
     }
@@ -153,9 +189,11 @@ enum LocalAI {
     /// only explore inside a pre-filtered safe action set:
     /// heat, battery and user limits are never explored.
     static func shouldExplore(state: String) -> Bool {
-        let total = UserDefaults.standard.integer(
-            forKey: prefix + "n.total.\(state)")
-        let epsilon = max(0.03, 0.12 / (1 + Double(total) / 200))
+        lock.lock()
+        let total = min(1_000_000, max(0, UserDefaults.standard
+            .integer(forKey: prefix + "n.total.\(state)")))
+        lock.unlock()
+        let epsilon = max(0.01, 0.12 / (1 + Double(total) / 200))
         var rng = SystemRandomNumberGenerator()
         return Double.random(in: 0..<1, using: &rng) < epsilon
     }
@@ -193,11 +231,16 @@ enum LocalAI {
         defer { lock.unlock() }
         let mk = prefix + "anom.mean." + key
         let vk = prefix + "anom.var." + key
-        let mean = UserDefaults.standard.object(forKey: mk) as? Double
-        let variance = UserDefaults.standard.object(forKey: vk) as? Double ?? 0
+        let sample = min(10_000, max(-10_000, sample))
+        let mean = sane(UserDefaults.standard.object(forKey: mk)
+            as? Double, range: -10_000...10_000)
+        let variance = sane(UserDefaults.standard.object(forKey: vk)
+            as? Double, range: 0...1_000_000) ?? 0
         let z: Double
-        if let mean, variance > 0.01 {
-            z = (sample - mean) / sqrt(variance)
+        if let mean {
+            // Sigma floor: stable FPS then collapse is anomaly,
+            // not z=0 because variance was near zero.
+            z = (sample - mean) / max(2.0, sqrt(variance))
         } else {
             z = 0
         }
@@ -206,7 +249,9 @@ enum LocalAI {
         let delta = sample - newMean
         UserDefaults.standard.set(newMean, forKey: mk)
         UserDefaults.standard.set(
-            variance + alpha * (delta * delta - variance), forKey: vk)
+            min(1_000_000, max(0,
+                variance + alpha * (delta * delta - variance))),
+            forKey: vk)
         return max(-6, min(6, z))
     }
 
@@ -247,7 +292,7 @@ enum LocalAI {
         // forever (same lesson as the NaN EMA above).
         func sane(_ v: Double?, _ prior: Double) -> Double {
             guard let v, v.isFinite, v >= 0 else { return prior }
-            return v
+            return min(1000, v)
         }
         return (sane(ok, priorSuccess), sane(bad, priorFailure))
     }
@@ -282,7 +327,8 @@ enum LocalAI {
         let c = outcomeCounts(key, priorSuccess: priorSuccess,
                               priorFailure: priorFailure)
         let total = c.ok + c.bad
-        let mean = total > 0 ? c.ok / total : 0.5
+        let mean = total > 0 && total.isFinite
+            ? c.ok / total : 0.5
         // Beta variance; normal approx. is fine for a
         // displayed interval, clamped to 0...1.
         let variance = total > 0
@@ -301,13 +347,17 @@ enum LocalAI {
     /// Learned priors: a failure mode seen five times on this
     /// phone outranks a textbook hypothesis seen never.
     static func patternCount(_ key: String) -> Int {
-        UserDefaults.standard.integer(forKey: prefix + "pat." + key)
+        lock.lock()
+        defer { lock.unlock() }
+        return min(10_000, max(0, UserDefaults.standard.integer(
+            forKey: prefix + "pat." + key)))
     }
 
     static func recordPattern(_ key: String) -> Int {
         lock.lock()
         defer { lock.unlock() }
-        let n = patternCount(key) + 1
+        let n = min(10_000, max(0, UserDefaults.standard.integer(
+            forKey: prefix + "pat." + key)) + 1)
         UserDefaults.standard.set(n, forKey: prefix + "pat." + key)
         return n
     }

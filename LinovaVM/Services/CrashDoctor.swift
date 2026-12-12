@@ -12,10 +12,12 @@ import Foundation
 /// for the developer, not for the error screen.
 enum CrashDoctor {
     struct Hypothesis {
+        var kind: String = "unknown"
         var title: String
-        var score: Int          // 0…100, relative ranking
-        var evidence: [String]  // marker facts that fired it
-        var mechanism: String   // low-level how it kills qemu_init
+        var score: Int          // relative rank, NOT probability
+        var evidence: [String]
+        var evidenceAgainst: [String] = []
+        var mechanism: String
     }
 
     /// Parse "qemu_init engine=dual mode=jit pTraced=true …"
@@ -23,10 +25,12 @@ enum CrashDoctor {
     /// space-splitting is exact for the marker Engine writes.
     static func parse(_ stage: String) -> [String: String] {
         var out: [String: String] = [:]
-        for part in stage.split(separator: " ") {
+        for part in stage.prefix(4096).split(separator: " ") {
             guard let eq = part.firstIndex(of: "=") else { continue }
-            out[String(part[..<eq])] =
-                String(part[part.index(after: eq)...])
+            let key = String(part[..<eq].prefix(32))
+            guard out[key] == nil, out.count < 64 else { continue }
+            out[key] = String(
+                part[part.index(after: eq)...].prefix(128))
         }
         return out
     }
@@ -34,8 +38,9 @@ enum CrashDoctor {
     private static func tbMB(_ f: [String: String]) -> Int? {
         guard let accel = f["accel"],
               let r = accel.range(of: "tb-size=") else { return nil }
-        return Int(accel[r.upperBound...]
-            .prefix(while: { $0.isNumber }))
+        let digits = accel[r.upperBound...]
+            .prefix(while: { $0.isNumber }).prefix(6)
+        return Int(digits)
     }
 
     /// Ranked hypotheses for one concrete crash marker.
@@ -46,7 +51,11 @@ enum CrashDoctor {
         let mode = f["mode"] ?? "?"
         let traced = f["pTraced"] ?? f["debuggerNow"]
         let cs = f["csDebugged"]
-        let tunnel = f["tunnel"] ?? "?"
+        let tunnel = f["tunnel"]
+        let iosMajor = Int((f["ios"] ?? "").split(separator: ".")
+            .first ?? "") ?? 0
+        let txm = iosMajor >= 26
+            || (iosMajor == 0 && f["app"] != nil)
         let engine = f["engine"] ?? "?"
         let ram = Int(f["ramMB"] ?? "") ?? 0
         let cores = Int(f["cores"] ?? "") ?? 0
@@ -56,25 +65,30 @@ enum CrashDoctor {
         var hs: [Hypothesis] = []
 
         if mode == "jit", traced == "true",
-           tunnel.hasPrefix("10.7.") {
+           tunnel?.hasPrefix("10.7.") == true,
+           engine != "extract", txm {
             hs.append(Hypothesis(
+                kind: "script",
                 title: "Скрипт JIT не обработал brk подготовки код-кэша",
                 score: 82,
                 evidence: ["mode=jit", "pTraced=true",
-                           "tunnel=\(tunnel)", "engine=\(engine)"],
+                           "tunnel=\(tunnel ?? "?")", "engine=\(engine)"],
                 mechanism: "Отладчик и туннель живы, значит гейт честно пропустил. Дальше QEMU (форк UTM) в tcg/region.c делает brk #0x69 (legacy) и при сентинеле отказа повторяет brk #0xf00d (universal): скрипт StikDebug обязан через debugserver подготовить исполняемые страницы код-кэша (TXM не даёт процессу сделать это самому). Если скрипт не запущен, не тот или умер до «Продолжить», регион остаётся неподготовленным, QEMU результат brk не проверяет и умирает на первом же TB внутри qemu_init — при живых P_TRACED/CS_DEBUGGED, как в маркере. Имя скрипта из процесса не видно, поэтому это гипотеза, а не факт."))
         }
-        if mode == "jit", traced == "true",
-           !tunnel.hasPrefix("10.7.") {
+        if mode == "jit", traced == "true", let tunnel,
+           !tunnel.hasPrefix("10.7."), engine != "extract", txm {
             hs.append(Hypothesis(
+                kind: "tunnel",
                 title: "Мёртвый туннель при живом P_TRACED",
                 score: tunnel == "none" ? 88 : 74,
                 evidence: ["mode=jit", "pTraced=true",
-                           "tunnel=\(tunnel)"],
+                           "tunnel=\(tunnel ?? "нет поля")"],
                 mechanism: "P_TRACED переживает смерть туннеля: LocalDevVPN выключили или заменили другим VPN после подключения StikDebug. Флаг отладчика остался, а debugserver, который должен ответить на brk #0x69/#0xf00d и подготовить страницы, недостижим. Код-кэш не подготовлен, первый TB — фолт в qemu_init. tunnel=other-utun — чужой VPN, а не LocalDevVPN: такой маркер означает сборку до фикса гейта (isReadyNow пропускал любой utun) либо гонку между проверкой и qemu_init; теперь гейт требует именно 10.7.*, без него запуск уходит в TCI."))
         }
-        if mode == "jit", traced == "false" {
+        if mode == "jit", traced == "false",
+           engine != "extract", txm {
             hs.append(Hypothesis(
+                kind: "gate",
                 title: "JIT-движок вошёл в qemu_init без отладчика (гонка гейта)",
                 score: 90,
                 evidence: ["mode=jit", "pTraced=false",
@@ -83,59 +97,76 @@ enum CrashDoctor {
                 mechanism: "На TXM (iOS 26/27) source-движок без отладчика физически не стартует: страницы код-кэша некому подготовить. Раз маркер записан с pTraced=false, отладчик отвалился между проверкой гейта в контроллере и финальным гейтом Engine, либо гейт обошли. CS_DEBUGGED при этом может оставаться true (он не сбрасывается после detach) и не должен открывать гейт сам."))
         }
         if mode == "tci" {
+            let splitOff = f["accel"]?.contains("split-wx=off") == true
             hs.append(Hypothesis(
-                title: "Падение самого TCI-близнеца, не JIT",
-                score: 70,
+                kind: "tci",
+                title: splitOff
+                    ? "Падение TCI-близнеца после split-wx фикса"
+                    : "TCI без split-wx=off: RX/vmremap error_fatal",
+                score: splitOff ? 45 : 90,
                 evidence: ["mode=tci", "engine=\(engine)",
                            "accel=\(f["accel"] ?? "?")"],
+                evidenceAgainst: splitOff
+                    ? ["accel содержит split-wx=off"] : [],
                 mechanism: "TCI не генерирует код, но без split-wx=off QEMU по умолчанию включает splitwx на Darwin: alloc_code_gen_buffer идёт vmremap-путём, где iOS 26 workaround UTM мапит регион RX и без отладчика делает error_fatal (debugger must be attached) — процесс умирает внутри qemu_init при любом конфиге, звуке и лестнице (отчёты 1.5.17–1.5.19). Фикс 1.5.20: accel TCI с split-wx=off, интерпретатору RX не нужен, буфер обычный RW. Остальные кандидаты: dlopen в JIT-образ (ловят dladdr+RTLD_NOW), флаги threaded TCI, устройства гостя."))
         }
-        if ram >= 1536 || (tb ?? 0) >= 128 {
-            let pages = (tb ?? 0) * 1024 / 16
+        let avail = Int(f["availMB"] ?? "")
+        let planned = ram + (tb ?? 0) + 192
+        if let avail, avail > 0, planned > avail {
+            let pages = min(tb ?? 0, 4096) * 1024 / 16
             hs.append(Hypothesis(
+                kind: "memory",
                 title: "Давление памяти / размер код-кэша",
-                score: ram >= 1536 ? 55 : 45,
+                score: 65,
                 evidence: ["ramMB=\(ram)", "tb-size=\(tb ?? 0)",
-                           "cores=\(cores)"],
+                           "availMB=\(avail)",
+                           "planned+reserve=\(planned)"],
                 mechanism: "RAM гостя + код-кэш tb-size рядом с лимитом jetsam: процесс могут убить по памяти, а не по фолту. Для JIT tb-size ещё и цена подготовки: \(tb ?? 0) МБ = \(pages) страниц по 16 КБ, каждую готовит отладчик через debugserver — большой кэш дольше и хрупче на старте."))
         }
-        if f["sound"] == "true" || f["gpu"] == "virgl"
-            || f["gpu"] == "venus" {
+        if f["sound"] == "true" {
             hs.append(Hypothesis(
-                title: "Опциональное устройство (звук/GPU) в инициализации",
+                kind: "sound",
+                title: "Опциональное устройство звука в инициализации",
                 score: 35,
-                evidence: ["sound=\(f["sound"] ?? "?")",
-                           "gpu=\(f["gpu"] ?? "?")"],
-                mechanism: "virtio-sound открывает FIFO до qemu_init, VirGL/Venus тянет экспериментальный графический стек. Лестница восстановления отключает звук на ступени 1 и форсит программную графику в safe mode — если краш повторяется и там, устройство не причина."))
+                evidence: ["sound=true"],
+                mechanism: "virtio-sound открывает FIFO до qemu_init. Лестница отключает звук на ступени 1; повтор там исключает звук."))
+        }
+        if f["gpu"] == "virgl" || f["gpu"] == "venus" {
+            hs.append(Hypothesis(
+                kind: "gpu",
+                title: "Экспериментальная GPU-графика в инициализации",
+                score: 55,
+                evidence: ["gpu=\(f["gpu"] ?? "?")"],
+                mechanism: "VirGL/Venus требует GPU-сборку движка; на dual/source устройство может отсутствовать. Safe mode форсит программную графику."))
         }
         if attempt >= 3 {
             hs.append(Hypothesis(
-                title: "Инвариант конфигурации: лестница не меняет причину",
+                kind: "invariant",
+                title: "Повторные попытки: причина вне урезаемых параметров",
                 score: 60,
                 evidence: ["attempt=\(attempt)",
                            "ladder=\(ladder)",
                            "cpu=\(f["cpu"] ?? "?")",
                            "minimal=\(f["minimal"] ?? "?")"],
-                mechanism: "Попытка \(attempt) при ступени лестницы \(ladder): tb/RAM/ядра/устройства уже урезаны, а краш тот же. Значит причина вне урезаемых параметров — протокол скрипта, туннель, сам бинарник движка или образ гостя, а не ресурсы. Дальше урезать бессмысленно, нужен другой эксперимент (другой скрипт/туннель/TCI)."))
+                mechanism: "Попытка \(attempt) при ступени лестницы \(ladder). Предыдущий маркер здесь не сравнивается, поэтому одинаковая причина не доказана; но ресурсы уже урезаны, и другой эксперимент информативнее дальнейшего урезания."))
         }
         if f.isEmpty || f["mode"] == nil {
             hs.append(Hypothesis(
+                kind: "marker",
                 title: "Маркер неполный (старая сборка или kill вне движка)",
                 score: 50,
                 evidence: ["stage=\(stage.prefix(80))"],
                 mechanism: "В маркере нет полей mode/engine: либо сборка старше подробного маркера, либо приложение убили вне qemu_init (jetsam, сворачивание, LiveContainer). Диагностика по такому маркеру честно ограничена."))
         }
-        // Learned prior: a signature this phone has crashed
-        // with before outranks textbook order. Boost is
-        // capped so evidence still dominates history.
-        let seen = LocalAI.patternCount(signature(stage))
-        if seen > 0 {
-            let boost = min(15, seen * 3)
-            for i in hs.indices {
-                hs[i].score = min(99, hs[i].score + boost)
-                hs[i].evidence.append("история: похожих вылетов \(seen)")
-            }
-        }
+        hs.append(Hypothesis(
+            kind: "other",
+            title: "Другая причина вне модели",
+            score: 25,
+            evidence: ["маркер не содержит сигнала смерти, PC и stderr QEMU"],
+            mechanism: "Модель видит только поля маркера. Jetsam, баг движка, образ, порт и устройство могут выглядеть одинаково."))
+        // History is reported separately in report(); adding
+        // the same boost to every hypothesis changed nothing
+        // except pretending the model had learned a cause.
         return hs.sorted { $0.score > $1.score }
     }
 
@@ -156,10 +187,14 @@ enum CrashDoctor {
         // Tunnel is irrelevant for TCI (no script to answer
         // brk): bucketing by it would fragment TCI outcomes
         // across VPN states and starve the forecast.
-        let tclass = mode == "tci" ? "any"
+        let safeMode = ["jit", "tci"].contains(mode) ? mode : "unknown"
+        let safeEngine = ["dual", "source", "extract", "gpu",
+                          "unknown"].contains(engine)
+            ? engine : "unknown"
+        let tclass = safeMode == "tci" ? "any"
             : (tunnel.hasPrefix("10.7.") ? "localdev"
                 : (tunnel == "none" ? "none" : "other"))
-        return "crash.\(mode).\(tclass).\(engine)"
+        return "crash.\(safeMode).\(tclass).\(safeEngine)"
     }
 
     /// Prior for the outcome forecast: TCI generates no
@@ -224,21 +259,42 @@ enum CrashDoctor {
     /// Call once per real crash recovery (VMController).
     /// Diagnose/report stay pure reads, so exporting a
     /// report never inflates the learned prior.
+    static func recordQemuInitFailure(stage: String) {
+        let f = parse(stage)
+        UserDefaults.standard.set(f["mode"] ?? "?",
+                                  forKey: "lastQemuCrashMode")
+        UserDefaults.standard.set(Date().timeIntervalSince1970,
+                                  forKey: "lastQemuCrashAt")
+        UserDefaults.standard.set(signature(stage),
+                                  forKey: "lastQemuCrashSignature")
+        if let app = f["app"] {
+            UserDefaults.standard.set(app,
+                                      forKey: "lastQemuCrashApp")
+        }
+        recordLaunchOutcome(stage: stage, success: false)
+    }
+
     static func recordCrash(stage: String) {
         let f = parse(stage)
-        if stage.hasPrefix("qemu_init") {
+        if stage.hasPrefix("qemu_init")
+            || stage.hasPrefix("pre_qemu_init") {
             UserDefaults.standard.set(f["mode"] ?? "?",
                                       forKey: "lastQemuCrashMode")
             UserDefaults.standard.set(Date().timeIntervalSince1970,
                                       forKey: "lastQemuCrashAt")
             UserDefaults.standard.set(signature(stage),
                                       forKey: "lastQemuCrashSignature")
+            if let app = f["app"] {
+                UserDefaults.standard.set(app,
+                                          forKey: "lastQemuCrashApp")
+            }
         }
         _ = LocalAI.recordPattern(signature(stage))
         // Only a qemu_init death is a launch outcome; a kill
         // while running (stage="running") must not poison
         // the launch forecast of a context it never tested.
-        if stage.hasPrefix("qemu_init") {
+        if stage.hasPrefix("qemu_init")
+            || stage.hasPrefix("pre_qemu_init") {
             recordLaunchOutcome(stage: stage, success: false)
         }
     }
@@ -263,15 +319,27 @@ enum CrashDoctor {
         else { return nil }
         let at = UserDefaults.standard.double(
             forKey: "lastQemuCrashAt")
-        if at > 0, now.timeIntervalSince1970 - at > 1800 {
+        let age = now.timeIntervalSince1970 - at
+        guard at > 0, age >= 0, age <= 1800 else { return nil }
+        let currentSignature = signature(
+            mode: "jit", tunnel: "10.7.0.2",
+            engine: JITManager.engineKind)
+        guard UserDefaults.standard.string(
+                forKey: "lastQemuCrashSignature")
+                == currentSignature else { return nil }
+        let info = Bundle.main.infoDictionary
+        let currentApp = "\(info?["CFBundleShortVersionString"] as? String ?? "?").\(info?["CFBundleVersion"] as? String ?? "?")"
+        if let crashApp = UserDefaults.standard.string(
+                forKey: "lastQemuCrashApp"),
+           crashApp != currentApp {
             return nil
         }
         let fc = launchForecast(mode: "jit", tunnel: "10.7.0.2",
                                 engine: JITManager.engineKind)
-        let seen = LocalAI.patternCount(
-            signature(mode: "jit", tunnel: "10.7.0.2",
-                      engine: JITManager.engineKind))
-        guard fc.probability < 0.5 || seen >= 2 else {
+        let seen = LocalAI.patternCount(currentSignature)
+        guard fc.probability < 0.5
+                || (JITManager.qemuInitCrashCount >= 2
+                    && seen >= 2) else {
             return nil
         }
         let pct = Int((fc.probability * 100).rounded())
@@ -283,16 +351,23 @@ enum CrashDoctor {
             + "проверь legacy.js, через 30 мин JIT попробуется снова"
     }
 
-    /// Softmax confidence over hypotheses: scores become
-    /// probabilities, so the report says how sure the model
-    /// is, not just an ordering.
-    static func confidences(_ hs: [Hypothesis]) -> [Int] {
+    /// Rank shares, not calibrated probabilities. An explicit
+    /// unknown-cause mass prevents one hypothesis becoming
+    /// a fake 100% certainty.
+    static func rankShares(_ hs: [Hypothesis]) -> [Int] {
         guard !hs.isEmpty else { return [] }
         let t = 18.0
         let m = Double(hs.map(\.score).max() ?? 0)
         let w = hs.map { exp((Double($0.score) - m) / t) }
-        let sum = w.reduce(0, +)
-        return w.map { Int(($0 / sum * 100).rounded()) }
+        let unknown = exp((25.0 - m) / t)
+        let sum = w.reduce(0, +) + unknown
+        return w.map {
+            min(95, Int(($0 / sum * 100).rounded()))
+        }
+    }
+
+    static func confidences(_ hs: [Hypothesis]) -> [Int] {
+        rankShares(hs)
     }
 
     /// Counterfactuals: minimal single changes that would
@@ -302,7 +377,7 @@ enum CrashDoctor {
         let f = parse(stage)
         var out: [String] = []
         if f["mode"] == "jit" {
-            out.append("forceTCI=true → интерпретатор, краш-класс JIT невозможен (медленно, но запуск)")
+            out.append("forceTCI=true → JIT/brk-класс исключён; TCI медленнее и свой краш не исключён")
             if !(f["tunnel"] ?? "").hasPrefix("10.7.") {
                 out.append("туннель 10.7.* (LocalDevVPN) вместо \(f["tunnel"] ?? "?") → гейт пропускает честно")
             }
@@ -318,7 +393,7 @@ enum CrashDoctor {
             out.append("RAM ≤768 МБ → меньше давление jetsam на старте")
         }
         if let tb = tbMB(f), tb >= 64 {
-            out.append("tb-size ≤32 МБ → вчетверо меньше страниц готовить отладчику")
+            out.append("tb-size ≤32 МБ → меньше страниц готовить отладчику")
         }
         if f["sound"] == "true" {
             out.append("звук выкл → одно устройство меньше в инициализации")
@@ -350,59 +425,71 @@ enum CrashDoctor {
         var r = SimResult(total: 0, blockedByGate: 0, safeTCI: 0,
                           okJIT: 0, crashReachable: 0,
                           vulnerabilities: [])
-        let engines = ["dual", "source", "extract"]
-        let tunnels = ["10.7.0.2", "other-utun", "none"]
+        let engines = ["dual", "source", "extract", "gpu",
+                       "unknown"]
+        let tunnels = ["10.7.0.2", "other-utun", "none",
+                       "unknown"]
         for engine in engines {
-            for traced in [true, false] {
-                for tunnel in tunnels {
-                    for forceTCI in [false, true] {
-                        r.total += 1
-                        // Mode selection (1.4.3): live JIT ->
-                        // jit, otherwise tci if the build has
-                        // it; extract is tci-only.
-                        let hasJIT = engine != "extract"
-                        let hasTCI = engine != "source"
-                        // Gate (fixed): only a 10.7.*
-                        // LocalDevVPN tunnel is ready JIT;
-                        // other-utun/none go to TCI.
-                        let liveJIT = hasJIT && traced
-                            && tunnel.hasPrefix("10.7.")
-                        let mode: String
-                        if forceTCI || !liveJIT {
-                            mode = hasTCI ? "tci" : "jit"
-                        } else {
-                            mode = "jit"
+            for iosMajor in [25, 26] {
+                for traced in [true, false] {
+                    for tunnel in tunnels {
+                        for forceTCI in [false, true] {
+                            for scriptAlive in [true, false] {
+                                for hasTCI in [true, false] {
+                                    r.total += 1
+                                    let hasJIT = ["dual", "source",
+                                                  "gpu"].contains(engine)
+                                    let liveJIT = hasJIT && traced
+                                        && tunnel.hasPrefix("10.7.")
+                                    let mode: String
+                                    if engine == "extract" {
+                                        mode = "tci"
+                                    } else if forceTCI || !liveJIT {
+                                        mode = hasTCI ? "tci" : "jit"
+                                    } else {
+                                        mode = "jit"
+                                    }
+                                    if mode == "tci" {
+                                        if engine == "extract" || hasTCI {
+                                            r.safeTCI += 1
+                                        } else {
+                                            r.blockedByGate += 1
+                                        }
+                                        continue
+                                    }
+                                    if iosMajor >= 26,
+                                       engine != "extract",
+                                       !traced
+                                        || !tunnel.hasPrefix("10.7.") {
+                                        r.blockedByGate += 1
+                                        continue
+                                    }
+                                    if iosMajor >= 26, !scriptAlive {
+                                        // Residual, invisible from
+                                        // process: counted honestly,
+                                        // not hidden as zero.
+                                        r.crashReachable += 1
+                                        continue
+                                    }
+                                    r.okJIT += 1
+                                }
+                            }
                         }
-                        if mode == "tci" {
-                            r.safeTCI += 1
-                            continue
-                        }
-                        // JIT mode reaches Engine final gate:
-                        // it re-checks debugger+tunnel and
-                        // refuses cleanly instead of crashing.
-                        if !traced
-                            || !tunnel.hasPrefix("10.7.") {
-                            // Final gate refuses: other-utun
-                            // is a foreign VPN, not ready JIT.
-                            r.blockedByGate += 1
-                            continue
-                        }
-                        r.okJIT += 1
                     }
                 }
             }
         }
-        // Script-death is not enumerable from inside the
-        // process (script name/liveness invisible): the one
-        // crash path simulation cannot close, only diagnose.
         r.vulnerabilities.append(
             "скрипт StikDebug умер/не тот при живых P_TRACED+10.7.*: первый краш не виден из процесса, повтор закрывает ИИ-предохранитель уходом в TCI")
+        r.vulnerabilities.append(
+            "TCI не гарантирует запуск: split-wx, dlopen identity, устройства, образ и jetsam остаются отдельными классами")
         return r
     }
 
     struct AdversarialResult {
         var monteCarlo: Int
         var monteCarloCrash: Int
+        var monteCarloCrashWorst: Int
         var fuzzCases: Int
         var fuzzViolations: [String]
         var findings: [String]
@@ -428,46 +515,45 @@ enum CrashDoctor {
             return rngState &* 0x2545F4914F6CDD1D
         }
         func coin(_ pct: Int) -> Bool { Int(next() % 100) < pct }
-        var crash = 0
         let trials = 10_000
-        // Stateful model of the CURRENT launch system, not
-        // independent coin flips: launches are a sequence on
-        // one phone. Mitigations modelled: JIT stability
-        // window + final gate catch tunnel swap / detach
-        // (8%/5% -> 1% residual race inside qemu_init),
-        // memory fit shrinks RAM/tb/sound to the jetsam
-        // budget (4% -> 1%), and the AI circuit breaker
-        // sends launches after 2 consecutive JIT brk crashes
-        // to TCI, so a dead script crashes at most once in
-        // a row instead of every launch (the 14% class).
-        var consecutiveJITCrashes = 0
-        for _ in 0..<trials {
-            let liveJIT = coin(50)
-            let scriptAlive = coin(85)
-            let tunnelSwap = coin(1)
-            let detachRace = coin(1)
-            let jetsam = coin(1)
-            let forceTCI = coin(20)
-            let breaker = consecutiveJITCrashes >= 1
-            if forceTCI || !liveJIT || breaker {
-                if jetsam { crash += 1 }
-                if !jetsam { consecutiveJITCrashes = 0 }
-                continue
+        // Scenario sensitivity, not measured risk. Script
+        // state is persistent for a setup, so run alive and
+        // dead scenarios separately instead of reflipping it
+        // every launch. Assumptions are printed in report.
+        func scenario(scriptAlive: Bool) -> Int {
+            var crash = 0
+            var consecutiveJITCrashes = 0
+            for _ in 0..<trials {
+                let liveJIT = coin(50)
+                let tunnelSwap = coin(1)
+                let detachRace = coin(1)
+                let jetsam = coin(1)
+                let forceTCI = coin(20)
+                let breaker = consecutiveJITCrashes >= 1
+                if forceTCI || !liveJIT || breaker {
+                    if jetsam { crash += 1 }
+                    if !jetsam { consecutiveJITCrashes = 0 }
+                    continue
+                }
+                if !scriptAlive || tunnelSwap || detachRace
+                    || jetsam {
+                    crash += 1
+                    consecutiveJITCrashes += 1
+                } else {
+                    consecutiveJITCrashes = 0
+                }
             }
-            if !scriptAlive || tunnelSwap || detachRace
-                || jetsam {
-                crash += 1
-                consecutiveJITCrashes += 1
-            } else {
-                consecutiveJITCrashes = 0
-            }
+            return crash
         }
+        let crash = scenario(scriptAlive: true)
+        let crashWorst = scenario(scriptAlive: false)
         // Marker fuzzing.
         var violations: [String] = []
         let seeds = [seedStage,
                      "qemu_init engine=dual mode=jit pTraced=true tunnel=10.7.0.2 accel=tcg,thread=single,tb-size=32 cores=2 ramMB=1536 attempt=1",
                      "qemu_init engine=dual mode=tci pTraced=false tunnel=none accel=tcg,thread=multi,tb-size=32,split-wx=off cores=3 ramMB=768 attempt=6",
-                     "", "garbage", "mode=", "mode=jit pTraced=maybe"]
+                     "", "garbage", "mode=", "mode=jit pTraced=maybe",
+                     "qemu_init engine=dual mode=jit accel=tcg,tb-size=9999999999999999 ramMB=999999999 availMB=1"]
         var fuzz = 0
         for seed in seeds {
             for _ in 0..<200 {
@@ -485,6 +571,10 @@ enum CrashDoctor {
                     }
                 }
                 let hs = diagnose(stage: String(chars))
+                let shares = rankShares(hs)
+                if shares.contains(where: { $0 < 0 || $0 > 95 }) {
+                    violations.append("rank share вне 0…95")
+                }
                 for (i, h) in hs.enumerated() {
                     if h.score < 0 || h.score > 99 {
                         violations.append("score вне 0…99: \(h.score)")
@@ -507,6 +597,7 @@ enum CrashDoctor {
         }
         return AdversarialResult(
             monteCarlo: trials, monteCarloCrash: crash,
+            monteCarloCrashWorst: crashWorst,
             fuzzCases: fuzz,
             fuzzViolations: Array(Set(violations)).sorted(),
             findings: findings)
@@ -532,12 +623,18 @@ enum CrashDoctor {
                 .joined(separator: " "))
         }
         lines.append("")
-        lines.append("Гипотезы по убыванию:")
-        let conf = confidences(hs)
+        let seen = LocalAI.patternCount(signature(stage))
+        lines.append("История подписи: \(seen) записанных вылетов (не различает гипотезы).")
+        lines.append("Гипотезы по убыванию (ранг, не вероятность):")
+        let conf = rankShares(hs)
         for (i, h) in hs.enumerated() {
-            lines.append("\(i + 1). [\(h.score)/100 · уверенность \(conf[i])%] \(h.title)")
+            lines.append("\(i + 1). [ранг \(h.score) · доля ранга \(conf[i])%] \(h.title)")
             lines.append("   Доказательства: "
                 + h.evidence.joined(separator: ", "))
+            if !h.evidenceAgainst.isEmpty {
+                lines.append("   Против: "
+                    + h.evidenceAgainst.joined(separator: ", "))
+            }
             lines.append("   Механизм: \(h.mechanism)")
         }
         if hs.isEmpty {
@@ -548,7 +645,7 @@ enum CrashDoctor {
         lines.append("· гейт чисто блокирует: \(sim.blockedByGate)")
         lines.append("· безопасный TCI без JIT: \(sim.safeTCI)")
         lines.append("· живой JIT: \(sim.okJIT)")
-        lines.append("· достижимых крашей через гейт: \(sim.crashReachable)")
+        lines.append("· остаточный краш-класс вне гейта (мёртвый скрипт): \(sim.crashReachable)")
         lines.append("Уязвимости путей вылета:")
         for v in sim.vulnerabilities { lines.append("· \(v)") }
         let cf = counterfactuals(stage: stage)
@@ -559,7 +656,7 @@ enum CrashDoctor {
         }
         let adv = adversarialHunt(seedStage: stage)
         lines.append("")
-        lines.append("Адверсарная охота: Monte Carlo \(adv.monteCarlo) враждебных запусков, краш-класс достижим в \(adv.monteCarloCrash) (\(adv.monteCarloCrash * 100 / max(1, adv.monteCarlo))%) — скрипт/гонки/jetsam вне гейта")
+        lines.append("Сценарная проверка (допущения, не измеренный риск): liveJIT=50%, forceTCI=20%, swap/detach/jetsam=1%; скрипт жив: \(adv.monteCarloCrash)/\(adv.monteCarlo), скрипт мёртв: \(adv.monteCarloCrashWorst)/\(adv.monteCarlo)")
         lines.append("Фаззинг маркера: \(adv.fuzzCases) мутаций, нарушений инвариантов: \(adv.fuzzViolations.count)")
         for v in adv.fuzzViolations { lines.append("· НАРУШЕНИЕ: \(v)") }
         for fnd in adv.findings { lines.append("· \(fnd)") }

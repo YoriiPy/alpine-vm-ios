@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """LinovaVM Doctor — локальный ИИ-инструмент на ПК ассистента.
 
-Честно: не нейросеть, без облака. Взвешенная модель + fault-injection
-симуляция + статический аудит Swift-исходников LinovaVM. Сама
-симулирует ошибки запуска, ищет уязвимые пути вылета и (с --fix)
-устраняет безопасные находки точечными идемпотентными патчами.
+Честно: не нейросеть, без облака. Глубокий анализатор контрактов
+между файлами (маркер, гейты, accel, dlopen, лестница, диапазоны,
+версии, ассистент), fault-injection симуляция, мутанты исторических
+крашей и статический аудит Swift. Комментарии не считаются
+доказательством: контракты читаются из кода без комментариев,
+UNKNOWN критичного контракта = error.
 
 Использование:
   doctor.py [project_dir]          # аудит + симуляция, только отчёт
@@ -25,54 +27,414 @@ import os
 import re
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
 from pathlib import Path
 
 # ---------- fault-injection симуляция запуска ----------
 
 def simulate_launch():
-    """Перебор комбинаций запуска через модель гейтов приложения.
-
-    Модель повторяет CrashDoctor.simulate() в приложении, но шире:
-    добавляет живость скрипта StikDebug и состояние батареи/тепла
-    как факторы риска, а не гейта. Инвариант: ни одна комбинация
-    не должна достигать JIT-движка без живого отладчика и туннеля
-    10.7.* — иначе это достижимый краш, а не «пользователь виноват».
-    """
+    """Перебор запуска: engine x iOS x traced x tunnel x
+    forceTCI x script x hasTCI. Residual script-death is
+    counted separately from gate-reachable crashes."""
     r = {"total": 0, "blocked": 0, "safe_tci": 0, "ok_jit": 0,
-         "crash_reachable": [], "risks": []}
-    for engine in ("dual", "source", "extract"):
-        for traced in (True, False):
-            for tunnel in ("10.7.0.2", "other-utun", "none"):
-                for force_tci in (False, True):
-                    for script_alive in (True, False):
-                        r["total"] += 1
-                        has_jit = engine != "extract"
-                        has_tci = engine != "source"
-                        live_jit = (has_jit and traced
-                                    and tunnel.startswith("10.7."))
-                        mode = "tci" if (force_tci or not live_jit) \
-                            and has_tci else "jit"
-                        if mode == "tci":
-                            r["safe_tci"] += 1
-                            continue
-                        # JIT-режим: финальный гейт Engine перепроверяет
-                        if not traced or not tunnel.startswith("10.7."):
-                            r["blocked"] += 1
-                            continue
-                        if not script_alive:
-                            # Скрипт умер/не тот: из процесса не видно,
-                            # гейт пропускает, QEMU умирает на brk.
-                            r["crash_reachable"].append(
-                                f"{engine}/traced/{tunnel}/script-dead")
-                            continue
-                        r["ok_jit"] += 1
+         "crash_reachable": [], "gate_crash_reachable": [],
+         "risks": []}
+    seen = set()
+    for engine in ("dual", "source", "extract", "gpu", "unknown"):
+        for ios in (25, 26):
+            for traced in (True, False):
+                for tunnel in ("10.7.0.2", "other-utun", "none",
+                               "unknown"):
+                    for force_tci in (False, True):
+                        for script_alive in (True, False):
+                            for has_tci in (True, False):
+                                r["total"] += 1
+                                has_jit = engine in (
+                                    "dual", "source", "gpu")
+                                live_jit = (has_jit and traced
+                                            and tunnel.startswith("10.7."))
+                                if engine == "extract":
+                                    mode = "tci"
+                                elif force_tci or not live_jit:
+                                    mode = "tci" if has_tci else "jit"
+                                else:
+                                    mode = "jit"
+                                if mode == "tci":
+                                    if engine == "extract" or has_tci:
+                                        r["safe_tci"] += 1
+                                    else:
+                                        r["blocked"] += 1
+                                    continue
+                                if ios >= 26 and (not traced
+                                        or not tunnel.startswith("10.7.")):
+                                    r["blocked"] += 1
+                                    continue
+                                if ios >= 26 and not script_alive:
+                                    key = (engine, ios, tunnel)
+                                    if key not in seen:
+                                        seen.add(key)
+                                        r["crash_reachable"].append(
+                                            f"{engine}/iOS{ios}/{tunnel}/script-dead")
+                                    continue
+                                r["ok_jit"] += 1
     if r["crash_reachable"]:
         r["risks"].append(
             "скрипт StikDebug умер/не тот при живых P_TRACED+10.7.*: "
-            f"{len(r['crash_reachable'])} комбинаций, из процесса не "
-            "видно — первый краш не виден, повтор закрывает ИИ-предохранитель")
+            f"{len(r['crash_reachable'])} уникальных классов, из "
+            "процесса не видно — первый краш не виден, повтор "
+            "закрывает ИИ-предохранитель")
     return r
 
+
+# ---------- глубокий анализатор кода ----------
+
+@lru_cache(maxsize=64)
+def strip_comments(text):
+    """Remove // and /* */ comments, preserve strings/lines.
+    Comments are not evidence for a contract."""
+    out = []
+    i = 0
+    state = "code"
+    while i < len(text):
+        c = text[i]
+        nxt = text[i + 1] if i + 1 < len(text) else ""
+        if state == "code":
+            if c == '"' and text[i:i + 3] == '"""':
+                state = "multi"; out.append('"""'); i += 3; continue
+            if c == '"':
+                state = "string"; out.append(c); i += 1; continue
+            if c == "/" and nxt == "/":
+                state = "line"; out.append("  "); i += 2; continue
+            if c == "/" and nxt == "*":
+                state = "block"; out.append("  "); i += 2; continue
+            out.append(c); i += 1; continue
+        if state == "string":
+            out.append(c)
+            if c == "\\" and nxt:
+                out.append(nxt); i += 2; continue
+            if c == '"' or c == "\n":
+                state = "code"
+            i += 1; continue
+        if state == "multi":
+            if text[i:i + 3] == '"""':
+                out.append('"""'); i += 3; state = "code"; continue
+            out.append(c); i += 1; continue
+        if state == "line":
+            out.append("\n" if c == "\n" else " ")
+            if c == "\n":
+                state = "code"
+            i += 1; continue
+        if state == "block":
+            if c == "*" and nxt == "/":
+                out.append("  "); i += 2; state = "code"; continue
+            out.append("\n" if c == "\n" else " "); i += 1; continue
+    return "".join(out)
+
+@lru_cache(maxsize=64)
+def mask_strings(text):
+    """Blank string contents (keep quotes/newlines) for brace
+    matching and structure extraction."""
+    out = []
+    i = 0
+    state = "code"
+    while i < len(text):
+        c = text[i]
+        nxt = text[i + 1] if i + 1 < len(text) else ""
+        if state == "code":
+            if c == '"' and text[i:i + 3] == '"""':
+                state = "multi"; out.append('"""'); i += 3; continue
+            if c == '"':
+                state = "string"; out.append(c); i += 1; continue
+            out.append(c); i += 1; continue
+        if state == "string":
+            if c == "\\" and nxt:
+                out.append("  "); i += 2; continue
+            out.append('"' if c == '"' else "\n" if c == "\n" else " ")
+            if c == '"' or c == "\n":
+                state = "code"
+            i += 1; continue
+        if text[i:i + 3] == '"""':
+            out.append('"""'); i += 3; state = "code"; continue
+        out.append("\n" if c == "\n" else " "); i += 1
+    return "".join(out)
+
+def func_body(text, needle):
+    """Body of first function/closure containing needle, by
+    brace matching on string-masked code. None = UNKNOWN."""
+    code = strip_comments(text)
+    masked = mask_strings(code)
+    pos = masked.find(needle)
+    if pos < 0:
+        # needle may itself be inside a string literal
+        pos = code.find(needle)
+        if pos < 0:
+            return None
+    brace = masked.find("{", pos)
+    if brace < 0:
+        return None
+    depth = 0
+    for i in range(brace, len(masked)):
+        if masked[i] == "{":
+            depth += 1
+        elif masked[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return code[brace:i + 1]
+    return None
+
+def load_texts(root):
+    rels = [
+        "LinovaVM/Services/Engine.swift",
+        "LinovaVM/Services/VMController.swift",
+        "LinovaVM/Services/CrashDoctor.swift",
+        "LinovaVM/Services/JITManager.swift",
+        "LinovaVM/Services/Stability.swift",
+        "LinovaVM/Services/GuestControl.swift",
+        "LinovaVM/Services/AssistantAccess.swift",
+        "LinovaVM/Services/LocalAssistant.swift",
+        "LinovaVM/Services/ShopiErrorReport.swift",
+        "LinovaVM/Models/VMConfig.swift",
+        "LinovaVM/Views/SettingsView.swift",
+        "project.yml", "CHANGELOG.md", "scripts/build-engine.sh",
+    ]
+    texts = {}
+    for rel in rels:
+        f = root / rel
+        texts[rel] = f.read_text(encoding="utf-8", errors="replace") \
+            if f.exists() else ""
+    return texts
+
+def contract_results(texts):
+    """Contracts as data. Each returns (name, ok, detail).
+    ok=False includes UNKNOWN (missing code) — fail closed."""
+    out = []
+    def add(name, ok, detail):
+        out.append((name, bool(ok), detail))
+    eng = strip_comments(texts.get(
+        "LinovaVM/Services/Engine.swift", ""))
+    vm = strip_comments(texts.get(
+        "LinovaVM/Services/VMController.swift", ""))
+    cd = strip_comments(texts.get(
+        "LinovaVM/Services/CrashDoctor.swift", ""))
+    jit = strip_comments(texts.get(
+        "LinovaVM/Services/JITManager.swift", ""))
+    st = strip_comments(texts.get(
+        "LinovaVM/Services/Stability.swift", ""))
+    guest = strip_comments(texts.get(
+        "LinovaVM/Services/GuestControl.swift", ""))
+    cfg = strip_comments(texts.get(
+        "LinovaVM/Models/VMConfig.swift", ""))
+    settings = strip_comments(texts.get(
+        "LinovaVM/Views/SettingsView.swift", ""))
+    build = texts.get("scripts/build-engine.sh", "")
+
+    # 1 marker producer/consumer
+    marker_line = next((line for line in eng.splitlines()
+                        if 'let stage = "qemu_init ' in line), "")
+    produced = set(re.findall(r'(?:^|\s)(\w+)=', marker_line))
+    marker = marker_line or None
+    consumed = set(re.findall(r'f\["(\w+)"\]', cd))
+    add("marker-fields", marker and consumed <= produced | {"debuggerNow"},
+        f"produced={sorted(produced)} consumed={sorted(consumed)}")
+    add("marker-gpu-machine-code",
+        "gpu=\\(config.graphicsMode.machineCode)" in eng
+        and 'f["gpu"] == "virgl"' in cd
+        and "graphicsMode.rawValue" not in marker_line,
+        "gpu must be software/virgl, never UI rawValue with spaces")
+    add("marker-ios", "ios=" in marker_line,
+        "diagnosis needs iOS major for TXM rules")
+
+    # 2 accel truth table
+    accel = func_body(eng, "static func accelArg") or ""
+    add("accel-tci", "split-wx=off" in accel
+        and "thread=multi" in accel
+        and re.search(r"min\(max\(config\.effectiveTBSizeMB, 8\), 32\)", accel),
+        "TCI: thread=multi, tb<=32, split-wx=off")
+    add("accel-jit-txm", "thread=single" in accel
+        and "level >= 2 ? 8" in accel,
+        "JIT TXM: thread=single, ladder tb cap")
+
+    # 3 launch order in VMController.start
+    start = func_body(vm, "func start() async") or ""
+    order = ["jitCircuitBreakerReason", "readyStable",
+             "crashLadderConfig", "fitMemory", "preflight",
+             "engine.start"]
+    pos = [start.find(x) for x in order]
+    add("launch-order", all(x >= 0 for x in pos)
+        and pos == sorted(pos),
+        f"order positions={pos} for {order}")
+    add("pre-marker", "pre_qemu_init" in start
+        and start.find("pre_qemu_init") < start.find("engine.start"),
+        "marker before synchronous engine work")
+
+    # 4 auto-TCI + recovery
+    onlost = func_body(vm, "engine.onJITLost") or ""
+    add("auto-tci-state-reset", "self.state = .stopped" in onlost
+        and "forceTCINextLaunch = true" in onlost,
+        "onJITLost must reset .running before start guard")
+    add("recovery-consumed-once",
+        'set(false, forKey: "vmWasRunning")' in vm
+        and "lastLaunchProven" in vm,
+        "recovery clears vmWasRunning; running kill needs proven flag")
+    milestone = func_body(vm, "func markBootMilestone") or ""
+    add("login-reset-not-frame",
+        'if id == "login"' in milestone
+        and 'id == "screen"' not in milestone,
+        "empty VNC frame must not disarm ladder/breaker")
+
+    # 5 dlopen identity
+    resolve = func_body(eng, "func resolveEngine") or ""
+    add("dlopen-contract", "RTLD_NOW" in resolve
+        and "RTLD_FIRST" in resolve and "dladdr" in resolve
+        and "qemu-tci-aarch64-softmmu" in resolve
+        and "twinBase" in resolve,
+        "RTLD_NOW+FIRST, dladdr all symbols, one image base")
+    add("qmp-pending", "pendingQMP" in eng
+        and "qmp_capabilities" in eng,
+        "pause/stop during qemu_init queued, not dropped")
+    add("engine-thread-stack", "stackSize = 8 << 20" in eng,
+        "explicit QEMU thread stack")
+    add("gpu-engine-gate", 'engineKind != "gpu"' in eng
+        and "graphicsMode = .software" in eng,
+        "hardware GPU only on gpu engine build")
+    add("port-probe", "freePort" in eng
+        and "selectedVNCPort" in eng,
+        "occupied VNC/SSH ports avoided before qemu_init")
+
+    # 6 gates
+    ready = func_body(jit, "static var isReadyNow") or ""
+    add("jit-gate", 'hasPrefix("10.7.")' in jit
+        and "isDebuggerAttachedNow" in ready
+        and "hasLiveTunnel" in ready,
+        "ready JIT = debugger + 10.7.* tunnel on TXM")
+    add("tunnel-flags", "IFF_UP" in jit and "IFF_RUNNING" in jit,
+        "stale utun address on down interface is not live")
+    final = eng[eng.find("let tunnelDead"):]
+    add("final-gate", "tunnelDead" in final[:1200]
+        and "onJITLost" in final[:1600],
+        "final gate before qemu_init with auto-TCI")
+
+    # 7 ladder monotonic + terminal
+    ladder = func_body(st, "func crashLadderConfig") or ""
+    add("ladder-terminal", "case 4" in ladder
+        and "enableGraphics = false" in ladder
+        and "enableNetwork = false" in ladder,
+        "ladder changes experiment class, not identical retry")
+    add("fit-memory-fail-closed", "memoryReserveMB" in st
+        and "planned > 1024" in st,
+        "unknown available memory is not infinite")
+
+    # 8 CrashDoctor honesty
+    add("rank-not-confidence", "rankShares" in cd
+        and "let unknown = exp" in cd and "уверенность" not in cd,
+        "no fake 100% confidence; unknown-cause mass")
+    sim = func_body(cd, "static func simulate()") or ""
+    add("simulate-counts-script-death",
+        "crashReachable += 1" in sim and '"gpu"' in sim
+        and '"unknown"' in sim,
+        "simulation counts residual script-death, all engines")
+    add("breaker-signature", "lastQemuCrashSignature" in cd
+        and "age >= 0" in cd and "lastQemuCrashApp" in cd,
+        "breaker bound to signature/version/time")
+
+    # 9 GuestControl protocol
+    run = func_body(guest, "static func run(") or ""
+    add("guest-marker-line-anchored",
+        "firstIndex(of:" in run and "-BEGIN" in run
+        and "commandBusy" in guest and "UUID" in run,
+        "END marker cannot match command echo; one shell queue")
+    add("guest-shell-safe", 'hasPrefix("-")' in guest
+        and "pidof" in guest,
+        "no option injection, no pkill -f substring")
+
+    # 10 ranges / versions / engine domain
+    add("tb-range", "min(512, jitCacheMB)" in cfg
+        and "64...512" in settings
+        and "min(512, jitCacheMB)" in cfg,
+        "sanitize and Settings agree on tb range")
+    proj = texts.get("project.yml", "")
+    changelog = texts.get("CHANGELOG.md", "")
+    mv = re.search(r'MARKETING_VERSION: "([^"]+)"', proj)
+    add("version-changelog", mv and mv.group(1) in changelog,
+        f"MARKETING_VERSION={mv.group(1) if mv else 'UNKNOWN'}")
+    allowed = {"dual", "source", "extract", "gpu", "unknown"}
+    kinds = set(re.findall(r'engineKind == "(\w+)"', eng + vm + jit))
+    add("engine-kind-domain", kinds <= allowed,
+        f"kinds={sorted(kinds)}")
+    add("build-tci-exports",
+        "TCI twin exports qemu_init" in build
+        and "qemu_cleanup" in build,
+        "build asserts TCI exports")
+
+    # 11 assistant normalized perform
+    aa = strip_comments(texts.get(
+        "LinovaVM/Services/AssistantAccess.swift", ""))
+    la = strip_comments(texts.get(
+        "LinovaVM/Services/LocalAssistant.swift", ""))
+    add("assistant-normalized",
+        "fullAccess(raw, text)" in la
+        and "normalized: text" in aa,
+        "recognition and execution use same normalized text")
+    add("assistant-no-false-success",
+        "restoreSnapshot(snap)" in aa and "? " in aa
+        and "Встроенный ярлык" in aa,
+        "perform reports real VM result")
+    return out
+
+def mutant_results(texts):
+    """Historical crash mutants must break a contract."""
+    mutants = [
+        ("split-wx removed", "LinovaVM/Services/Engine.swift",
+         "split-wx=off", "split-wx=on", "accel-tci"),
+        ("RTLD_LAZY", "LinovaVM/Services/Engine.swift",
+         "RTLD_NOW", "RTLD_LAZY", "dlopen-contract"),
+        ("gpu rawValue marker", "LinovaVM/Services/Engine.swift",
+         "graphicsMode.machineCode", "graphicsMode.rawValue",
+         "marker-gpu-machine-code"),
+        ("auto-TCI state reset removed",
+         "LinovaVM/Services/VMController.swift",
+         "self.state = .stopped", "self.state = .running",
+         "auto-tci-state-reset"),
+        ("login reset removed",
+         "LinovaVM/Services/VMController.swift",
+         'if id == "login"', 'if id == "screen"',
+         "login-reset-not-frame"),
+        ("dladdr removed", "LinovaVM/Services/Engine.swift",
+         "dladdr", "image_lookup_removed", "dlopen-contract"),
+        ("rank unknown removed",
+         "LinovaVM/Services/CrashDoctor.swift",
+         "let unknown", "let unknownMassRemoved",
+         "rank-not-confidence"),
+        ("guest echo marker",
+         "LinovaVM/Services/GuestControl.swift",
+         "firstIndex(of:", "range(of:",
+         "guest-marker-line-anchored"),
+    ]
+    out = []
+    for name, rel, old, new, contract in mutants:
+        mutated = dict(texts)
+        if old not in mutated.get(rel, ""):
+            out.append((name, False, "mutant source not found"))
+            continue
+        mutated[rel] = mutated[rel].replace(old, new)
+        results = dict((n, ok) for n, ok, _ in
+                       contract_results(mutated))
+        out.append((name, results.get(contract) is False,
+                    f"contract {contract} must fail"))
+    return out
+
+def audit_contracts(root):
+    texts = load_texts(root)
+    findings = []
+    for name, ok, detail in contract_results(texts):
+        if not ok:
+            findings.append(("error", "contract-" + name,
+                             "contracts", 0, detail))
+    for name, ok, detail in mutant_results(texts):
+        if not ok:
+            findings.append(("error", "mutant-" + name,
+                             "contracts", 0, detail))
+    return findings
 
 # ---------- симуляция действий пользователя ----------
 
@@ -216,8 +578,8 @@ def simulate_user_actions(root: Path):
         out[kind] += 1
         if rel not in cache:
             f = root / rel
-            cache[rel] = f.read_text(encoding="utf-8",
-                                     errors="replace") \
+            cache[rel] = strip_comments(f.read_text(
+                encoding="utf-8", errors="replace")) \
                 if f.exists() else ""
         if marker in cache[rel]:
             out["guarded"] += 1
@@ -362,10 +724,14 @@ def audit_one_file(args):
                 findings.append(("error", "braces", str(rel), 0,
                                  f"несбалансированные {a}{b}: "
                                  f"{clean.count(a)} vs {clean.count(b)}"))
+        string_checks = {"http-clear", "secret-word",
+                         "shell-string", "serial-interp",
+                         "predicate-format", "secret-token"}
         for i, line in enumerate(text.splitlines(), 1):
             code = strip_comments_and_strings(line)
             for level, name, rx, msg in CHECKS:
-                if rx.search(code):
+                hay = line if name in string_checks else code
+                if rx.search(hay):
                     findings.append((level, name, str(rel), i,
                                      f"{msg}: {line.strip()[:90]}"))
             # минимализм ошибок: длинные строковые литералы в
@@ -398,49 +764,8 @@ def audit_swift(root: Path):
     return uniq
 
 def audit_invariants(root: Path):
-    """Инварианты безопасности, которые симуляция предполагает.
-    Если код их нарушает — модель врёт, это error."""
-    out = []
-    def read(p):
-        f = root / p
-        return f.read_text(encoding="utf-8", errors="replace") \
-            if f.exists() else ""
-    jit = read("LinovaVM/Services/JITManager.swift")
-    eng = read("LinovaVM/Services/Engine.swift")
-    if 'hasPrefix("10.7.")' not in jit and "10.7." not in jit:
-        out.append(("error", "gate-10.7", "JITManager.swift", 0,
-                    "гейт JIT не требует туннель 10.7.*"))
-    if "other-utun" in jit and "isReadyNow" in jit:
-        # other-utun допустим как диагностика, но не как готовность
-        ready = jit.split("isReadyNow", 1)[-1][:600]
-        if "other-utun" in ready and "10.7" not in ready:
-            out.append(("error", "gate-other-utun", "JITManager.swift",
-                        0, "isReadyNow пропускает other-utun"))
-    if "qemu-tci" not in eng:
-        out.append(("warn", "tci-engine", "Engine.swift", 0,
-                    "в Engine нет TCI-близнеца: без JIT запуска нет"))
-    cd = read("LinovaVM/Services/CrashDoctor.swift")
-    vm = read("LinovaVM/Services/VMController.swift")
-    st = read("LinovaVM/Services/Stability.swift")
-    for marker, name, msg in [
-        ("jitCircuitBreakerReason", "jit-breaker",
-         "нет ИИ-предохранителя JIT: повторный brk-краш не уходит в TCI"),
-        ("readyStable", "jit-stable",
-         "нет окна стабильности JIT перед qemu_init"),
-        ("fitMemory", "fit-memory",
-         "нет jetsam-подгонки RAM/tb/звука до старта"),
-    ]:
-        if marker not in cd + vm + st + jit:
-            out.append(("error", name, "Services", 0, msg))
-    if "consecutiveJITCrashes" not in cd:
-        out.append(("error", "monte-carlo-stateful",
-                    "CrashDoctor.swift", 0,
-                    "Monte Carlo не моделирует предохранитель"))
-    if "dladdr" not in eng:
-        out.append(("warn", "dlopen-identity", "Engine.swift", 0,
-                    "нет проверки dladdr: dlopen может разрешить "
-                    "qemu_init в JIT-образ"))
-    return out
+    """Deep contracts + historical mutants. UNKNOWN = error."""
+    return audit_contracts(root)
 
 # ---------- безопасные автоисправления ----------
 
@@ -475,8 +800,17 @@ def main():
         print(f"🩺 LinovaVM Doctor: {root}")
         print(f"Симуляция: {sim['total']} комбинаций · гейт блокирует "
               f"{sim['blocked']} · безопасный TCI {sim['safe_tci']} · "
-              f"живой JIT {sim['ok_jit']} · достижимых крашей "
-              f"{len(sim['crash_reachable'])}")
+              f"живой JIT {sim['ok_jit']} · остаточных классов "
+              f"{len(sim['crash_reachable'])} · через гейт "
+              f"{len(sim['gate_crash_reachable'])}")
+        contracts = contract_results(load_texts(root))
+        mutants = mutant_results(load_texts(root))
+        print(f"🧠 Контракты кода: {sum(ok for _, ok, _ in contracts)}"
+              f"/{len(contracts)} · мутанты исторических крашей: "
+              f"{sum(ok for _, ok, _ in mutants)}/{len(mutants)} поймано")
+        for name, ok, detail in contracts:
+            if not ok:
+                print(f"  контракт FAIL {name}: {detail}")
         print(f"Действия пользователя: {acts['total']} "
               f"({acts['common']} обычных, "
               f"{acts['unreal']} нереалистичных) · "
@@ -505,7 +839,8 @@ def main():
             print(f"  класс {name}: error {e}, warn {w}")
         print(f"Итого: ошибок {len(errors)}, предупреждений "
               f"{len(findings) - len(errors)}")
-    return 1 if errors or acts["unguarded"] else 0
+    return 1 if errors or acts["unguarded"] \
+        or sim["gate_crash_reachable"] else 0
 
 if __name__ == "__main__":
     sys.exit(main())

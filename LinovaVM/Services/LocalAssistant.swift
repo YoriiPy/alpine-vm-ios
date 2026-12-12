@@ -45,7 +45,7 @@ enum LocalAssistant {
         /// 🔓 Full access (AssistantAccess): any setting, file,
         /// journal letter, guest command, snapshot, preset,
         /// shortcut or image pack, by chat command.
-        case fullAccess(String)
+        case fullAccess(String, String)
     }
 
     struct Reply: Equatable {
@@ -100,11 +100,11 @@ enum LocalAssistant {
         if AssistantAccess.isCommand(text) {
             if let title = AssistantAccess.dangerTitle(text) {
                 return Reply(text: "Выполню: \(title.lowercased()). Подтверди.",
-                             action: .fullAccess(raw),
+                             action: .fullAccess(raw, text),
                              needsConfirmation: true,
                              confirmationTitle: title)
             }
-            return Reply(text: "Делаю.", action: .fullAccess(raw))
+            return Reply(text: "Делаю.", action: .fullAccess(raw, text))
         }
 
         if contains(text, ["скопируй диагностик", "копировать диагностик",
@@ -315,8 +315,9 @@ enum LocalAssistant {
     }
 
     private static func requestedProfile(_ text: String) -> Profile? {
-        let wantsProfile = contains(text, ["профил", "поставь", "включи",
-                                           "выбери", "смени", "режим"])
+        let wantsProfile = contains(text, ["профил", "режим"])
+            || (contains(text, ["поставь", "выбери", "смени"])
+                && !contains(text, ["звук", "игра", "игру"]))
         guard wantsProfile else { return nil }
         if contains(text, ["максимальн", "скорость", "быстрый", "быстро"]) {
             return .speed

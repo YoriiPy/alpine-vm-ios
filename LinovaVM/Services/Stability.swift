@@ -46,8 +46,19 @@ enum Stability {
             defer { try? fh.close() }
             let size = (try? fh.seekToEnd()) ?? 0
             if size > 256 * 1024 {
+                // Rotate to the newest half instead of erasing
+                // all crash history (risk fell to zero at once).
+                let keepFrom = size - 128 * 1024
+                try? fh.seek(toOffset: keepFrom)
+                let tail = (try? fh.read(upToCount: 128 * 1024))
+                    ?? Data()
                 try? fh.truncate(atOffset: 0)
                 try? fh.seek(toOffset: 0)
+                if let nl = tail.firstIndex(of: 10) {
+                    try? fh.write(contentsOf:
+                        tail[tail.index(after: nl)...])
+                }
+                try? fh.seekToEnd()
             }
             try? fh.write(contentsOf: Data(line.utf8))
             try? fh.synchronize()
@@ -94,14 +105,15 @@ enum Stability {
             return "Диск повреждён."
         }
         let availableMB = Int(os_proc_available_memory() / 1024 / 1024)
-        // Reserve for QEMU overhead, VNC framebuffer/scratch,
-        // virtio-gpu, slirp and the audio ring: RAM+tb exactly
-        // equal to available used to pass and jetsam in
-        // qemu_main_loop. fitMemory already shrank the plan;
-        // this is the fail-closed backstop.
-        if availableMB > 0
-            && config.memoryMB + config.effectiveTBSizeMB + 192
-                > availableMB {
+        let reserve = memoryReserveMB(config)
+        let planned = config.memoryMB
+            + config.effectiveTBSizeMB + reserve
+        if availableMB > 0, planned > availableMB {
+            return "Мало памяти."
+        }
+        // Unknown budget is not infinite: only a conservative
+        // plan may proceed (LiveContainer limits are tighter).
+        if availableMB == 0, planned > 1024 {
             return "Мало памяти."
         }
         return nil
@@ -139,7 +151,7 @@ enum Stability {
         let availableMB = Int(
             os_proc_available_memory() / 1024 / 1024)
         let budget = availableMB > 0
-            ? max(384, availableMB - 192) : 960
+            ? max(320, availableMB - memoryReserveMB(c)) : 800
         let tbCap = 32 // TCI too, until proven on device
         let tb = min(c.effectiveTBSizeMB, tbCap)
         if c.jitCacheOverrideMB == nil || tb < c.effectiveTBSizeMB {
@@ -153,7 +165,7 @@ enum Stability {
                 : c.memoryMB > 384 ? 384 : 256
             shrunk = true
         }
-        if budget < 768, c.soundEnabled {
+        if budget < 900, c.soundEnabled {
             c.soundEnabled = false
             shrunk = true
         }
@@ -163,16 +175,35 @@ enum Stability {
             + (c.soundEnabled ? "" : ", звук выкл"))
     }
 
-    /// 🧠 LocalAI crash risk 0…100 from journal crash lines
-    /// with exponential decay (recent crashes weigh more).
+    static func memoryReserveMB(_ config: VMConfig) -> Int {
+        var reserve = 192
+        if config.graphicsMode == .hardwareExperimental {
+            reserve += 256
+        }
+        if config.enableGraphics {
+            let frameMB = max(1, config.displayWidth
+                * config.displayHeight * 4 / 1024 / 1024)
+            reserve += frameMB * 3
+        }
+        return reserve
+    }
+
+    /// 🧠 LocalAI crash risk 0…100 from structured recovery
+    /// events only. The flattened CrashDoctor report and the
+    /// word "crash" in ordinary journal lines are not events;
+    /// one recovery used to count two or three times.
     static func crashRisk() -> Int {
-        let dates = journalText().split(separator: "\n").compactMap {
-            line -> Date? in
-            guard line.contains("crash")
-                    || line.contains("engine error"),
-                  let stamp = line.split(separator: " ").first
-            else { return nil }
-            return isoFormatter.date(from: String(stamp))
+        var dates: [Date] = []
+        for line in journalText().split(separator: "\n") {
+            guard line.contains("recovered after crash/kill")
+                    || line.contains("qemu_init rc=")
+                        && !line.contains("qemu_init rc=0"),
+                  let stamp = line.split(separator: " ").first,
+                  let date = isoFormatter.date(from: String(stamp))
+            else { continue }
+            if let last = dates.last,
+               abs(date.timeIntervalSince(last)) < 2 { continue }
+            dates.append(date)
         }
         return LocalAI.crashRisk(crashDates: dates)
     }
@@ -183,7 +214,7 @@ enum Stability {
     /// if that exact config also died in qemu_init, every next
     /// launch repeated the same crash with nothing new tried.
     static func crashLadderLevel(crashCount: Int) -> Int {
-        min(3, max(0, crashCount))
+        min(4, max(0, crashCount))
     }
 
     /// Launch config for a ladder level. Each step only shrinks
@@ -204,6 +235,20 @@ enum Stability {
         var c = safeModeConfig(config)
         c.soundEnabled = false
         switch level {
+        case 4...:
+            // Terminal experiment, not another identical retry:
+            // no display/network/sound/USB, simplest CPU/RAM.
+            // Serial console still proves engine+kernel; if this
+            // dies, cause is engine/image/host, not a device.
+            c.jitCacheOverrideMB = 8
+            c.memoryMB = min(256, c.memoryMB)
+            c.sshForwarding = false
+            c.dynamicResolution = false
+            c.cpuModelOverride = "cortex-a72"
+            c.minimalDevices = true
+            c.enableGraphics = false
+            c.enableNetwork = false
+            return (c, "лестница восстановления, ступень 4/4: минимум без экрана и сети, cortex-a72, до 256 МБ")
         case 2:
             c.jitCacheOverrideMB = 8
             c.memoryMB = min(384, c.memoryMB)

@@ -74,17 +74,46 @@ enum AutoPilot {
     /// decision untouched — learning/exploration only ever
     /// operate inside the safe zone the governor allows,
     /// never above its ceiling.
-    static func decide(_ s: Signals) -> Decision {
+    private struct Applied {
+        var state: String
+        var tier: Tier
+        var fpsCap: Int
+        var resolutionDrop: Int
+        var at: Date
+        var engineMode: EngineMode
+    }
+    private static var lastApplied: Applied?
+    private static var lastExploreAt = Date.distantPast
+    private static var exploreCount = 0
+
+    static func noteApplied(tier: Tier, fpsCap: Int,
+                            resolutionDrop: Int,
+                            signals: Signals) {
+        lastApplied = Applied(state: stateKey(signals), tier: tier,
+                              fpsCap: fpsCap,
+                              resolutionDrop: resolutionDrop,
+                              at: Date(),
+                              engineMode: signals.engineMode)
+    }
+
+    static func decide(_ raw: Signals) -> Decision {
+        var s = raw
+        if !s.measuredFPS.isFinite { s.measuredFPS = 0 }
+        s.measuredFPS = min(240, max(0, s.measuredFPS))
+        if !s.battery.isFinite { s.battery = -1 }
+        if !s.idleSeconds.isFinite { s.idleSeconds = 0 }
+        s.thermalSeverity = min(3, max(0, s.thermalSeverity))
         var d = baseDecide(s)
         let state = stateKey(s)
         learnFromOutcome(s, state: state)
         let safeZone = s.thermalSeverity <= 1 && !s.lowPower
-            && (s.charging || s.battery < 0 || s.battery >= 0.35)
+            && (s.charging || s.battery >= 0.35)
             && d.tier != .eco
         // Trend forecast: FPS falling fast (fast EMA below
         // slow) → shed a resolution step BEFORE frames tank.
-        let fpsTrend = LocalAI.trend("autopilot.fps",
-                                     sample: s.measuredFPS)
+        let fpsKey = "autopilot.fps.\(s.engineMode.rawValue)"
+        let fpsTrend = s.measuredFPS >= 2 && s.idleSeconds <= 60
+            ? LocalAI.trend(fpsKey, sample: s.measuredFPS) : 0
         if safeZone, s.measuredFPS >= 8, fpsTrend < -6,
            d.resolutionDrop < 2 {
             d.resolutionDrop += 1
@@ -92,19 +121,18 @@ enum AutoPilot {
         }
         // Anomaly guard: FPS far below its own history is a
         // guest stall, not normal load — step down a tier.
-        let z = LocalAI.anomalyZ("autopilot.fps",
-                                 sample: s.measuredFPS)
+        let z = s.measuredFPS >= 2 && s.idleSeconds <= 60
+            ? LocalAI.anomalyZ(fpsKey, sample: s.measuredFPS) : 0
         if safeZone, z < -2.5, d.tier == .performance {
             d.tier = .balance
             d.reason += " · аномальный провал FPS"
         }
-        guard safeZone else {
-            remember(state: state, tier: d.tier)
-            return d
-        }
+        guard safeZone else { return d }
         // Learned preference: if history strongly favours a
         // different tier in this exact context, follow it.
-        let tiers: [Tier] = [.eco, .balance, .performance]
+        // Learned override stays in safe tiers; eco is a
+        // safety decision, not an exploration result.
+        let tiers: [Tier] = [.balance, .performance]
         let scores = tiers.map {
             LocalAI.ucbScore(state: state, action: $0.rawValue)
         }
@@ -112,15 +140,22 @@ enum AutoPilot {
         let visits = tiers.reduce(0) {
             $0 + LocalAI.visits(state: state, action: $1.rawValue)
         }
-        if visits >= 20, tiers[best] != d.tier,
+        let minVisits = tiers.map {
+            LocalAI.visits(state: state, action: $0.rawValue)
+        }.min() ?? 0
+        if visits >= 20, minVisits >= 5, tiers[best] != d.tier,
            scores[best] > (scores[tiers.firstIndex(of: d.tier) ?? 1] + 0.25) {
             d.tier = tiers[best]
-            if d.tier == .eco {
-                d.fpsCap = min(d.fpsCap, 20)
-                d.resolutionDrop = max(d.resolutionDrop, 1)
+            if d.tier == .performance {
+                d.fpsCap = max(d.fpsCap,
+                               max(10, min(s.fpsCeiling, 60)))
+                d.resolutionDrop = 0
             }
             d.reason += " · история устройства за \(d.tier.rawValue)"
-        } else if LocalAI.shouldExplore(state: state) {
+        } else if Date().timeIntervalSince(lastExploreAt) > 60,
+                  exploreCount < 20,
+                  s.measuredFPS >= 8,
+                  LocalAI.shouldExplore(state: state) {
             // 🎲 Bounded unpredictability: softmax over UCB
             // scores of SAFE tiers only (balance/performance),
             // FPS jitter ±5 inside the ceiling, resolution
@@ -134,33 +169,26 @@ enum AutoPilot {
             let ceiling = max(5, min(s.fpsCeiling, 60))
             let jitter = [-5, 0, 0, 5][Int.random(in: 0..<4)]
             d.fpsCap = max(10, min(ceiling, d.fpsCap + jitter))
-            if Bool.random() { d.resolutionDrop = min(1, d.resolutionDrop + 1) }
+            lastExploreAt = Date()
+            exploreCount += 1
             d.reason += " · 🎲 исследование (безопасно)"
         }
-        remember(state: state, tier: d.tier)
         return d
     }
 
-    private static func remember(state: String, tier: Tier) {
-        UserDefaults.standard.set(state, forKey: "autopilot.lastState")
-        UserDefaults.standard.set(tier.rawValue,
-                                  forKey: "autopilot.lastTier")
-    }
-
-    /// Reward for the PREVIOUS decision, judged by what the
-    /// device looks like now: frames delivered vs ceiling,
-    /// minus heat and battery pressure. This is the learning
-    /// signal — the model finds out which tier actually
-    /// worked on this phone, in this context.
-    private static func learnFromOutcome(_ s: Signals, state: String) {
-        guard let lastState = UserDefaults.standard
-                .string(forKey: "autopilot.lastState"),
-              let lastTier = UserDefaults.standard
-                .string(forKey: "autopilot.lastTier")
-        else { return }
-        let ceiling = max(5, min(s.fpsCeiling, 60))
-        let delivered = s.measuredFPS >= 8
-            ? min(1.0, s.measuredFPS / Double(ceiling)) : 0.5
+    /// Reward only the action actually applied in this
+    /// process/session, once, shortly after application.
+    /// Persisted lastTier across sessions taught the model
+    /// from unrelated FPS/heat.
+    private static func learnFromOutcome(_ s: Signals,
+                                         state: String) {
+        guard let applied = lastApplied else { return }
+        lastApplied = nil
+        guard applied.engineMode == s.engineMode,
+              Date().timeIntervalSince(applied.at) < 30,
+              s.measuredFPS >= 8 else { return }
+        let ceiling = max(5, min(applied.fpsCap, 60))
+        let delivered = min(1.0, s.measuredFPS / Double(ceiling))
         var reward = delivered
         reward -= Double(s.thermalSeverity) * 0.18
         if s.lowPower { reward -= 0.25 }
@@ -168,7 +196,9 @@ enum AutoPilot {
             reward -= 0.3
         }
         if s.engineMode == .tci { reward -= 0.05 }
-        LocalAI.recordReward(state: lastState, action: lastTier,
+        reward -= Double(applied.resolutionDrop) * 0.05
+        LocalAI.recordReward(state: applied.state,
+                             action: applied.tier.rawValue,
                              reward: reward)
         _ = state
     }
@@ -228,7 +258,7 @@ enum AutoPilot {
                             reason: "гость не тянет \(ceiling) FPS: меньше пикселей, ядра гостю")
         }
         if headroom, s.thermalSeverity <= 1,
-           s.charging || s.battery < 0 || s.battery >= 0.35 {
+           s.charging || s.battery >= 0.35 {
             return Decision(tier: .performance, fpsCap: ceiling,
                             resolutionDrop: 0, loadScore: load,
                             reason: s.engineMode == .jit
@@ -298,16 +328,13 @@ enum AutoPilot {
             return (c, plan.reason
                 + " · 🤖 авто: баланс, ресурсы не поднимаю при низком прогнозе" + forecastNote)
         }
-        if thermal == .nominal, charging || battery < 0 || battery >= 0.5 {
-            // Cool + JIT + power: performance launch. Cap cores
-            // at host-2 so VNC/UI/IO keep their cores, RAM up
-            // to 1536 (preflight still guards jetsam).
-            let cores = max(c.effectiveCores, min(4, max(2, host - 2)))
-            c.cpuCores = max(c.cpuCores, cores)
+        if thermal == .nominal, charging || battery >= 0.5 {
+            // Never raise above the user's profile. iOS 26 JIT
+            // is thread=single, so extra vCPUs mostly add heat.
+            let cores = min(c.effectiveCores, max(1, host - 2))
             c.cpuOverride = cores
-            if c.memoryMB < 1024 { c.memoryMB = 1024 }
             return (c, plan.reason
-                + " · 🤖 авто: производительность (\(cores) ядра, \(c.memoryMB) МБ) — холодно, JIT, питание в норме" + forecastNote)
+                + " · 🤖 авто: производительность в пределах профиля (\(cores) ядра, \(c.memoryMB) МБ)" + forecastNote)
         }
         return (c, plan.reason + " · 🤖 авто: баланс при запуске" + forecastNote)
     }

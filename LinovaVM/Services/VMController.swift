@@ -64,11 +64,13 @@ final class VMController: ObservableObject {
     private var jitLostAutoRetried = false
 
     func startWithoutJIT() async {
+        jitLostAutoRetried = false
         forceTCINextLaunch = true
         await start()
     }
 
     func startWithJIT() async {
+        jitLostAutoRetried = false
         forceJITNextLaunch = true
         await start()
     }
@@ -80,6 +82,7 @@ final class VMController: ObservableObject {
     /// and debugger are back.
     @Published var jitPausedForTunnel = false
     private var jitMonitorTimer: Timer?
+    private var jitMonitorTick = 0
     private var manualPaused = false
     @Published var bootStartedAt: Date?
     @Published var config = VMConfig() {
@@ -258,8 +261,19 @@ final class VMController: ObservableObject {
                     return
                 }
                 self.jitLostAutoRetried = true
+                // The first start() has already set .running
+                // by the time this MainActor task can run.
+                // Without resetting state, start() guard
+                // silently discarded auto-TCI and UI hung in
+                // .running forever (audit P0).
+                for _ in 0..<100 where self.startInProgress {
+                    try? await Task.sleep(nanoseconds: 50_000_000)
+                }
+                self.engineFailed = false
+                self.state = .stopped
+                self.forceTCINextLaunch = true
                 self.append("[JIT отвалился перед стартом — сам запускаю без JIT (TCI).]\n")
-                await self.startWithoutJIT()
+                await self.start()
             }
         }
         engine.onAudioStatus = { [weak self] text in
@@ -272,12 +286,9 @@ final class VMController: ObservableObject {
             }
         }
         vnc.onFirstFrame = { [weak self] in
-            // Proven launch = first frame, not qemu_init rc=0:
-            // a jetsam between rc=0 and the frame must keep
-            // the crash ladder armed for the next launch.
-            UserDefaults.standard.set(0, forKey: "qemuInitCrashCount")
-            UserDefaults.standard.removeObject(
-                forKey: "lastQemuCrashMode")
+            // A frame can be QEMU's empty framebuffer before
+            // kernel boot. It does NOT prove the launch and
+            // must not disarm ladder/breaker; login does.
             Task { @MainActor in
                 self?.markBootMilestone("screen",
                     "Первый кадр экрана (VNC) получен")
@@ -287,11 +298,21 @@ final class VMController: ObservableObject {
         // exit. Still set at launch = app died while VM ran.
         if UserDefaults.standard.bool(forKey: "vmWasRunning") {
             let stage = UserDefaults.standard.string(forKey: "vmLaunchStage") ?? "неизвестная стадия"
+            // Consume recovery exactly once, before any report
+            // work: reopening without a launch must not replay
+            // the same crash forever.
+            UserDefaults.standard.set(false, forKey: "vmWasRunning")
+            UserDefaults.standard.synchronize()
             Stability.journal("recovered after crash/kill, stage=\(stage)")
             // Show the reason on screen, not only in console:
             // crash at qemu_init almost always = JIT/TXM gate
             // (no debugger or wrong script) on source engine.
-            if stage.hasPrefix("qemu_init") || stage == "running" {
+            let unprovenRunning = stage == "running"
+                && !UserDefaults.standard.bool(
+                    forKey: "lastLaunchProven")
+            if stage.hasPrefix("qemu_init")
+                || stage.hasPrefix("pre_qemu_init")
+                || unprovenRunning {
                 // Next start auto-shrinks the engine (tb 16 MB,
                 // 1 core, no sound) instead of repeating the
                 // exact crash; reset on first qemu_init success.
@@ -310,7 +331,13 @@ final class VMController: ObservableObject {
             // above; the detailed low-level analysis (ranked
             // hypotheses + fault-injection simulation) goes
             // to the journal and settings export.
-            CrashDoctor.recordCrash(stage: stage)
+            if stage == "running", unprovenRunning,
+               let full = UserDefaults.standard.string(
+                   forKey: "lastLaunchStage") {
+                CrashDoctor.recordCrash(stage: full)
+            } else {
+                CrashDoctor.recordCrash(stage: stage)
+            }
             let doctor = CrashDoctor.report(
                 stage: stage,
                 journalTail: Stability.journalText())
@@ -405,13 +432,23 @@ final class VMController: ObservableObject {
         refreshJITLive()
         jitMonitorTimer?.invalidate()
         jitMonitorTimer = Timer.scheduledTimer(
-            withTimeInterval: 2, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.refreshJITLive() }
+            withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.jitMonitorTick += 1
+                // 0.5 s only while a JIT guest can die on brk;
+                // otherwise the old 2 s cadence.
+                if (self.state == .running
+                    && self.engineMode == .jit)
+                    || self.jitMonitorTick % 4 == 0 {
+                    self.refreshJITLive()
+                }
+            }
         }
         // Tolerance lets the system coalesce wakeups with
         // other timers instead of waking the CPU exactly on
         // every deadline; 2 s JIT detection tolerates +0.5 s.
-        jitMonitorTimer?.tolerance = 0.5
+        jitMonitorTimer?.tolerance = 0.1
     }
 
     private func refreshJITLive() {
@@ -480,31 +517,40 @@ final class VMController: ObservableObject {
         await refreshImageState()
     }
 
-    func activateImagePack(_ pack: ImagePack) async {
+    @discardableResult
+    func activateImagePack(_ pack: ImagePack) async -> Bool {
         guard !imageBusy, !startInProgress else {
             imageStatus = "Дождись окончания загрузки образа"
-            return
+            return false
         }
         guard state == .stopped || state == .error else {
             imageStatus = "Сначала выключи Alpine"
-            return
+            return false
         }
         await store.setActivePack(pack.id)
         imageStatus = "Выбран образ \(pack.title)"
         await refreshImageState()
+        return activeImagePackID == pack.id
     }
 
-    func deleteImagePack(_ pack: ImagePack) async {
+    @discardableResult
+    func deleteImagePack(_ pack: ImagePack) async -> Bool {
         guard !imageBusy, !startInProgress else {
             imageStatus = "Дождись окончания загрузки образа"
-            return
+            return false
         }
         if pack.id == activeImagePackID {
             imageStatus = "Активный образ не удалить."
-            return
+            return false
         }
-        try? await store.deletePack(pack.id)
+        do {
+            try await store.deletePack(pack.id)
+        } catch {
+            imageStatus = "Не удалось удалить образ."
+            return false
+        }
         await refreshImageState()
+        return installedImageBytes[pack.id] == nil
     }
 
     func verifyActiveImage() async {
@@ -533,7 +579,11 @@ final class VMController: ObservableObject {
               // A snapshot/restore clone of the disk is still
               // running on diskQueue: booting QEMU on the same
               // file mid-copy corrupts the copy (or the disk).
-              !diskBusy else { return }
+              !diskBusy else {
+            forceTCINextLaunch = false
+            forceJITNextLaunch = false
+            return
+        }
         let continuingAfterJITWait = state == .waitingJIT
         jitWaitTimer?.invalidate()
         jitWaitTimer = nil
@@ -554,6 +604,16 @@ final class VMController: ObservableObject {
         // below, rechecked at that moment (a debugger that
         // detached during a long download must not crash us).
         bootStatus = "Проверка образа Alpine…"
+        if JITManager.qemuInitCrashCount >= 3,
+           await store.isImageReady {
+            do {
+                _ = try await store.verifyActivePack()
+            } catch {
+                append("[Образ не прошёл SHA-256 — скачаю заново.]\n")
+                Stability.journalNow("image sha mismatch after crashes; invalidating pack")
+                await store.invalidateActivePackFiles()
+            }
+        }
         if await !store.isImageReady {
             state = .downloading
             bootStatus = "Скачивание образа Alpine (первый запуск, ~35 МБ)…"
@@ -572,6 +632,8 @@ final class VMController: ObservableObject {
                 bootStatus = lastError
                 append("Ошибка загрузки: \(error.localizedDescription)\n")
                 state = .error
+                forceTCINextLaunch = false
+                forceJITNextLaunch = false
                 return
             }
         }
@@ -726,10 +788,8 @@ final class VMController: ObservableObject {
             if coolEnough, !lightProfile,
                !ProcessInfo.processInfo.isLowPowerModeEnabled,
                ProcessInfo.processInfo.processorCount >= 6 {
-                // effectiveCores is min(cpuCores, override, host):
-                // raising a 2-core profile needs both fields.
-                slow.cpuCores = max(slow.cpuCores, 3)
-                slow.cpuOverride = 3
+                // Never raise above the user's chosen profile.
+                slow.cpuOverride = min(slow.effectiveCores, 3)
             } else {
                 slow.cpuOverride = min(slow.effectiveCores, 2)
             }
@@ -754,7 +814,7 @@ final class VMController: ObservableObject {
         if ladderLevel > 0 {
             plan = Stability.crashLadderConfig(plan.config,
                                                level: ladderLevel)
-            append("[Лестница восстановления после вылета qemu_init: ступень \(ladderLevel)/3, звук выкл]\n")
+            append("[Лестница восстановления после вылета qemu_init: ступень \(ladderLevel)/4, звук выкл]\n")
         }
         append("[JIT/тепло: \(plan.reason)]\n")
         let fitted = Stability.fitMemory(plan.config, mode: mode)
@@ -774,32 +834,46 @@ final class VMController: ObservableObject {
             state = .error
             return
         }
+        // Marker BEFORE synchronous Engine.start work (dlopen,
+        // disk, audio): a crash there must be recoverable too.
+        UserDefaults.standard.set(
+            "pre_qemu_init engine=\(JITManager.engineKind) mode=\(mode.rawValue) attempt=\(JITManager.qemuInitCrashCount + 1)",
+            forKey: "vmLaunchStage")
+        UserDefaults.standard.set(mode.rawValue,
+                                  forKey: "lastLaunchMode")
+        UserDefaults.standard.set(false, forKey: "lastLaunchProven")
+        UserDefaults.standard.set(true, forKey: "vmWasRunning")
+        UserDefaults.standard.synchronize()
         do {
             try engine.start(config: plan.config, paths: paths,
                              mode: mode)
             markBootMilestone("engine", "Движок QEMU запущен")
-            UserDefaults.standard.set(true, forKey: "vmWasRunning")
             Stability.journal("guest started mode=\(mode.rawValue) profile=\(config.profile.rawValue) gpu=\(plan.config.graphicsMode.rawValue) safe=\(config.safeMode)")
             state = .running
             bootStatus = "Движок запущен, жду первый кадр экрана (VNC)…"
             startVNCWatchdog()
             usage.sessionStarted()
-            if config.enableGraphics {
+            if plan.config.enableGraphics {
                 applyGovernor()
-                vnc.connect(port: config.vncPort)
+                vnc.connect(port: engine.selectedVNCPort
+                            ?? config.vncPort)
             }
             // Starting already hot: ladder applies from boot,
             // not from the first thermal notification.
             applyThermalLadder()
             startIdleSaver()
             startDynamicResolution(plan: plan.config)
-            if config.enableNetwork, config.sshForwarding {
-                append("SSH: ssh gasan@localhost -p \(config.sshPort) (после первой установки)\n")
+            if plan.config.enableNetwork, plan.config.sshForwarding {
+                let ssh = engine.selectedSSHPort ?? config.sshPort
+                append("SSH: ssh gasan@localhost -p \(ssh) (после первой установки)\n")
                 if config.enableSharedFolder {
-                    append("Файлы в гость: scp -P \(config.sshPort) файл gasan@localhost:~/Inbox/\n")
+                    append("Файлы в гость: scp -P \(ssh) файл gasan@localhost:~/Inbox/\n")
                 }
             }
         } catch {
+            UserDefaults.standard.set(false, forKey: "vmWasRunning")
+            UserDefaults.standard.removeObject(forKey: "vmLaunchStage")
+            UserDefaults.standard.synchronize()
             lastError = "Ошибка запуска: \(error.localizedDescription)"
             bootStatus = lastError
             append("Ошибка запуска: \(error.localizedDescription)\n")
@@ -928,6 +1002,10 @@ final class VMController: ObservableObject {
     /// start path (JIT/TCI choice and all gates included).
     @discardableResult
     func restartVM() async -> Bool {
+        if engine.hasRun {
+            append("[Перезапуск Linux возможен только после перезапуска приложения: QEMU один раз на процесс.]\n")
+            return false
+        }
         if state == .stopped || state == .error
             || state == .waitingJIT {
             await start()
@@ -948,6 +1026,10 @@ final class VMController: ObservableObject {
     /// can be lost in the stop.
     @discardableResult
     func snapshotAndRestart() async -> Bool {
+        if engine.hasRun {
+            append("[Снапшот с перезапуском возможен только после перезапуска приложения.]\n")
+            return false
+        }
         guard state == .running, await stopAndWait() else {
             return false
         }
@@ -1084,6 +1166,19 @@ final class VMController: ObservableObject {
             autoFPSCap = decision.fpsCap
             applyGovernor()
         }
+        AutoPilot.noteApplied(tier: tier,
+                              fpsCap: decision.fpsCap,
+                              resolutionDrop: decision.resolutionDrop,
+                              signals: AutoPilot.Signals(
+                                measuredFPS: vnc.currentMeasuredFPS(),
+                                fpsCeiling: ceiling,
+                                thermalSeverity: severity,
+                                battery: Double(UIDevice.current.batteryLevel),
+                                charging: UIDevice.current.batteryState == .charging
+                                    || UIDevice.current.batteryState == .full,
+                                lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled,
+                                engineMode: engineMode,
+                                idleSeconds: Date().timeIntervalSince(lastInputAt)))
         // Resolution target from the model, applied through the
         // same streak/cooldown path as dynamic resolution. The
         // dynamic-resolution toggle stays an explicit user veto.
@@ -1724,14 +1819,15 @@ final class VMController: ObservableObject {
     /// COMBO "restore with safety net": restoring first clones the
     /// current disk into an auto-backup slot, so a wrong restore
     /// is itself undoable. Classic VM apps restore destructively.
-    func restoreSnapshot(_ snap: Snapshot) async {
+    @discardableResult
+    func restoreSnapshot(_ snap: Snapshot) async -> Bool {
         guard state == .stopped, !startInProgress, !diskBusy else {
             append("Откат — только при остановленной VM.\n")
-            return
+            return false
         }
         guard Self.isPlainFileName(snap.fileName) else {
             append("Имя файла снапшота повреждено, откат отменён.\n")
-            return
+            return false
         }
         diskBusy = true
         defer { diskBusy = false }
@@ -1739,7 +1835,7 @@ final class VMController: ObservableObject {
         let disk = await store.diskPath
         guard FileManager.default.fileExists(atPath: src.path) else {
             append("Файл снапшота «\(snap.name)» не найден.\n")
-            return
+            return false
         }
         // Integrity gate BEFORE anything destructive: exact size
         // (when recorded) + sampled CRC32C fingerprint. A
@@ -1753,11 +1849,11 @@ final class VMController: ObservableObject {
         }
         if snap.diskBytes > 0 && check.bytes != snap.diskBytes {
             append("Снапшот «\(snap.name)» повреждён: размер \(check.bytes) вместо \(snap.diskBytes). Откат отменён, текущий диск не тронут.\n")
-            return
+            return false
         }
         if let expected = snap.fingerprint, check.fp != expected {
             append("Снапшот «\(snap.name)» не прошёл проверку целостности (CRC). Откат отменён, текущий диск не тронут.\n")
-            return
+            return false
         }
         if FileManager.default.fileExists(atPath: disk.path) {
             let ok = await makeSnapshotLocked(
@@ -1765,7 +1861,7 @@ final class VMController: ObservableObject {
                 protecting: snap.id)
             guard ok else {
                 append("Откат отменён: не удалось сделать авто-бэкап.\n")
-                return
+                return false
             }
         }
         // Atomic swap: clone to a temp file beside the disk and
@@ -1791,9 +1887,10 @@ final class VMController: ObservableObject {
         }
         if let error {
             append("Ошибка отката: \(error). Текущий диск не тронут.\n")
-        } else {
-            append("Откачено к «\(snap.name)». Текущее состояние сохранено авто-бэкапом.\n")
+            return false
         }
+        append("Откачено к «\(snap.name)». Текущее состояние сохранено авто-бэкапом.\n")
+        return true
     }
 
     func toggleSnapshotLock(_ snap: Snapshot) {
@@ -1812,13 +1909,14 @@ final class VMController: ObservableObject {
         saveSnapshots()
     }
 
-    func deleteSnapshot(_ snap: Snapshot) async {
+    @discardableResult
+    func deleteSnapshot(_ snap: Snapshot) async -> Bool {
         // Check the live slot, not the caller's possibly stale copy.
         let locked = snapshots.first(where: { $0.id == snap.id })?.locked
             ?? snap.locked
         guard !locked else {
             append("Снапшот «\(snap.name)» заблокирован от удаления.\n")
-            return
+            return false
         }
         let folder = await store.snapshotsFolder
         var urls: [URL] = []
@@ -1838,6 +1936,7 @@ final class VMController: ObservableObject {
         }
         snapshots.removeAll { $0.id == snap.id }
         saveSnapshots()
+        return !snapshots.contains { $0.id == snap.id }
     }
 
     /// Keep only the newest N unlocked auto-backups (wide
@@ -1976,18 +2075,25 @@ final class VMController: ObservableObject {
         return !known.isDisjoint(with: obj.keys)
     }
 
-    func resetImage() async {
+    @discardableResult
+    func resetImage() async -> Bool {
         guard !imageBusy, !startInProgress else {
             append("Дождись окончания загрузки образа.\n")
-            return
+            return false
         }
         guard state == .stopped || state == .error else {
             append("Сначала выключи Alpine, потом удаляй образ.\n")
-            return
+            return false
         }
-        try? await store.deleteAll()
+        do {
+            try await store.deleteAll()
+        } catch {
+            append("Не удалось сбросить образ.\n")
+            return false
+        }
         consoleStore.clear()
         append("Образ и диск удалены. Следующий запуск скачает Alpine заново.\n")
+        return true
     }
 
     private func append(_ text: String) {
@@ -2011,10 +2117,15 @@ final class VMController: ObservableObject {
                 || state == .booting || state == .running,
               bootMilestoneTotal > 0,
               bootMilestones.insert(id).inserted else { return }
-        if id == "screen" || id == "login" {
+        if id == "login" {
             UserDefaults.standard.set(0, forKey: "qemuInitCrashCount")
             UserDefaults.standard.removeObject(
                 forKey: "lastQemuCrashMode")
+            UserDefaults.standard.removeObject(
+                forKey: "lastQemuCrashSignature")
+            UserDefaults.standard.set(true,
+                                      forKey: "lastLaunchProven")
+            jitLostAutoRetried = false
         }
         let done: Int = min(bootMilestones.count, bootMilestoneTotal)
         bootProgress = Double(done) / Double(bootMilestoneTotal)

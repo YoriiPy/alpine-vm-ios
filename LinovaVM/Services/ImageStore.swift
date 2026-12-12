@@ -284,6 +284,17 @@ actor ImageStore {
         }
     }
 
+    /// Delete only image files+manifest, never the guest disk.
+    func invalidateActivePackFiles() {
+        let dir = folder(for: activePack)
+        for file in Self.files {
+            try? fm.removeItem(
+                at: dir.appendingPathComponent(file.name))
+        }
+        try? fm.removeItem(at: dir.appendingPathComponent(
+            "image-manifest.json"))
+    }
+
     func deleteAll() throws {
         let dir = folder(for: activePack)
         var urls = Self.files.map { dir.appendingPathComponent($0.name) }

@@ -57,6 +57,11 @@ final class Engine {
     private var readThread: Thread?
     private(set) var running = false
     private(set) var hasRun = false
+    private(set) var selectedVNCPort: Int?
+    private(set) var selectedSSHPort: Int?
+    private let qmpLock = NSLock()
+    private var qmpReady = false
+    private var pendingQMP: [String] = []
 
     struct Paths {
         var kernel: URL
@@ -71,12 +76,21 @@ final class Engine {
 
     enum EngineError: LocalizedError {
         case alreadyRan
+        case alreadyRunning
+        case lowMemory
+        case badSocketPath
         case jitNotLive
         case tciLoadFailed(String)
         var errorDescription: String? {
             switch self {
             case .alreadyRan:
                 return "Перезапусти приложение."
+            case .alreadyRunning:
+                return "Linux уже запускается."
+            case .lowMemory:
+                return "Мало памяти."
+            case .badSocketPath:
+                return "Ошибка запуска."
             case .jitNotLive:
                 return "Нет JIT и нет TCI."
             case .tciLoadFailed(let why):
@@ -207,7 +221,7 @@ final class Engine {
         signal(SIGPIPE, SIG_IGN)
         var config = rawConfig
         config.sanitize()
-        guard !running else { return }
+        guard !running else { throw EngineError.alreadyRunning }
         guard !hasRun else { throw EngineError.alreadyRan }
         // Re-decide HERE, not only in the controller: snapshot/
         // preflight delays sit between the controller's choice
@@ -272,10 +286,47 @@ final class Engine {
                 }
             }
         }
+        if config.graphicsMode == .hardwareExperimental,
+           JITManager.engineKind != "gpu" {
+            // Minimal/dual engines reject virtio-gpu-gl inside
+            // qemu_init; never spend a crash learning that.
+            config.graphicsMode = .software
+            Stability.journalNow("hardware GPU disabled: engine is not gpu build")
+        }
+        if mode == .tci {
+            // Interpreter device set is the least proven path:
+            // sound is optional and must not kill first boot.
+            config.soundEnabled = false
+        }
         let fitted = Stability.fitMemory(config, mode: mode)
         config = fitted.config
         if let fitReason = fitted.reason {
             Stability.journalNow("engine \(fitReason)")
+        }
+        let availNowMB = Int(os_proc_available_memory() / 1024 / 1024)
+        let plannedMB = config.memoryMB + config.effectiveTBSizeMB
+            + Stability.memoryReserveMB(config)
+        if (availNowMB > 0 && plannedMB > availNowMB)
+            || (availNowMB == 0 && plannedMB > 1024) {
+            throw EngineError.lowMemory
+        }
+        guard paths.serialSocket.path.utf8.count < 100,
+              paths.qmpSocket.path.utf8.count < 100 else {
+            throw EngineError.badSocketPath
+        }
+        if config.enableGraphics {
+            guard let port = Self.freePort(
+                preferred: config.vncPort, range: 5900...5999)
+            else { throw EngineError.badSocketPath }
+            config.vncPort = port
+            selectedVNCPort = port
+        }
+        if config.enableNetwork, config.sshForwarding {
+            guard let port = Self.freePort(
+                preferred: config.sshPort, range: 2222...2321)
+            else { throw EngineError.badSocketPath }
+            config.sshPort = port
+            selectedSSHPort = port
         }
         if mode == .tci, JITManager.engineKind != "extract",
            !JITManager.hasTCIEngine {
@@ -331,6 +382,17 @@ final class Engine {
             ]
             var cEnv: [UnsafeMutablePointer<CChar>?] = env.map { strdup($0) }
             cEnv.append(nil)
+            if cArgs.dropLast().contains(where: { $0 == nil })
+                || cEnv.dropLast().contains(where: { $0 == nil }) {
+                cArgs.forEach { free($0) }
+                cEnv.forEach { free($0) }
+                self?.guestAudio.stop()
+                self?.running = false
+                self?.hasRun = false
+                self?.onError?("Мало памяти.")
+                self?.onExit?()
+                return
+            }
             // Persist launch stage BEFORE qemu_init: a crash
             // inside it (TXM/JIT brk without legacy.js) kills
             // the process, so the reason must already be on
@@ -338,8 +400,12 @@ final class Engine {
             let appVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
             let appBuild = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"
             let availMB = Int(os_proc_available_memory() / 1024 / 1024)
-            let stage = "qemu_init engine=\(JITManager.engineKind) mode=\(mode.rawValue) pTraced=\(JITManager.isDebuggerAttachedNow) csDebugged=\(JITManager.isDebuggerAttached) tunnel=\(JITManager.tunnelState) attempt=\(JITManager.qemuInitCrashCount + 1) liveContainer=\(JITManager.isLiveContainer) accel=\(Self.accelArg(config, mode: mode)) sound=\(config.soundEnabled) gpu=\(config.graphicsMode.rawValue) cores=\(config.effectiveCores) ramMB=\(config.memoryMB) ladder=\(Stability.crashLadderLevel(crashCount: JITManager.qemuInitCrashCount)) cpu=\(config.cpuModelOverride ?? "max") minimal=\(config.minimalDevices) availMB=\(availMB) app=\(appVer).\(appBuild)"
+            let ios = ProcessInfo.processInfo.operatingSystemVersion
+            let stage = "qemu_init engine=\(JITManager.engineKind) mode=\(mode.rawValue) pTraced=\(JITManager.isDebuggerAttachedNow) csDebugged=\(JITManager.isDebuggerAttached) tunnel=\(JITManager.tunnelState) attempt=\(JITManager.qemuInitCrashCount + 1) liveContainer=\(JITManager.isLiveContainer) accel=\(Self.accelArg(config, mode: mode)) sound=\(config.soundEnabled) gpu=\(config.graphicsMode.machineCode) cores=\(config.effectiveCores) ramMB=\(config.memoryMB) ladder=\(Stability.crashLadderLevel(crashCount: JITManager.qemuInitCrashCount)) cpu=\(config.cpuModelOverride ?? "max") minimal=\(config.minimalDevices) availMB=\(availMB) ios=\(ios.majorVersion).\(ios.minorVersion) app=\(appVer).\(appBuild)"
             UserDefaults.standard.set(stage, forKey: "vmLaunchStage")
+            UserDefaults.standard.set(stage, forKey: "lastLaunchStage")
+            UserDefaults.standard.set(mode.rawValue, forKey: "lastLaunchMode")
+            UserDefaults.standard.set(false, forKey: "lastLaunchProven")
             UserDefaults.standard.set(true, forKey: "vmWasRunning")
             // Flush now: UserDefaults writes are async, and a
             // crash in qemu_init would take the unsynced marker
@@ -428,6 +494,7 @@ final class Engine {
                 UserDefaults.standard.set(
                     JITManager.qemuInitCrashCount + 1,
                     forKey: "qemuInitCrashCount")
+                CrashDoctor.recordQemuInitFailure(stage: stage)
                 UserDefaults.standard.synchronize()
                 self?.onError?("QEMU не запустился (код \(rc)).")
             }
@@ -438,6 +505,7 @@ final class Engine {
             self?.onExit?()
         }
         t.name = "qemu-aarch64"
+        t.stackSize = 8 << 20
         // Sustained, not peak: userInitiated keeps vCPU work on
         // performance cores without competing with UI/VNC
         // (userInteractive) and cooking the phone into throttling.
@@ -449,6 +517,32 @@ final class Engine {
     /// Graceful ACPI powerdown via QMP; the guest shuts itself down.
     func stop() {
         qmpCommand("system_powerdown")
+    }
+
+    private static func freePort(preferred: Int,
+                                 range: ClosedRange<Int>) -> Int? {
+        func available(_ port: Int) -> Bool {
+            let fd = socket(AF_INET, SOCK_STREAM, 0)
+            guard fd >= 0 else { return false }
+            defer { close(fd) }
+            var addr = sockaddr_in()
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = in_port_t(UInt16(port)).bigEndian
+            addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+            return withUnsafePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self,
+                                     capacity: 1) {
+                    bind(fd, $0,
+                         socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            } == 0
+        }
+        if available(preferred) { return preferred }
+        for port in range where port != preferred {
+            if available(port) { return port }
+        }
+        return nil
     }
 
     /// Hard quit via QMP (no guest cooperation).
@@ -465,7 +559,12 @@ final class Engine {
     }
 
     func pause() { qmpCommand("stop") }
-    func resume() { qmpCommand("cont") }
+    func resume() {
+        qmpLock.lock()
+        pendingQMP.removeAll { $0.contains("\"stop\"") }
+        qmpLock.unlock()
+        qmpCommand("cont")
+    }
 
     /// COMBO #14: QMP cpu-throttle — vCPUs periodically sleep
     /// `percent` of each 10 ms cycle, cutting guest CPU (and
@@ -588,6 +687,12 @@ final class Engine {
         return max(1, config.effectiveCores)
     }
 
+    private static func qemuOptionPath(_ path: String) -> String {
+        // QEMU option lists split on commas; a comma in a
+        // container path must be doubled, not truncate options.
+        path.replacingOccurrences(of: ",", with: ",,")
+    }
+
     static func arguments(config rawConfig: VMConfig, paths: Paths,
                           mode: EngineMode = .jit) -> [String] {
         var config = rawConfig
@@ -678,15 +783,15 @@ final class Engine {
             // sparse disk file actually sparse on APFS.
             // iothread: block IO off the main loop thread.
             "-object", "iothread,id=io1",
-            "-drive", "file=\(paths.disk.path),format=raw,if=none,id=disk0,cache=writeback,discard=unmap,detect-zeroes=unmap,aio=threads",
+            "-drive", "file=\(qemuOptionPath(paths.disk.path)),format=raw,if=none,id=disk0,cache=writeback,discard=unmap,detect-zeroes=unmap,aio=threads",
             "-device", "virtio-blk-pci,drive=disk0,iothread=io1,num-queues=\(virtioQueues(config, mode: mode))",
-            "-drive", "file=\(paths.modloop.path),format=raw,if=none,id=modloop0,readonly=on,cache=unsafe,aio=threads",
+            "-drive", "file=\(qemuOptionPath(paths.modloop.path)),format=raw,if=none,id=modloop0,readonly=on,cache=unsafe,aio=threads",
             "-device", "virtio-blk-pci,drive=modloop0,iothread=io1,num-queues=\(virtioQueues(config, mode: mode))",
             // Modern virtio only: no legacy transport emulation.
             "-global", "virtio-pci.disable-legacy=on",
-            "-chardev", "socket,id=ser0,path=\(paths.serialSocket.path),server=on,wait=off",
+            "-chardev", "socket,id=ser0,path=\(qemuOptionPath(paths.serialSocket.path)),server=on,wait=off",
             "-serial", "chardev:ser0",
-            "-chardev", "socket,id=qmp0,path=\(paths.qmpSocket.path),server=on,wait=off",
+            "-chardev", "socket,id=qmp0,path=\(qemuOptionPath(paths.qmpSocket.path)),server=on,wait=off",
             "-mon", "chardev=qmp0,mode=control",
             "-rtc", "base=utc",
             "-nodefaults",
@@ -725,7 +830,7 @@ final class Engine {
             // (25-80 ms) absorbs the underrun jitter this
             // creates under TCG instead of a fixed big buffer.
             a += ["-audiodev",
-                  "wav,id=snd0,path=\(paths.audioFIFO.path),timer-period=4000,out.fixed-settings=on,out.frequency=48000,out.channels=2,out.format=s16,out.buffer-length=20000",
+                  "wav,id=snd0,path=\(qemuOptionPath(paths.audioFIFO.path)),timer-period=4000,out.fixed-settings=on,out.frequency=48000,out.channels=2,out.format=s16,out.buffer-length=20000",
                   "-device", "virtio-sound-pci,audiodev=snd0,streams=1"]
         }
         if config.enableGraphics {
@@ -768,7 +873,13 @@ final class Engine {
             return
         }
         qmpFD = fd
-        qmpSend("{\"execute\":\"qmp_capabilities\"}\n")
+        qmpSendNow("{\"execute\":\"qmp_capabilities\"}\n", fd: fd)
+        qmpLock.lock()
+        qmpReady = true
+        let pending = pendingQMP
+        pendingQMP.removeAll()
+        qmpLock.unlock()
+        for command in pending { qmpSendNow(command, fd: fd) }
         // Drain greeting/responses so the socket buffer never blocks QEMU.
         let t = Thread {
             var buf = [UInt8](repeating: 0, count: 4096)
@@ -787,8 +898,24 @@ final class Engine {
     }
 
     private func qmpSend(_ text: String) {
+        guard !text.isEmpty else { return }
+        qmpLock.lock()
+        let ready = qmpReady
         let fd = qmpFD
-        guard fd >= 0, !text.isEmpty else { return }
+        if !ready {
+            // Pause/stop during qemu_init used to vanish into
+            // qmpFD=-1. Queue intent; connectQMP flushes it
+            // after qmp_capabilities, in order.
+            if pendingQMP.count < 16 { pendingQMP.append(text) }
+            qmpLock.unlock()
+            return
+        }
+        qmpLock.unlock()
+        guard fd >= 0 else { return }
+        qmpSendNow(text, fd: fd)
+    }
+
+    private func qmpSendNow(_ text: String, fd: Int32) {
         let bytes = Array(text.utf8)
         // Same queue as serial: a wedged QEMU with a full QMP
         // socket buffer used to block write() on the main
