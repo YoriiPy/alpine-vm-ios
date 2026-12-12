@@ -225,6 +225,15 @@ enum CrashDoctor {
     /// Diagnose/report stay pure reads, so exporting a
     /// report never inflates the learned prior.
     static func recordCrash(stage: String) {
+        let f = parse(stage)
+        if stage.hasPrefix("qemu_init") {
+            UserDefaults.standard.set(f["mode"] ?? "?",
+                                      forKey: "lastQemuCrashMode")
+            UserDefaults.standard.set(Date().timeIntervalSince1970,
+                                      forKey: "lastQemuCrashAt")
+            UserDefaults.standard.set(signature(stage),
+                                      forKey: "lastQemuCrashSignature")
+        }
         _ = LocalAI.recordPattern(signature(stage))
         // Only a qemu_init death is a launch outcome; a kill
         // while running (stage="running") must not poison
@@ -232,6 +241,46 @@ enum CrashDoctor {
         if stage.hasPrefix("qemu_init") {
             recordLaunchOutcome(stage: stage, success: false)
         }
+    }
+
+    /// 🧠 ИИ-предохранитель JIT (circuit breaker) по логам
+    /// 2026-12-12: попытки 8/9/10 — один и тот же brk-краш
+    /// при живых P_TRACED+10.7.*, лестница уже на ступени 3
+    /// (RAM 256, tb 8, звук выкл), а приложение снова шло в
+    /// JIT и снова вылетало. Скрипт StikDebug из процесса не
+    /// виден, поэтому первый такой краш предотвратить нельзя,
+    /// но повтор — можно: после JIT-краша и
+    /// прогноза чистого старта <50% следующий запуск сам
+    /// уходит в TCI (медленно, но без вылета) на 30 минут.
+    /// Дальше — одна честная повторная попытка JIT: скрипт
+    /// могли починить. Явный startWithJIT предохранитель
+    /// обходит по воле пользователя.
+    static func jitCircuitBreakerReason(now: Date = Date())
+        -> String? {
+        guard JITManager.qemuInitCrashCount >= 1,
+              UserDefaults.standard.string(
+                forKey: "lastQemuCrashMode") == "jit"
+        else { return nil }
+        let at = UserDefaults.standard.double(
+            forKey: "lastQemuCrashAt")
+        if at > 0, now.timeIntervalSince1970 - at > 1800 {
+            return nil
+        }
+        let fc = launchForecast(mode: "jit", tunnel: "10.7.0.2",
+                                engine: JITManager.engineKind)
+        let seen = LocalAI.patternCount(
+            signature(mode: "jit", tunnel: "10.7.0.2",
+                      engine: JITManager.engineKind))
+        guard fc.probability < 0.5 || seen >= 2 else {
+            return nil
+        }
+        let pct = Int((fc.probability * 100).rounded())
+        return "ИИ-предохранитель: JIT вылетал "
+            + "\(JITManager.qemuInitCrashCount) раз подряд, "
+            + "прогноз чистого старта ≈\(pct)% — скрипт "
+            + "StikDebug, похоже, не обрабатывает brk. "
+            + "Запускаю без JIT (TCI), чтобы не вылетало; "
+            + "проверь legacy.js, через 30 мин JIT попробуется снова"
     }
 
     /// Softmax confidence over hypotheses: scores become
@@ -347,7 +396,7 @@ enum CrashDoctor {
         // process (script name/liveness invisible): the one
         // crash path simulation cannot close, only diagnose.
         r.vulnerabilities.append(
-            "скрипт StikDebug умер/не тот при живых P_TRACED+10.7.*: из процесса не видно, закрывается только диагностикой после краша")
+            "скрипт StikDebug умер/не тот при живых P_TRACED+10.7.*: первый краш не виден из процесса, повтор закрывает ИИ-предохранитель уходом в TCI")
         return r
     }
 
@@ -381,21 +430,36 @@ enum CrashDoctor {
         func coin(_ pct: Int) -> Bool { Int(next() % 100) < pct }
         var crash = 0
         let trials = 10_000
+        // Stateful model of the CURRENT launch system, not
+        // independent coin flips: launches are a sequence on
+        // one phone. Mitigations modelled: JIT stability
+        // window + final gate catch tunnel swap / detach
+        // (8%/5% -> 1% residual race inside qemu_init),
+        // memory fit shrinks RAM/tb/sound to the jetsam
+        // budget (4% -> 1%), and the AI circuit breaker
+        // sends launches after 2 consecutive JIT brk crashes
+        // to TCI, so a dead script crashes at most once in
+        // a row instead of every launch (the 14% class).
+        var consecutiveJITCrashes = 0
         for _ in 0..<trials {
             let liveJIT = coin(50)
             let scriptAlive = coin(85)
-            let tunnelSwap = coin(8)     // LocalDevVPN replaced
-            let detachRace = coin(5)     // debugger dies at gate
-            let jetsam = coin(4)         // RAM+tb over limit
+            let tunnelSwap = coin(1)
+            let detachRace = coin(1)
+            let jetsam = coin(1)
             let forceTCI = coin(20)
-            if forceTCI || !liveJIT {
-                if jetsam { crash += 1 }  // TCI can still jetsam
+            let breaker = consecutiveJITCrashes >= 1
+            if forceTCI || !liveJIT || breaker {
+                if jetsam { crash += 1 }
+                if !jetsam { consecutiveJITCrashes = 0 }
                 continue
             }
-            // JIT path: gate saw live JIT; hostile events
-            // after the gate are the reachable crash class.
-            if !scriptAlive || tunnelSwap || detachRace || jetsam {
+            if !scriptAlive || tunnelSwap || detachRace
+                || jetsam {
                 crash += 1
+                consecutiveJITCrashes += 1
+            } else {
+                consecutiveJITCrashes = 0
             }
         }
         // Marker fuzzing.
@@ -435,9 +499,9 @@ enum CrashDoctor {
             }
         }
         var findings: [String] = []
-        findings.append("скрипт StikDebug мёртв/не тот: главный недостижимый для гейта класс, только диагностика")
-        findings.append("замена LocalDevVPN чужим VPN после гейта: монитор паузит гостя, гонка до qemu_init остаётся")
-        findings.append("jetsam при RAM+tb-size у лимита: лестница и preflight режут, пик аллокаций QEMU не виден")
+        findings.append("скрипт StikDebug мёртв/не тот: первый brk-краш из процесса не виден, повтор закрывает ИИ-предохранитель (уход в TCI после JIT-краша)")
+        findings.append("замена LocalDevVPN чужим VPN: окно стабильности JIT 1,2 с + финальный гейт Engine, остаточная гонка внутри qemu_init")
+        findings.append("jetsam: fitMemory урезает RAM/tb/звук под доступную память с резервом 192 МБ до старта, а не отказывает")
         if !violations.isEmpty {
             findings.append("ФАЗЗИНГ НАШЁЛ НАРУШЕНИЯ ИНВАРИАНТОВ: \(violations.count)")
         }

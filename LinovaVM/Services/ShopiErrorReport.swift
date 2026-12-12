@@ -71,7 +71,7 @@ enum ShopiErrorReport {
 
         let hs = CrashDoctor.diagnose(stage: stage)
         let conf = CrashDoctor.confidences(hs)
-        lines.append("Ошибка: вылет в qemu_init.")
+        lines.append(stage.hasPrefix("qemu_init") ? "Ошибка: вылет в qemu_init." : "Ошибка: приложение завершилось.")
         lines.append("Маркер: \(stage)")
         lines.append("")
         lines.append("Главная причина по ИИ:")
@@ -131,7 +131,11 @@ enum ShopiErrorReport {
         stage: String, top: String) -> [String] {
         let f = CrashDoctor.parse(stage)
         var steps: [String] = []
-        steps.append("Сразу: включи «Всегда без JIT (TCI)» в настройках «Стабильность» — Linux запустится медленно, но без вылета и без VPN.")
+        if f["mode"] == "tci" {
+            steps.append("Сразу: проверь обновление LinovaVM; звук выключи, профиль полегче — TCI-краш чинится сборкой и лестницей.")
+        } else {
+            steps.append("Сразу: включи «Всегда без JIT (TCI)» в настройках «Стабильность» — Linux запустится медленно, но без вылета и без VPN. ИИ-предохранитель после JIT-краша сам уходит в TCI.")
+        }
         if f["mode"] == "jit" {
             steps.append("Для быстрого JIT: другой VPN выключи, LocalDevVPN включи (туннель 10.7.*).")
             steps.append("В LiveContainer: настройки LinovaVM → Launch with JIT, скрипт legacy.js, Use LiveContainer Bundle ID. Запуск — из LiveContainer, не вручную в StikDebug.")

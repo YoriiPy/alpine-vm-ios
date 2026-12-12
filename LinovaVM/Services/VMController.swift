@@ -59,9 +59,17 @@ final class VMController: ObservableObject {
     /// One-shot "Без JIT" button: force TCI for the next
     /// launch only, without flipping the persisted toggle.
     private var forceTCINextLaunch = false
+    /// Explicit user override of the AI JIT circuit breaker.
+    private var forceJITNextLaunch = false
+    private var jitLostAutoRetried = false
 
     func startWithoutJIT() async {
         forceTCINextLaunch = true
+        await start()
+    }
+
+    func startWithJIT() async {
+        forceJITNextLaunch = true
         await start()
     }
     @Published var tunnelLive = "none"
@@ -244,6 +252,16 @@ final class VMController: ObservableObject {
            let saved = try? JSONDecoder().decode([GuestShortcut].self, from: data) {
             guestShortcuts = saved.filter { $0.isValid }
         }
+        engine.onJITLost = { [weak self] in
+            Task { @MainActor in
+                guard let self, !self.jitLostAutoRetried else {
+                    return
+                }
+                self.jitLostAutoRetried = true
+                self.append("[JIT отвалился перед стартом — сам запускаю без JIT (TCI).]\n")
+                await self.startWithoutJIT()
+            }
+        }
         engine.onAudioStatus = { [weak self] text in
             Task { @MainActor in self?.append("[\(text)]\n") }
         }
@@ -254,6 +272,12 @@ final class VMController: ObservableObject {
             }
         }
         vnc.onFirstFrame = { [weak self] in
+            // Proven launch = first frame, not qemu_init rc=0:
+            // a jetsam between rc=0 and the frame must keep
+            // the crash ladder armed for the next launch.
+            UserDefaults.standard.set(0, forKey: "qemuInitCrashCount")
+            UserDefaults.standard.removeObject(
+                forKey: "lastQemuCrashMode")
             Task { @MainActor in
                 self?.markBootMilestone("screen",
                     "Первый кадр экрана (VNC) получен")
@@ -267,7 +291,7 @@ final class VMController: ObservableObject {
             // Show the reason on screen, not only in console:
             // crash at qemu_init almost always = JIT/TXM gate
             // (no debugger or wrong script) on source engine.
-            if stage.hasPrefix("qemu_init") {
+            if stage.hasPrefix("qemu_init") || stage == "running" {
                 // Next start auto-shrinks the engine (tb 16 MB,
                 // 1 core, no sound) instead of repeating the
                 // exact crash; reset on first qemu_init success.
@@ -625,9 +649,25 @@ final class VMController: ObservableObject {
         // engine (1.4.2 qemu_init crash). Live JIT now -> JIT
         // engine; anything else -> TCI, always. Engine.start
         // re-checks once more and downgrades/refuses itself.
-        let mode: EngineMode = (JITManager.isReadyNow && !forceTCI
+        var mode: EngineMode = (JITManager.isReadyNow && !forceTCI
             && JITManager.hasJITEngine) ? .jit : .tci
+        if mode == .jit, !forceJITNextLaunch,
+           JITManager.canRunWithoutJIT,
+           let breaker = CrashDoctor.jitCircuitBreakerReason() {
+            mode = .tci
+            append("[\(breaker)]\n")
+            Stability.journalNow("jit circuit breaker -> TCI")
+        }
+        if mode == .jit {
+            bootStatus = "Проверка стабильности JIT…"
+            if await !JITManager.readyStable() {
+                mode = .tci
+                append("[JIT нестабилен (туннель/отладчик мигают) — запуск без JIT, чтобы не вылетало.]\n")
+                Stability.journalNow("jit unstable -> TCI")
+            }
+        }
         forceTCINextLaunch = false
+        forceJITNextLaunch = false
         engineMode = mode
         state = .booting
         bootStatus = mode == .jit
@@ -697,7 +737,7 @@ final class VMController: ObservableObject {
             if slow.memoryMB >= 768 {
                 slow.memoryMB = 1024
             }
-            slow.jitCacheOverrideMB = 64
+            slow.jitCacheOverrideMB = min(slow.jitCacheOverrideMB ?? 64, 64)
             slow.graphicsMode = .software
             if slow.displayWidth > 854 {
                 slow.displayOverrideWidth = 854
@@ -720,6 +760,11 @@ final class VMController: ObservableObject {
             append("[Лестница восстановления после вылета qemu_init: ступень \(ladderLevel)/3, звук выкл]\n")
         }
         append("[JIT/тепло: \(plan.reason)]\n")
+        let fitted = Stability.fitMemory(plan.config, mode: mode)
+        plan = (config: fitted.config, reason: plan.reason)
+        if let fitReason = fitted.reason {
+            append("[\(fitReason)]\n")
+        }
         // Preflight the *planned* config: checking the full
         // profile would block exactly the shrunken safe/thermal
         // launch that fits in the available memory.
@@ -1969,6 +2014,11 @@ final class VMController: ObservableObject {
                 || state == .booting || state == .running,
               bootMilestoneTotal > 0,
               bootMilestones.insert(id).inserted else { return }
+        if id == "screen" || id == "login" {
+            UserDefaults.standard.set(0, forKey: "qemuInitCrashCount")
+            UserDefaults.standard.removeObject(
+                forKey: "lastQemuCrashMode")
+        }
         let done: Int = min(bootMilestones.count, bootMilestoneTotal)
         bootProgress = Double(done) / Double(bootMilestoneTotal)
         bootStageText = "Этап \(done) из \(bootMilestoneTotal): \(title)"

@@ -25,14 +25,14 @@ enum JITManager {
     /// legacy StikDebug protocol (brk #0x69, legacy.js), not a
     /// plain MAP_JIT allocation, so a debugger-attached process
     /// counts as JIT-capable here; QEMU proves execution itself.
-    static let isDebuggerAttached: Bool = {
+    static var isDebuggerAttached: Bool {
         var flags: UInt32 = 0
         let CS_OPS_STATUS: UInt32 = 0
         let CS_DEBUGGED: UInt32 = 0x10000000
         let rc = csops(getpid(), CS_OPS_STATUS, &flags,
                        MemoryLayout<UInt32>.size)
         return rc == 0 && (flags & CS_DEBUGGED) != 0
-    }()
+    }
 
     /// Debugger attached RIGHT NOW (P_TRACED), the same gate QEMU
     /// checks when allocating the code cache. CS_DEBUGGED stays
@@ -260,6 +260,26 @@ enum JITManager {
         if engineKind == "extract" { return true }
         return hasJITEngine && isDebuggerAttachedNow
             && hasLiveTunnel
+    }
+
+    /// JIT must be STABLE, not just live at one instant:
+    /// sample debugger+tunnel for ~1.2 s before qemu_init.
+    /// A tunnel being swapped (LocalDevVPN -> foreign VPN)
+    /// or a debugger detaching during snapshot/preflight
+    /// delays flips one of the samples, and the launch then
+    /// downgrades to TCI cleanly instead of dying on the
+    /// legacy brk inside qemu_init. The Engine final gate
+    /// still re-checks at the last moment.
+    static func readyStable(samples: Int = 6,
+                            intervalMs: UInt64 = 200) async -> Bool {
+        for i in 0..<max(1, samples) {
+            if !isReadyNow { return false }
+            if i + 1 < samples {
+                try? await Task.sleep(
+                    nanoseconds: intervalMs * 1_000_000)
+            }
+        }
+        return isReadyNow
     }
 
     /// Can this build honestly run without JIT? Dual/extract

@@ -70,7 +70,7 @@ def simulate_launch():
         r["risks"].append(
             "скрипт StikDebug умер/не тот при живых P_TRACED+10.7.*: "
             f"{len(r['crash_reachable'])} комбинаций, из процесса не "
-            "видно — закрывается только диагностикой после краша")
+            "видно — первый краш не виден, повтор закрывает ИИ-предохранитель")
     return r
 
 
@@ -413,6 +413,23 @@ def audit_invariants(root: Path):
     if "qemu-tci" not in eng:
         out.append(("warn", "tci-engine", "Engine.swift", 0,
                     "в Engine нет TCI-близнеца: без JIT запуска нет"))
+    cd = read("LinovaVM/Services/CrashDoctor.swift")
+    vm = read("LinovaVM/Services/VMController.swift")
+    st = read("LinovaVM/Services/Stability.swift")
+    for marker, name, msg in [
+        ("jitCircuitBreakerReason", "jit-breaker",
+         "нет ИИ-предохранителя JIT: повторный brk-краш не уходит в TCI"),
+        ("readyStable", "jit-stable",
+         "нет окна стабильности JIT перед qemu_init"),
+        ("fitMemory", "fit-memory",
+         "нет jetsam-подгонки RAM/tb/звука до старта"),
+    ]:
+        if marker not in cd + vm + st + jit:
+            out.append(("error", name, "Services", 0, msg))
+    if "consecutiveJITCrashes" not in cd:
+        out.append(("error", "monte-carlo-stateful",
+                    "CrashDoctor.swift", 0,
+                    "Monte Carlo не моделирует предохранитель"))
     if "dladdr" not in eng:
         out.append(("warn", "dlopen-identity", "Engine.swift", 0,
                     "нет проверки dladdr: dlopen может разрешить "

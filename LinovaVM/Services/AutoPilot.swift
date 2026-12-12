@@ -294,6 +294,10 @@ enum AutoPilot {
             return (c, plan.reason
                 + " · 🤖 авто: TCI-план по нагрузке устройства" + forecastNote)
         }
+        if fc.samples.rounded() >= 3, fc.probability < 0.5 {
+            return (c, plan.reason
+                + " · 🤖 авто: баланс, ресурсы не поднимаю при низком прогнозе" + forecastNote)
+        }
         if thermal == .nominal, charging || battery < 0 || battery >= 0.5 {
             // Cool + JIT + power: performance launch. Cap cores
             // at host-2 so VNC/UI/IO keep their cores, RAM up

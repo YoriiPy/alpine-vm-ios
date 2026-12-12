@@ -48,6 +48,7 @@ final class Engine {
     var onExit: (() -> Void)?
     var onError: ((String) -> Void)?
     var onAudioStatus: ((String) -> Void)?
+    var onJITLost: (() -> Void)?
     private let guestAudio = GuestAudio()
 
     private var thread: Thread?
@@ -195,11 +196,13 @@ final class Engine {
         // it refuses cleanly. The JIT engine is never entered
         // without a live debugger+tunnel on iOS 26/27.
         var mode = mode
+        var downgraded = false
         if mode == .jit, #available(iOS 26.0, *),
            JITManager.engineKind != "extract",
            !JITManager.isReadyNow {
             if JITManager.hasTCIEngine {
                 mode = .tci
+                downgraded = true
                 Stability.journalNow("engine downgraded JIT->TCI: JIT not live at start")
             } else {
                 throw EngineError.jitNotLive
@@ -222,11 +225,29 @@ final class Engine {
                 Stability.journalNow(
                     "tci crash ladder level \(level): sound off, shrunk plan")
             } else {
-                config.cpuOverride = min(config.effectiveCores, 2)
+                // Planned TCI keeps its 3-core plan; a JIT->TCI
+                // downgrade gets the full interpreter shape:
+                // sound off, display capped, 2 cores — the JIT
+                // plan must not ride into the interpreter.
+                config.cpuOverride = min(config.effectiveCores,
+                                         downgraded ? 2 : 3)
                 config.memoryMB = min(config.memoryMB, 1024)
-                config.jitCacheOverrideMB = 64
+                config.jitCacheOverrideMB = min(
+                    config.jitCacheOverrideMB ?? 64, 64)
                 config.graphicsMode = .software
+                if downgraded {
+                    config.soundEnabled = false
+                    if config.displayWidth > 854 {
+                        config.displayOverrideWidth = 854
+                        config.displayOverrideHeight = 480
+                    }
+                }
             }
+        }
+        let fitted = Stability.fitMemory(config, mode: mode)
+        config = fitted.config
+        if let fitReason = fitted.reason {
+            Stability.journalNow("engine \(fitReason)")
         }
         if mode == .tci, JITManager.engineKind != "extract",
            !JITManager.hasTCIEngine {
@@ -286,7 +307,10 @@ final class Engine {
             // inside it (TXM/JIT brk without legacy.js) kills
             // the process, so the reason must already be on
             // disk for the next launch to show it on screen.
-            let stage = "qemu_init engine=\(JITManager.engineKind) mode=\(mode.rawValue) pTraced=\(JITManager.isDebuggerAttachedNow) csDebugged=\(JITManager.isDebuggerAttached) tunnel=\(JITManager.tunnelState) attempt=\(JITManager.qemuInitCrashCount + 1) liveContainer=\(JITManager.isLiveContainer) accel=\(Self.accelArg(config, mode: mode)) sound=\(config.soundEnabled) gpu=\(config.graphicsMode.rawValue) cores=\(config.effectiveCores) ramMB=\(config.memoryMB) ladder=\(Stability.crashLadderLevel(crashCount: JITManager.qemuInitCrashCount)) cpu=\(config.cpuModelOverride ?? "max") minimal=\(config.minimalDevices)"
+            let appVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
+            let appBuild = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"
+            let availMB = Int(os_proc_available_memory() / 1024 / 1024)
+            let stage = "qemu_init engine=\(JITManager.engineKind) mode=\(mode.rawValue) pTraced=\(JITManager.isDebuggerAttachedNow) csDebugged=\(JITManager.isDebuggerAttached) tunnel=\(JITManager.tunnelState) attempt=\(JITManager.qemuInitCrashCount + 1) liveContainer=\(JITManager.isLiveContainer) accel=\(Self.accelArg(config, mode: mode)) sound=\(config.soundEnabled) gpu=\(config.graphicsMode.rawValue) cores=\(config.effectiveCores) ramMB=\(config.memoryMB) ladder=\(Stability.crashLadderLevel(crashCount: JITManager.qemuInitCrashCount)) cpu=\(config.cpuModelOverride ?? "max") minimal=\(config.minimalDevices) availMB=\(availMB) app=\(appVer).\(appBuild)"
             UserDefaults.standard.set(stage, forKey: "vmLaunchStage")
             UserDefaults.standard.set(true, forKey: "vmWasRunning")
             // Flush now: UserDefaults writes are async, and a
@@ -319,12 +343,20 @@ final class Engine {
                 UserDefaults.standard.synchronize()
                 Stability.journalNow("qemu_init blocked: debugger/tunnel gate")
                 self?.guestAudio.stop()
-                self?.onError?("JIT отвалился. Запуск ещё раз.")
                 cArgs.forEach { free($0) }
                 cEnv.forEach { free($0) }
                 self?.running = false
                 self?.hasRun = false
-                self?.onExit?()
+                // Auto-TCI instead of an error screen: the
+                // race class Monte Carlo counted as crash is
+                // now a slow launch. No onExit: controller
+                // restarts without JIT in the same process.
+                if JITManager.hasTCIEngine, let lost = self?.onJITLost {
+                    lost()
+                } else {
+                    self?.onError?("JIT отвалился. Запуск ещё раз.")
+                    self?.onExit?()
+                }
                 return
             }
             guard let fnInit = self?.fnInit,
@@ -354,8 +386,9 @@ final class Engine {
                 CrashDoctor.recordLaunchOutcome(stage: stage,
                                                 success: true)
                 UserDefaults.standard.set("running", forKey: "vmLaunchStage")
-                // Engine proven: leave auto safe mode.
-                UserDefaults.standard.set(0, forKey: "qemuInitCrashCount")
+                // Crash count resets on first VNC frame
+                // (VMController), not here: jetsam between
+                // rc=0 and the frame keeps the ladder armed.
                 UserDefaults.standard.synchronize()
             }
             if rc == 0 {
@@ -364,6 +397,10 @@ final class Engine {
                 fnMainLoop()
                 fnCleanup()
             } else {
+                UserDefaults.standard.set(
+                    JITManager.qemuInitCrashCount + 1,
+                    forKey: "qemuInitCrashCount")
+                UserDefaults.standard.synchronize()
                 self?.onError?("QEMU не запустился (код \(rc)).")
             }
             self?.guestAudio.stop()

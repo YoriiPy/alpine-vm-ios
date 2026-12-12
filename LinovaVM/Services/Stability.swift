@@ -94,7 +94,14 @@ enum Stability {
             return "Диск повреждён."
         }
         let availableMB = Int(os_proc_available_memory() / 1024 / 1024)
-        if availableMB > 0 && config.memoryMB + config.effectiveTBSizeMB > availableMB {
+        // Reserve for QEMU overhead, VNC framebuffer/scratch,
+        // virtio-gpu, slirp and the audio ring: RAM+tb exactly
+        // equal to available used to pass and jetsam in
+        // qemu_main_loop. fitMemory already shrank the plan;
+        // this is the fail-closed backstop.
+        if availableMB > 0
+            && config.memoryMB + config.effectiveTBSizeMB + 192
+                > availableMB {
             return "Мало памяти."
         }
         return nil
@@ -105,6 +112,7 @@ enum Stability {
     /// always boot to a terminal and be fixed from inside.
     static func safeModeConfig(_ config: VMConfig) -> VMConfig {
         var c = config
+        c.soundEnabled = false
         c.cpuCores = 1
         // Only shrink: a 256 MB / 640x360 setup must not grow
         // in the mode meant to boot on minimal resources.
@@ -117,6 +125,42 @@ enum Stability {
         c.cpuOverride = 1
         c.jitCacheOverrideMB = 32
         return c
+    }
+
+    /// Shrink a launch plan to the jetsam budget instead of
+    /// refusing to boot: RAM steps down, tb capped, sound
+    /// off when tight. Unknown available memory (0) caps the
+    /// plan at a conservative 768 MB rather than failing open
+    /// at 1024+64 (the attempt-11 TCI jetsam shape).
+    static func fitMemory(_ config: VMConfig, mode: EngineMode)
+        -> (config: VMConfig, reason: String?) {
+        var c = config
+        c.sanitize()
+        let availableMB = Int(
+            os_proc_available_memory() / 1024 / 1024)
+        let budget = availableMB > 0
+            ? max(384, availableMB - 192) : 960
+        let tbCap = mode == .tci ? 64 : 32
+        let tb = min(c.effectiveTBSizeMB, tbCap)
+        if c.jitCacheOverrideMB == nil || tb < c.effectiveTBSizeMB {
+            c.jitCacheOverrideMB = tb
+        }
+        var shrunk = false
+        while c.memoryMB + tb > budget, c.memoryMB > 256 {
+            c.memoryMB = c.memoryMB > 1024 ? 1024
+                : c.memoryMB > 768 ? 768
+                : c.memoryMB > 512 ? 512
+                : c.memoryMB > 384 ? 384 : 256
+            shrunk = true
+        }
+        if budget < 768, c.soundEnabled {
+            c.soundEnabled = false
+            shrunk = true
+        }
+        guard shrunk else { return (c, nil) }
+        return (c, "память подогнана под jetsam-бюджет: "
+            + "\(c.memoryMB) МБ RAM, tb \(tb) МБ"
+            + (c.soundEnabled ? "" : ", звук выкл"))
     }
 
     /// 🧠 LocalAI crash risk 0…100 from journal crash lines
