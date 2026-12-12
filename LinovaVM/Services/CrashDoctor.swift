@@ -136,82 +136,7 @@ enum CrashDoctor {
                 hs[i].evidence.append("история: похожих вылетов \(seen)")
             }
         }
-        // Learned prior: a signature this phone has crashed
-        // with before outranks textbook order. Boost is
-        // capped so evidence still dominates history.
-        let seen = LocalAI.patternCount(signature(stage))
-        if seen > 0 {
-            let boost = min(15, seen * 3)
-            for i in hs.indices {
-                hs[i].score = min(99, hs[i].score + boost)
-                hs[i].evidence.append("история: похожих вылетов \(seen)")
-            }
-        }
         return hs.sorted { $0.score > $1.score }
-    }
-
-    /// Crash signature for pattern memory: mode + tunnel
-    /// class + engine. Coarse buckets accumulate; exact
-    /// RAM/cores would fragment history into singletons.
-    static func signature(_ stage: String) -> String {
-        let f = parse(stage)
-        let tunnel = f["tunnel"] ?? "?"
-        let tclass = tunnel.hasPrefix("10.7.") ? "localdev"
-            : (tunnel == "none" ? "none" : "other")
-        return "crash.\(f["mode"] ?? "?").\(tclass).\(f["engine"] ?? "?")"
-    }
-
-    /// Call once per real crash recovery (VMController).
-    /// Diagnose/report stay pure reads, so exporting a
-    /// report never inflates the learned prior.
-    static func recordCrash(stage: String) {
-        _ = LocalAI.recordPattern(signature(stage))
-    }
-
-    /// Softmax confidence over hypotheses: scores become
-    /// probabilities, so the report says how sure the model
-    /// is, not just an ordering.
-    static func confidences(_ hs: [Hypothesis]) -> [Int] {
-        guard !hs.isEmpty else { return [] }
-        let t = 18.0
-        let m = Double(hs.map(\.score).max() ?? 0)
-        let w = hs.map { exp((Double($0.score) - m) / t) }
-        let sum = w.reduce(0, +)
-        return w.map { Int(($0 / sum * 100).rounded()) }
-    }
-
-    /// Counterfactuals: minimal single changes that would
-    /// have avoided this crash class, ranked by cost.
-    /// Turns diagnosis into the next experiment.
-    static func counterfactuals(stage: String) -> [String] {
-        let f = parse(stage)
-        var out: [String] = []
-        if f["mode"] == "jit" {
-            out.append("forceTCI=true → интерпретатор, краш-класс JIT невозможен (медленно, но запуск)")
-            if !(f["tunnel"] ?? "").hasPrefix("10.7.") {
-                out.append("туннель 10.7.* (LocalDevVPN) вместо \(f["tunnel"] ?? "?") → гейт пропускает честно")
-            }
-            if f["pTraced"] == "false" {
-                out.append("живой отладчик до qemu_init → страницы код-кэша подготовлены")
-            }
-            out.append("legacy.js вместо universal.js (или наоборот — движок двухпротокольный, важен живой скрипт)")
-        }
-        if f["mode"] == "tci" {
-            out.append("JIT-режим при живом отладчике+10.7.* → другой бинарник, TCI-близнец не участвует")
-        }
-        if (Int(f["ramMB"] ?? "") ?? 0) >= 1024 {
-            out.append("RAM ≤768 МБ → меньше давление jetsam на старте")
-        }
-        if let tb = tbMB(f), tb >= 64 {
-            out.append("tb-size ≤32 МБ → вчетверо меньше страниц готовить отладчику")
-        }
-        if f["sound"] == "true" {
-            out.append("звук выкл → одно устройство меньше в инициализации")
-        }
-        if f["gpu"] == "virgl" || f["gpu"] == "venus" {
-            out.append("программная графика → экспериментальный стек вне пути")
-        }
-        return out
     }
 
     /// Crash signature for pattern memory: mode + tunnel
@@ -446,103 +371,6 @@ enum CrashDoctor {
             findings: findings)
     }
 
-    struct AdversarialResult {
-        var monteCarlo: Int
-        var monteCarloCrash: Int
-        var fuzzCases: Int
-        var fuzzViolations: [String]
-        var findings: [String]
-    }
-
-    /// Adversarial hunt beyond the exhaustive gate model:
-    /// (1) Monte Carlo over hostile launch states — script
-    /// death, tunnel swap mid-launch, debugger detach race,
-    /// jetsam pressure — seeded by the crash marker, so each
-    /// crash gets its own unpredictable-but-reproducible
-    /// hunt; (2) marker fuzzing: mutated/truncated/garbage
-    /// markers must never break diagnose invariants
-    /// (scores bounded, sorted, evidence present).
-    static func adversarialHunt(seedStage: String) -> AdversarialResult {
-        var rngState: UInt64 = 0x9E3779B97F4A7C15
-        for b in seedStage.utf8 {
-            rngState = (rngState ^ UInt64(b)) &* 0x100000001B3
-        }
-        func next() -> UInt64 {  // xorshift64*, deterministic
-            rngState ^= rngState >> 12
-            rngState ^= rngState << 25
-            rngState ^= rngState >> 27
-            return rngState &* 0x2545F4914F6CDD1D
-        }
-        func coin(_ pct: Int) -> Bool { Int(next() % 100) < pct }
-        var crash = 0
-        let trials = 10_000
-        for _ in 0..<trials {
-            let liveJIT = coin(50)
-            let scriptAlive = coin(85)
-            let tunnelSwap = coin(8)     // LocalDevVPN replaced
-            let detachRace = coin(5)     // debugger dies at gate
-            let jetsam = coin(4)         // RAM+tb over limit
-            let forceTCI = coin(20)
-            if forceTCI || !liveJIT {
-                if jetsam { crash += 1 }  // TCI can still jetsam
-                continue
-            }
-            // JIT path: gate saw live JIT; hostile events
-            // after the gate are the reachable crash class.
-            if !scriptAlive || tunnelSwap || detachRace || jetsam {
-                crash += 1
-            }
-        }
-        // Marker fuzzing.
-        var violations: [String] = []
-        let seeds = [seedStage,
-                     "qemu_init engine=dual mode=jit pTraced=true tunnel=10.7.0.2 accel=tcg,thread=single,tb-size=32 cores=2 ramMB=1536 attempt=1",
-                     "qemu_init engine=dual mode=tci pTraced=false tunnel=none accel=tcg,thread=multi,tb-size=64 cores=3 ramMB=1024 attempt=6",
-                     "", "garbage", "mode=", "mode=jit pTraced=maybe"]
-        var fuzz = 0
-        for seed in seeds {
-            for _ in 0..<200 {
-                fuzz += 1
-                var chars = Array(seed)
-                if !chars.isEmpty {
-                    for _ in 0..<Int(next() % 6) {
-                        let i = Int(next() % UInt64(chars.count))
-                        chars[i] = Character(UnicodeScalar(
-                            UInt8(32 + next() % 95)))
-                    }
-                    if coin(30) {
-                        chars = Array(chars.prefix(
-                            Int(next() % UInt64(chars.count + 1))))
-                    }
-                }
-                let hs = diagnose(stage: String(chars))
-                for (i, h) in hs.enumerated() {
-                    if h.score < 0 || h.score > 99 {
-                        violations.append("score вне 0…99: \(h.score)")
-                    }
-                    if h.evidence.isEmpty {
-                        violations.append("гипотеза без доказательств")
-                    }
-                    if i > 0, hs[i - 1].score < h.score {
-                        violations.append("гипотезы не отсортированы")
-                    }
-                }
-            }
-        }
-        var findings: [String] = []
-        findings.append("скрипт StikDebug мёртв/не тот: главный недостижимый для гейта класс, только диагностика")
-        findings.append("замена LocalDevVPN чужим VPN после гейта: монитор паузит гостя, гонка до qemu_init остаётся")
-        findings.append("jetsam при RAM+tb-size у лимита: лестница и preflight режут, пик аллокаций QEMU не виден")
-        if !violations.isEmpty {
-            findings.append("ФАЗЗИНГ НАШЁЛ НАРУШЕНИЯ ИНВАРИАНТОВ: \(violations.count)")
-        }
-        return AdversarialResult(
-            monteCarlo: trials, monteCarloCrash: crash,
-            fuzzCases: fuzz,
-            fuzzViolations: Array(Set(violations)).sorted(),
-            findings: findings)
-    }
-
     /// Detailed low-level report for journal/export.
     /// Deliberately NOT shown on the error screen: the user
     /// gets one minimal line, the developer gets this.
@@ -581,18 +409,6 @@ enum CrashDoctor {
         lines.append("· достижимых крашей через гейт: \(sim.crashReachable)")
         lines.append("Уязвимости путей вылета:")
         for v in sim.vulnerabilities { lines.append("· \(v)") }
-        let cf = counterfactuals(stage: stage)
-        if !cf.isEmpty {
-            lines.append("")
-            lines.append("Контрфакты (что минимально изменить):")
-            for c in cf { lines.append("· \(c)") }
-        }
-        let adv = adversarialHunt(seedStage: stage)
-        lines.append("")
-        lines.append("Адверсарная охота: Monte Carlo \(adv.monteCarlo) враждебных запусков, краш-класс достижим в \(adv.monteCarloCrash) (\(adv.monteCarloCrash * 100 / max(1, adv.monteCarlo))%) — скрипт/гонки/jetsam вне гейта")
-        lines.append("Фаззинг маркера: \(adv.fuzzCases) мутаций, нарушений инвариантов: \(adv.fuzzViolations.count)")
-        for v in adv.fuzzViolations { lines.append("· НАРУШЕНИЕ: \(v)") }
-        for fnd in adv.findings { lines.append("· \(fnd)") }
         let cf = counterfactuals(stage: stage)
         if !cf.isEmpty {
             lines.append("")
