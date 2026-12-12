@@ -198,6 +198,8 @@ def load_texts(root):
         "project.yml", "CHANGELOG.md", "scripts/build-engine.sh",
         "scripts/ci-build-ipa.sh",
         "scripts/fetch-embedded-alpine.sh",
+        ".github/workflows/build-ipa.yml",
+        "codemagic.yaml",
         "LinovaVM/Services/ImageStore.swift",
         "LinovaVM/Services/GamepadMonitor.swift",
         "LinovaVM/Views/ContentView.swift",
@@ -382,6 +384,54 @@ def contract_results(texts):
         and "org.qemu.guest_agent.0" in eng
         and "werror=enospc" in eng and "ipv6=off" in eng,
         "balloon + QGA port + block enospc policy + slirp ipv6 off")
+    # 1.5.38 device crash: -global virtio-pci.disable-legacy
+    # is fatal on non-transitional/modern-only subclasses
+    # (virtio-net-pci-non-transitional has no such property).
+    # No -global at all in argv; every device/property that
+    # remains is a named, QEMU-10-valid one. CrashDoctor
+    # stderr rules must read stderr only: journal contains
+    # full argv (split-wx=on every launch) and invented a
+    # split-wx diagnosis over the real disable-legacy one.
+    args_body = func_body(strip_comments(eng),
+                          "static func arguments") or ""
+    add("qemu-argv-compat",
+        '"-global"' not in args_body
+        and "disable-legacy" not in args_body
+        and all(d in args_body for d in [
+            "virt,gic-version=3,highmem=off,secure=off,virtualization=off",
+            "max,sve=off,pmu=off", "iothread,id=io1",
+            "virtio-blk-pci", "num-queues=", "werror=enospc",
+            "virtio-rng-pci,max-bytes=1024,period=1000",
+            "virtio-balloon-pci,id=balloon0,deflate-on-oom=on,free-page-reporting=on",
+            "virtio-serial-pci", "virtserialport",
+            "org.qemu.guest_agent.0", "ipv6=off",
+            "virtio-net-pci,id=nic0,netdev=net0,mac=52:54:00:6c:69:6e,romfile=",
+            "virtio-sound-pci,audiodev=snd0,streams=1",
+            "virtio-gpu-pci,max_outputs=1",
+            "virtio-gpu-gl-pci,max_outputs=1,hostmem=512M",
+            "qemu-xhci", "usb-kbd", "usb-tablet",
+            "lossy=off,non-adaptive=on"])
+        and "stderrArgv" in cd
+        and "err.contains($0)" in cd
+        and "journalLow" not in cd,
+        "no -global disable-legacy (fatal on non-transitional); argv devices valid; stderr rules read stderr only, journal argv cannot invent split-wx")
+    add("argv-hardening-1.5.40",
+        'JITManager.engineKind == "extract"' in eng
+        and "min(config.effectiveTBSizeMB, 32)" in eng
+        and eng.count("mode != .tci") >= 2
+        and "qgaName" in eng and "lvqga.sock" not in eng
+        and "id=blk0" in eng and "id=blk1" in eng
+        and "mac=52:54:00:6c:69:6e" in eng
+        and "argv devices verified" in texts.get("scripts/ci-build-ipa.sh", ""),
+        "extract accel split-wx=off, tb cap, balloon/QGA not in TCI, instance QGA, stable MAC/blk ids, CI device checklist")
+    add("audit-1.5.40-gates",
+        "tunnelLastSeen" in texts.get("LinovaVM/Services/JITManager.swift", "")
+        and 'return "extract"' in texts.get("LinovaVM/Services/JITManager.swift", "")
+        and "wait-tunnel-fresh" in texts.get("LinovaVM/Services/LaunchDecider.swift", "")
+        and "could not open socket" in cd
+        and '"could not open",' not in cd
+        and "AI tester" in texts.get(".github/workflows/build-ipa.yml", ""),
+        "tunnel gap reset, stamp-only JIT, decider stable, stderr classify, AI tester in CI")
     add("compat-memory-observer-once",
         "guard memoryPressureSource == nil" in vm
         and "memoryPaused" in vm,
@@ -393,7 +443,7 @@ def contract_results(texts):
         "alpineChannel" in eng and "activePack.channel" in vm
         and "v3.21/main" not in eng and "v3.21/community" not in cfg,
         "apk repo channel matches active image pack")
-    add("compat-qga-unlink", "lvqga.sock" in eng
+    add("compat-qga-unlink", "g.sock" in eng and "qgaName" in eng
         and eng.count("removeItem") >= 3,
         "serial/QMP/QGA sockets unlinked before start")
     add("engine-thread-stack", "stackSize = 8 << 20" in eng,
@@ -527,6 +577,20 @@ def contract_results(texts):
         and "cp LinovaVM/Resources/embedded-vmlinuz-virt" in ci
         and "if fromNetwork" in vm,
         "trio in IPA, seed from guest bundle, no pause after seed")
+    # 13b packaging parity: every CI route (GitHub Actions,
+    # Codemagic, ci-build-ipa.sh for Bitrise/CircleCI) must
+    # copy trio+stamps explicitly (XcodeGen scan dropped the
+    # extensionless trio, CI #68), check the dual TCI twin,
+    # and recursively sign nested Mach-O before frameworks.
+    routes = [ci, texts.get(".github/workflows/build-ipa.yml", ""),
+              texts.get("codemagic.yaml", "")]
+    add("ci-packaging-parity",
+        all("cp LinovaVM/Resources/embedded-vmlinuz-virt" in r
+            and "engine-kind.txt" in r and "engine-build.txt" in r
+            and "qemu-tci-aarch64-softmmu.framework/qemu-tci" in r
+            and "Mach-O" in r and "codesign --verify" in r
+            for r in routes),
+        "all CI routes: trio+stamps cp, dual check, recursive sign")
     # 14 physical gamepad wave 1: discovery keys declared,
     # radial dead zone + trigger hysteresis, no axial 0.5.
     gm = strip_comments(texts.get(
@@ -727,10 +791,31 @@ def mutant_results(texts):
          "LinovaVM/Services/GamepadMonitor.swift",
          "pressedKeysym", "pressedForgotten",
          "gamepad-remap"),
+        ("global disable-legacy reintroduced",
+         "LinovaVM/Services/Engine.swift",
+         '"-chardev", "socket,id=ser0',
+         '"-global", "virtio-pci.disable-legacy=on", "-chardev", "socket,id=ser0',
+         "qemu-argv-compat"),
+        ("extract accel guard removed",
+         "LinovaVM/Services/Engine.swift",
+         'JITManager.engineKind == "extract"',
+         'JITManager.engineKind == "extractX"',
+         "argv-hardening-1.5.40"),
+        ("tunnel gap reset removed",
+         "LinovaVM/Services/JITManager.swift",
+         "tunnelLastSeen", "tunnelForgotten",
+         "audit-1.5.40-gates"),
+        ("decider stable removed",
+         "LinovaVM/Services/LaunchDecider.swift",
+         "wait-tunnel-fresh", "waitFreshGone",
+         "audit-1.5.40-gates"),
         ("ai survival plan removed",
          "LinovaVM/Services/LocalAssistant.swift",
          "survivalMode", "survivalRemoved",
          "ai-100-assistant-plans"),
+        ("gh recursive sign removed",
+         ".github/workflows/build-ipa.yml",
+         "Mach-O", "MachX", "ci-packaging-parity"),
     ]
     for name, rel, old, new, contract in mutants:
         mutated = dict(texts)

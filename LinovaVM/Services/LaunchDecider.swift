@@ -154,8 +154,13 @@ enum LaunchDecider {
                 "wait-jit-only-build")
         }
         let wantsJIT = i.jitReady && !i.forceTCI && i.hasJITEngine
-        if wantsJIT, !i.forceJIT, i.canRunWithoutJIT,
-           i.breakerTripped {
+        if wantsJIT, i.txm, !i.snapshot.stable {
+            return verdict(
+                .wait(reason: "Туннель свежий, жду стабилизацию.",
+                      manualOnly: false, countdown: 3),
+                "wait-tunnel-fresh")
+        }
+        if wantsJIT, !i.forceJIT, i.breakerTripped {
             return verdict(
                 .wait(reason: "Пауза: проверь legacy.js.",
                       manualOnly: true, countdown: 0),

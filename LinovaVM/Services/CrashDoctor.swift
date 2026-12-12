@@ -82,7 +82,8 @@ enum CrashDoctor {
         "invariant", "marker", "sequenceRepeat",
         "breakerToTCI", "patternRepeat",
         "stderrDevice", "stderrSocket", "stderrSplitwx",
-        "stderrOptionalDevice", "stderrMemory", "other",
+        "stderrOptionalDevice", "stderrMemory", "stderrArgv",
+        "other",
     ]
 
     /// Decay (deep-II topic 06): a verdict from an old
@@ -299,6 +300,13 @@ enum CrashDoctor {
                 "3. Нажми «Отправить Шопи» на экране ошибки: нужен stderr QEMU.",
                 "4. Проверь обновление LinovaVM.",
             ]
+        case "stderrArgv", "stderrDevice",
+             "stderrOptionalDevice":
+            steps += [
+                "1. Это несовместимость argv QEMU в самой LinovaVM, не legacy.js и не VPN: настройки запуска её не починят.",
+                "2. Проверь обновление LinovaVM — фикс должен убрать несовместимое свойство устройства.",
+                "3. Нажми «Отправить Шопи»: точная строка stderr называет устройство и свойство.",
+            ]
         case "memory", "stderrMemory":
             steps += [
                 "1. Закрой тяжёлые приложения и дай устройству остыть.",
@@ -447,7 +455,7 @@ enum CrashDoctor {
                 mechanism: "TCI не генерирует код; splitwx в форке по умолчанию выключен, но при split-wx=on интерпретатор умирает error_fatal в qemu_init. Явный split-wx=off в accel TCI — страховка; JIT наоборот требует split-wx=on для brk-протокола legacy.js (1.5.25). Остальные кандидаты: dlopen в JIT-образ (ловят dladdr+RTLD_NOW), флаги threaded TCI, устройства гостя."))
         }
         let avail = Int(f["availMB"] ?? "")
-        let planned = ram + (tb ?? 0) + 192
+        let planned = min(ram, 8192) + min(tb ?? 0, 1024) + 192
         if let avail, avail > 0, planned > avail {
             let pages = min(tb ?? 0, 4096) * 1024 / 16
             hs.append(Hypothesis(
@@ -536,23 +544,38 @@ enum CrashDoctor {
                 mechanism: "Режим, класс туннеля и движок совпадают в трёх и более вылетах: условия запуска воспроизводят смерть детерминированно. Менять надо условия (скрипт/туннель/профиль/обновление), а не повторять попытку.",
                 action: "Сделай шаги персонального гайда в чате («пошаговый гайд») и пришли отчёт, если паттерн повторится."))
         }
-        // Journal/stderr evidence (Grok guide): error_fatal
-        // text is the only witness that names the device,
-        // socket or split-wx path that actually died.
+        // Stderr evidence ONLY (Grok guide, corrected
+        // 1.5.39): error_fatal text is the only witness
+        // that names the device/property that died. The
+        // journal must NOT be searched here — it contains
+        // the full QEMU argv, so "split-wx=on",
+        // "virtio-balloon", "virtio-sound" etc. are
+        // present on EVERY launch and the old
+        // stderr-or-journal match invented a split-wx
+        // diagnosis (rank 88, top) for the 1.5.38 crash
+        // whose stderr actually named
+        // virtio-pci.disable-legacy. Journal keyword
+        // signals stay separate (journalSignals above).
         let err = stderr.lowercased()
-        let journalLow = journal.lowercased()
         func stderrRule(_ kind: String, _ title: String,
                         _ needles: [String], _ score: Int,
                         _ mechanism: String,
                         _ action: String) {
             guard let hit = needles.first(where: {
-                err.contains($0) || journalLow.contains($0)
+                err.contains($0)
             }) else { return }
             hs.append(Hypothesis(
                 kind: kind, title: title, score: score,
-                evidence: ["stderr/journal содержит «\(hit)»"],
+                evidence: ["stderr QEMU содержит «\(hit)»"],
                 mechanism: mechanism, action: action))
         }
+        stderrRule("stderrArgv",
+                   "stderr QEMU: несовместимое свойство устройства в argv",
+                   ["can't apply global",
+                    "disable-legacy=on: property",
+                    "property 'virtio-"], 96,
+                   "QEMU отказался применить свойство из argv и умер до гостя: -global virtio-pci.disable-legacy=on применяется ко всем подклассам virtio-pci, а modern-only/non-transitional устройства (virtio-net-pci-non-transitional и др.) свойства disable-legacy не имеют. Это баг argv LinovaVM, не legacy.js, не туннель и не split-wx: JIT-гейт честно пропустил, QEMU умер на создании устройств. Фикс — убрать global (устройства и так modern-only / договариваются о virtio 1.x), а не советы пользователю.",
+                   "Обнови LinovaVM; пришли отчёт со stderr, если повторяется.")
         stderrRule("stderrSplitwx",
                    "stderr QEMU называет split-wx путь",
                    ["split-wx", "splitwx", "jit split"], 88,
@@ -566,20 +589,23 @@ enum CrashDoctor {
                    "Пришли отчёт со stderr; попробуй безопасный режим.")
         stderrRule("stderrSocket",
                    "stderr QEMU: сокет/порт не открылся",
-                   ["could not open", "failed to bind",
-                    "address already in use", "unix socket"], 84,
+                   ["failed to bind", "address already in use",
+                    "unix socket", "could not open socket"], 84,
                    "Serial/QMP/QGA сокет или VNC/SSH порт не открылся до инициализации гостя. В LiveContainer пути длинные, порты могут быть заняты прошлым процессом.",
                    "Полностью закрой приложение и запусти снова; пришли отчёт, если повторяется.")
         stderrRule("stderrOptionalDevice",
                    "stderr QEMU: опциональное устройство (balloon/QGA/звук)",
-                   ["virtio-balloon", "guest_agent",
-                    "org.qemu.guest_agent", "virtio-sound"], 80,
+                   ["virtio-balloon-pci: failed",
+                    "guest_agent: failed",
+                    "virtio-sound-pci: failed"], 80,
                    "Умерло опциональное устройство, без которого Linux мог бы жить. Такие устройства включаются только после доказанной загрузки именно поэтому.",
                    "Безопасный режим или обновление LinovaVM; пришли отчёт со stderr.")
         stderrRule("stderrMemory",
                    "stderr QEMU: не хватило памяти при инициализации",
                    ["cannot allocate memory", "out of memory",
-                    "failed to allocate"], 86,
+                    "failed to allocate",
+                    "could not allocate dynamic translator buffer",
+                    "cannot set up guest memory", "mmap failed"], 86,
                    "Аллокация QEMU упала внутри qemu_init: RAM гостя + код-кэш + устройства рядом с лимитом jetsam LiveContainer.",
                    "Профиль полегче: меньше RAM и ядер, закрой тяжёлые приложения.")
         if f.isEmpty || f["mode"] == nil {
@@ -608,7 +634,10 @@ enum CrashDoctor {
         for i in hs.indices {
             let adj = feedback?[hs[i].kind]
                 ?? feedbackAdjustment(kind: hs[i].kind)
-            let bounded = min(12, max(-12, adj))
+            // Hard stderr/gate tiers: feedback ±5, never
+            // buries a fatal witness under a weak guess.
+            let cap = hs[i].score >= 88 ? 5 : 12
+            let bounded = min(cap, max(-cap, adj))
             if bounded != 0 {
                 hs[i].score = min(99, max(0, hs[i].score + bounded))
                 hs[i].evidence.append(
@@ -644,6 +673,8 @@ enum CrashDoctor {
             return "Режим выживания в чате и отчёт Шопи со stderr; режим не переключай."
         case "sequenceRepeat":
             return "Не повторяй тот же запуск: отчёт со stderr или режим выживания."
+        case "stderrArgv":
+            return "Обнови LinovaVM: несовместимость argv чинится в коде, не настройками."
         case "stderrDevice", "stderrOptionalDevice":
             return "Безопасный режим и отчёт со stderr QEMU."
         case "stderrSocket":
@@ -800,9 +831,26 @@ enum CrashDoctor {
              [], "", "error: jit split-wx not supported",
              "stderrSplitwx"),
             ("qemu_init engine=dual mode=tci accel=tcg,thread=single,tb-size=16,split-wx=off ios=27.2 app=1.5.35.65",
-             ["qemu_init engine=dual mode=jit pTraced=true tunnel=10.7.0.2"],
+             ["qemu_init engine=dual mode=jit pTraced=true tunnel=10.7.0.2",
+              "qemu_init engine=dual mode=tci accel=tcg,thread=single,tb-size=16,split-wx=off ios=27.2 app=1.5.35.65"],
              "jit circuit breaker: pause", "",
              "breakerToTCI"),
+            // Exact 1.5.38 device crash: journal argv
+            // contains split-wx=on (every launch), stderr
+            // names disable-legacy. Top must be argv,
+            // never the invented split-wx class.
+            ("qemu_init engine=dual mode=jit pTraced=true csDebugged=true tunnel=10.7.0.2 tunnelAge=15 accel=tcg,thread=single,tb-size=32,split-wx=on ios=27.2 app=1.5.38.71",
+             [],
+             "argv -accel tcg,thread=single,tb-size=32,split-wx=on -global virtio-pci.disable-legacy=on -device virtio-net-pci",
+             "qemu-system-aarch64: can't apply global virtio-pci.disable-legacy=on: Property 'virtio-net-pci-non-transitional.disable-legacy' not found",
+             "stderrArgv"),
+            // Journal argv alone is not stderr evidence:
+            // split-wx in argv + empty stderr = script
+            // hypothesis, not stderrSplitwx.
+            ("qemu_init engine=dual mode=jit pTraced=true tunnel=10.7.0.2 tunnelAge=30 accel=tcg,thread=single,tb-size=32,split-wx=on ios=27.2 app=1.5.39.72",
+             [],
+             "argv -accel tcg,thread=single,tb-size=32,split-wx=on -device virtio-balloon-pci -device virtio-sound-pci",
+             "", "script"),
             ("qemu_init engine=dual mode=jit pTraced=true tunnel=10.7.0.2 tunnelAge=30 ios=27.2 app=1.5.35.65",
              ["qemu_init engine=dual mode=jit pTraced=true tunnel=10.7.0.2",
               "qemu_init engine=dual mode=jit pTraced=true tunnel=10.7.0.2",

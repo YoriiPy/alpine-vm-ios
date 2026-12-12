@@ -142,7 +142,13 @@ VStack(spacing: 0) {
              ? vm.downloadProgress : vm.bootProgress) * 100)))
         switch vm.state {
         case .stopped: return "Готово к работе"
-        case .error: return "Ошибка"
+        case .error:
+            // Short human text instead of bare "Ошибка".
+            // Full detail stays in lastError / CrashDoctor report.
+            if !vm.lastError.isEmpty {
+                return "Ошибка · \(vm.lastError.prefix(48))"
+            }
+            return "Ошибка запуска"
         case .waitingJIT: return "Почти готово"
         case .downloading: return "Скачивание · \(pct)%"
         case .booting: return "Запуск Linux · \(pct)%"

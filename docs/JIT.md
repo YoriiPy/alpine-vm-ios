@@ -206,7 +206,7 @@ TCI из UTM SE (план Б), JIT там не включит никакой с�
 | `skew_tick=1` | bootargs | Тики таймера разнесены по vCPU, а не будят всех одновременно |
 | `audit=0` | bootargs | Нет audit-подсистемы и её пробуждений |
 | `init_on_alloc=0 init_on_free=0` | bootargs | Нет лишних проходов зануления памяти для трансляции (локальная однопользовательская VM) |
-| virtio-blk/net/gpu/rng | Engine | Паравиртуализация вместо эмуляции железа; legacy-транспорт выключен (`virtio-pci.disable-legacy=on`) |
+| virtio-blk/net/gpu/rng | Engine | Паравиртуализация вместо эмуляции железа; БЕЗ `-global virtio-pci.disable-legacy=on` — global применяется ко всем подклассам, а non-transitional/modern-only устройства свойства не имеют и QEMU умирает в qemu_init (1.5.38, stderr точный); устройства и так modern-only / virtio 1.x |
 | `iothread` + `num-queues` = ядра, `aio=threads` | Engine | Блочный IO вне main loop, очереди по vCPU, включая modloop |
 | `cache=writeback,discard=unmap,detect-zeroes=unmap` | Engine | Хост-кэш поглощает записи, flush честно проходит (не `unsafe`: скорость ценой потери данных при краше не берём), sparse-диск остаётся sparse |
 | `virtio-rng max-bytes=1024,period=1000` | Engine | Энтропия без постоянных пробуждений хоста |
