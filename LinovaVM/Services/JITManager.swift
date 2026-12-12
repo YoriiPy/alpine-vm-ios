@@ -91,8 +91,13 @@ enum JITManager {
         // Gap in observation (background/frozen app) breaks
         // continuity: same IP after a swap is a NEW tunnel,
         // age must restart or freshness gate is theatre.
+        // Threshold must exceed the slowest legitimate poll
+        // (2 s, see startJITMonitor): the old 1 s limit fired
+        // on every poll, age restarted from 0 each time and
+        // never reached the 2.5 s freshness gate.
         let gap = tunnelLastSeen > 0
-            && now &- tunnelLastSeen > 1_000_000_000
+            && now &- tunnelLastSeen
+                > LaunchConstants.tunnelObservationGapNs
         if id != tunnelIdentity || gap {
             tunnelIdentity = id
             tunnelSince = now

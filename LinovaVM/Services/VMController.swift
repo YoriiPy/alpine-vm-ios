@@ -800,7 +800,7 @@ final class VMController: ObservableObject {
             jitWaitCountdown = countdown
             bootStatus = reason
             if countdown > 0 {
-                append("Пауза 15 с после загрузки образа (\(JITManager.diagnosticText)).\n")
+                append("Пауза \(countdown) с: \(reason) (\(JITManager.diagnosticText)).\n")
                 Stability.journalNow("post-download pause \(JITManager.diagnosticText)")
             } else {
                 append("[Без JIT] \(JITManager.noJITExplanation)\n")
@@ -1040,7 +1040,7 @@ final class VMController: ObservableObject {
                     // debugger+tunnel are live now, TCI if not.
                     // No dead-tunnel qemu_init, no infinite wait.
                     self.append(JITManager.isReadyNow
-                        ? "Пауза 15 с окончена, JIT живой — запускаю с JIT.\n"
+                        ? "Пауза окончена, JIT живой — запускаю с JIT.\n"
                         : "Запуск без JIT.\n")
                     await self.start()
                     return

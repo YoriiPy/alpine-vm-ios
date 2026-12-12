@@ -497,6 +497,23 @@ def contract_results(texts):
         and "Path(__file__).resolve().parent.parent" in texts.get(
             "tests/doctor.py", ""),
         "watchdog waits live VNC attempt, handshake timeout/stage, NOSIGPIPE, short pills, doctor any-folder")
+    # 1.5.44 fixed-0f8a28f1.zip: tunnel age reset on every
+    # 2 s poll (gap threshold 1 s), freshness gate 2.5 s
+    # unreachable, JIT waited forever. Threshold now a
+    # LaunchConstants value above the poll cadence; pause
+    # journal shows real countdown/reason; C++ tests in CI.
+    add("tunnel-observation-gap",
+        "tunnelObservationGapNs: UInt64 = 3_000_000_000" in texts.get(
+            "LinovaVM/Services/LaunchConstants.swift", "")
+        and "> LaunchConstants.tunnelObservationGapNs" in jit
+        and "tunnelLastSeen > 1_000_000_000" not in jit
+        and "Пауза \\(countdown) с: \\(reason)" in vm
+        and "Пауза 15 с" not in vm
+        and "core_tests.cpp" in texts.get(
+            ".github/workflows/build-ipa.yml", "")
+        and "kernel_tests.cpp" in texts.get(
+            ".github/workflows/build-ipa.yml", ""),
+        "tunnel gap threshold above 2s poll, pause reason real, C++ tests in CI")
     add("compat-memory-observer-once",
         "guard memoryPressureSource == nil" in vm
         and "memoryPaused" in vm,
@@ -890,6 +907,11 @@ def mutant_results(texts):
          "LinovaVM/Services/VMController.swift",
          "waitMoreForFirstFrame", "waitMoreGone",
          "first-frame-wait"),
+        ("tunnel gap threshold reverted",
+         "LinovaVM/Services/JITManager.swift",
+         "LaunchConstants.tunnelObservationGapNs",
+         "1_000_000_000",
+         "tunnel-observation-gap"),
         ("gh recursive sign removed",
          ".github/workflows/build-ipa.yml",
          "Mach-O", "MachX", "ci-packaging-parity"),
