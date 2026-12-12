@@ -204,6 +204,8 @@ def load_texts(root):
         "LinovaVM/Services/LaunchDecider.swift",
         "LinovaVM/Services/LaunchConstants.swift",
         "LinovaVM/Services/DeviceGovernor.swift",
+        "LinovaVM/Services/LocalAI.swift",
+        "LinovaVM/Views/AssistantChatView.swift",
     ]
     texts = {}
     for rel in rels:
@@ -561,6 +563,41 @@ def contract_results(texts):
         and "resetCrashState" in strip_comments(texts.get(
             "LinovaVM/Services/JITManager.swift", "")),
         "history+bothEngines+fresh tunnel, action, pill")
+    # 16 Grok local-AI 100/100: journal/stderr diagnosis,
+    # bounded feedback, pre-launch prediction, synthetic
+    # markers, multi-step plans, offline knowledge, and
+    # no-cloud locked by code (not comments).
+    localai = strip_comments(texts.get(
+        "LinovaVM/Services/LocalAI.swift", ""))
+    chat = strip_comments(texts.get(
+        "LinovaVM/Views/AssistantChatView.swift", ""))
+    add("ai-100-diagnosis-feedback",
+        "feedbackAdjustment" in cd
+        and "recordFeedback" in cd
+        and "min(12, max(-12" in cd
+        and "launchAdvice" in cd
+        and "syntheticSelfTest" in cd
+        and "stderrDevice" in cd
+        and "sequenceRepeat" in cd
+        and "qemu-stderr.log" in cd,
+        "stderr/journal rules, feedback +-12, prediction, synthetic markers")
+    add("ai-100-assistant-plans",
+        "survivalMode" in la and "prepareGames" in la
+        and "feedback(Bool)" in la
+        and "knowledgeAnswer" in la
+        and "selfDiagnosisText" in la
+        and "launchAdviceText" in la
+        and "tunnelAgeSeconds" in chat
+        and "crashCount" in chat
+        and "CrashDoctor.recordFeedback" in chat,
+        "multi-step plans + knowledge + rich live context")
+    add("ai-100-no-cloud-confirm",
+        "URLSession" not in localai
+        and "URLSession" not in la
+        and "URLSession" not in aa
+        and "needsConfirmation: true" in la
+        and "sample.isFinite" in localai,
+        "AI layer has no network calls; destructive confirms; NaN guarded")
     return out
 
 def mutant_results(texts):
@@ -606,6 +643,14 @@ def mutant_results(texts):
         ("lc memory cap removed", "LinovaVM/Services/Stability.swift",
          "budget = min(budget, 1024)", "budget = budget",
          "lc-memory-cap"),
+        ("ai synthetic self-test removed",
+         "LinovaVM/Services/CrashDoctor.swift",
+         "syntheticSelfTest", "syntheticRemoved",
+         "ai-100-diagnosis-feedback"),
+        ("ai survival plan removed",
+         "LinovaVM/Services/LocalAssistant.swift",
+         "survivalMode", "survivalRemoved",
+         "ai-100-assistant-plans"),
     ]
     for name, rel, old, new, contract in mutants:
         mutated = dict(texts)

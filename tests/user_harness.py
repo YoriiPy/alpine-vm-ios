@@ -66,6 +66,13 @@ def extract_truth():
                            and "ResourcePlanner.launchPlan" in ctl)
     t["tunnel_fresh_2_5"] = ("ageSeconds >= LaunchConstants.tunnelStabilizationSeconds" in dec
                            and "tunnelStabilizationSeconds: Double = 2.5" in read("LinovaVM/Services/LaunchConstants.swift"))
+    cd = read("LinovaVM/Services/CrashDoctor.swift")
+    la = read("LinovaVM/Services/LocalAssistant.swift")
+    t["ai_100"] = ("syntheticSelfTest" in cd
+                   and "launchAdvice" in cd
+                   and "recordFeedback" in cd
+                   and "survivalMode" in la
+                   and "knowledgeAnswer" in la)
     missing = [k for k, v in t.items() if not v]
     return t, missing
 

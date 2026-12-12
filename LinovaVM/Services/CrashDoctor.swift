@@ -71,12 +71,78 @@ enum CrashDoctor {
                                   forKey: "crashMarkerHistory")
     }
 
+    /// Bounded feedback weights (Grok AI guide): the user
+    /// can say «помогло» / «не то» in chat and the ranking
+    /// nudges by at most ±12 — feedback can reorder close
+    /// hypotheses, never invent one or bury a hard gate
+    /// rule (score 88-90) under a weak one.
+    private static let feedbackKinds: Set<String> = [
+        "bothEngines", "tunnelFresh", "script", "tunnel",
+        "gate", "tci", "memory", "sound", "gpu",
+        "invariant", "marker", "sequenceRepeat",
+        "stderrDevice", "stderrSocket", "stderrSplitwx",
+        "stderrOptionalDevice", "stderrMemory", "other",
+    ]
+
+    static func feedbackAdjustment(kind: String) -> Int {
+        guard feedbackKinds.contains(kind) else { return 0 }
+        let v = UserDefaults.standard.integer(
+            forKey: "crashDoctorFeedback.\(kind)")
+        return min(12, max(-12, v))
+    }
+
+    @discardableResult
+    static func recordFeedback(kind: String,
+                               helpful: Bool) -> Int {
+        guard feedbackKinds.contains(kind) else { return 0 }
+        let next = min(12, max(-12,
+            feedbackAdjustment(kind: kind) + (helpful ? 3 : -3)))
+        UserDefaults.standard.set(
+            next, forKey: "crashDoctorFeedback.\(kind)")
+        return next
+    }
+
+    /// Top hypothesis kind of the last recorded crash —
+    /// the target of chat feedback («помогло» / «не то»).
+    static func lastTopKind() -> String? {
+        guard let saved = UserDefaults.standard
+            .string(forKey: "lastCrashDoctorReport") else {
+            return nil
+        }
+        for line in saved.split(separator: "\n")
+        where line.hasPrefix("Маркер: ") {
+            let stage = String(line.dropFirst("Маркер: ".count))
+            return diagnose(stage: stage).first?.kind
+        }
+        return nil
+    }
+
     static func diagnose(stage: String) -> [Hypothesis] {
-        diagnose(stage: stage, history: markerHistory())
+        // Live diagnosis reads the journal tail + QEMU
+        // stderr: error_fatal names the exact device or
+        // socket, the marker alone never could.
+        let journal = String(Stability.journalText().suffix(6000))
+        let errPath = NSHomeDirectory()
+            + "/Documents/qemu-stderr.log"
+        let stderr = (try? String(contentsOfFile: errPath,
+                                   encoding: .utf8)) ?? ""
+        return diagnose(stage: stage, history: markerHistory(),
+                        journal: journal,
+                        stderr: String(stderr.suffix(4000)))
     }
 
     static func diagnose(stage: String,
                          history: [String]) -> [Hypothesis] {
+        diagnose(stage: stage, history: history,
+                 journal: "", stderr: "")
+    }
+
+    static func diagnose(stage: String,
+                         history: [String],
+                         journal: String,
+                         stderr: String,
+                         feedback: [String: Int]? = nil)
+        -> [Hypothesis] {
         let f = parse(stage)
         let mode = f["mode"] ?? "?"
         let traced = f["pTraced"] ?? f["debuggerNow"]
@@ -121,7 +187,7 @@ enum CrashDoctor {
             hs.append(Hypothesis(
                 kind: "tunnelFresh",
                 title: "Краш сразу после возврата туннеля LocalDevVPN",
-                score: 78,
+                score: 86,
                 evidence: ["tunnel=\(tunnel ?? "?")",
                            "tunnelAge=\(age)s"],
                 mechanism: "Туннель поднялся меньше 10 с назад: адрес 10.7.* уже есть, а debugserver StikDebug мог ещё не ответить на brk подготовки код-кэша. Классический сценарий обмена VPN ради скачивания; встроенный образ (1.5.30) убирает сам обмен.",
@@ -214,6 +280,69 @@ enum CrashDoctor {
                            "minimal=\(f["minimal"] ?? "?")"],
                 mechanism: "Попытка \(attempt) при ступени лестницы \(ladder). Предыдущий маркер здесь не сравнивается, поэтому одинаковая причина не доказана; но ресурсы уже урезаны, и другой эксперимент информативнее дальнейшего урезания."))
         }
+        // Sequence: same mode crashing repeatedly is its
+        // own class — the experiment is not changing, so
+        // repeating it only re-proves the same death.
+        let sameMode = history.filter {
+            parse($0)["mode"] == mode
+        }.count
+        if (mode == "jit" || mode == "tci"), sameMode >= 2,
+           !hs.contains(where: { $0.kind == "bothEngines" }) {
+            hs.append(Hypothesis(
+                kind: "sequenceRepeat",
+                title: "Серия вылетов одного режима (\(mode) ×\(sameMode))",
+                score: 70,
+                evidence: ["mode=\(mode)",
+                           "sameModeHistory=\(sameMode)"],
+                mechanism: "Один и тот же режим умирает повторно: лестница урезает ресурсы, но класс причины не меняется. Дальше информативен не ещё один такой же запуск, а stderr QEMU, смена класса эксперимента (другой режим один раз, безопасный режим, обновление) или отчёт разработчику.",
+                action: "Не повторяй тот же запуск. Пришли отчёт со stderr или включи режим выживания в чате ИИ."))
+        }
+        // Journal/stderr evidence (Grok guide): error_fatal
+        // text is the only witness that names the device,
+        // socket or split-wx path that actually died.
+        let err = stderr.lowercased()
+        let journalLow = journal.lowercased()
+        func stderrRule(_ kind: String, _ title: String,
+                        _ needles: [String], _ score: Int,
+                        _ mechanism: String,
+                        _ action: String) {
+            guard let hit = needles.first(where: {
+                err.contains($0) || journalLow.contains($0)
+            }) else { return }
+            hs.append(Hypothesis(
+                kind: kind, title: title, score: score,
+                evidence: ["stderr/journal содержит «\(hit)»"],
+                mechanism: mechanism, action: action))
+        }
+        stderrRule("stderrSplitwx",
+                   "stderr QEMU называет split-wx путь",
+                   ["split-wx", "splitwx", "jit split"], 88,
+                   "QEMU сам написал про split-wx: для JIT нужен split-wx=on и живой legacy.js, для TCI — split-wx=off. Это прямое доказательство, а не вывод по маркеру.",
+                   "Проверь legacy.js до запуска с JIT; без JIT запускай TCI.")
+        stderrRule("stderrDevice",
+                   "stderr QEMU: устройство гостя не создалось",
+                   ["unknown device", "device not found",
+                    "no such device", "unknown property"], 86,
+                   "QEMU отказался создать устройство или свойство из argv: сборка движка не содержит его или опция несовместима. Лестница ресурсов это не чинит — нужен фикс argv/сборки или минимальные устройства ступени 4.",
+                   "Пришли отчёт со stderr; попробуй безопасный режим.")
+        stderrRule("stderrSocket",
+                   "stderr QEMU: сокет/порт не открылся",
+                   ["could not open", "failed to bind",
+                    "address already in use", "unix socket"], 84,
+                   "Serial/QMP/QGA сокет или VNC/SSH порт не открылся до инициализации гостя. В LiveContainer пути длинные, порты могут быть заняты прошлым процессом.",
+                   "Полностью закрой приложение и запусти снова; пришли отчёт, если повторяется.")
+        stderrRule("stderrOptionalDevice",
+                   "stderr QEMU: опциональное устройство (balloon/QGA/звук)",
+                   ["virtio-balloon", "guest_agent",
+                    "org.qemu.guest_agent", "virtio-sound"], 80,
+                   "Умерло опциональное устройство, без которого Linux мог бы жить. Такие устройства включаются только после доказанной загрузки именно поэтому.",
+                   "Безопасный режим или обновление LinovaVM; пришли отчёт со stderr.")
+        stderrRule("stderrMemory",
+                   "stderr QEMU: не хватило памяти при инициализации",
+                   ["cannot allocate memory", "out of memory",
+                    "failed to allocate"], 86,
+                   "Аллокация QEMU упала внутри qemu_init: RAM гостя + код-кэш + устройства рядом с лимитом jetsam LiveContainer.",
+                   "Профиль полегче: меньше RAM и ядер, закрой тяжёлые приложения.")
         if f.isEmpty || f["mode"] == nil {
             hs.append(Hypothesis(
                 kind: "marker",
@@ -234,6 +363,19 @@ enum CrashDoctor {
         for i in hs.indices where hs[i].action.isEmpty {
             hs[i].action = defaultAction(kind: hs[i].kind)
         }
+        // Feedback nudges ranking within ±12 (see
+        // feedbackAdjustment); evidence says so out loud
+        // instead of pretending the model re-derived it.
+        for i in hs.indices {
+            let adj = feedback?[hs[i].kind]
+                ?? feedbackAdjustment(kind: hs[i].kind)
+            let bounded = min(12, max(-12, adj))
+            if bounded != 0 {
+                hs[i].score = min(99, max(0, hs[i].score + bounded))
+                hs[i].evidence.append(
+                    "фидбек пользователя: \(bounded > 0 ? "+" : "")\(bounded)")
+            }
+        }
         return hs.sorted { $0.score > $1.score }
     }
 
@@ -253,6 +395,16 @@ enum CrashDoctor {
             return "Не урезай дальше: пришли отчёт, причина вне параметров."
         case "marker":
             return "Пришли скрин ошибки и шаги; маркер появится после вылета."
+        case "sequenceRepeat":
+            return "Не повторяй тот же запуск: отчёт со stderr или режим выживания."
+        case "stderrDevice", "stderrOptionalDevice":
+            return "Безопасный режим и отчёт со stderr QEMU."
+        case "stderrSocket":
+            return "Полностью закрой приложение и запусти снова."
+        case "stderrSplitwx":
+            return "legacy.js до запуска с JIT, либо TCI без JIT."
+        case "stderrMemory":
+            return "Профиль полегче: меньше RAM и ядер."
         default:
             return "Пришли отчёт Шопи кнопкой на экране ошибки."
         }
@@ -330,6 +482,88 @@ enum CrashDoctor {
             ? "данных мало, оценка в основном априорная"
             : "по \(n) исходам этого устройства"
         return "Прогноз чистого qemu_init для этого контекста: ≈\(pct)% (90% интервал \(lo)–\(hi)%, \(basis); подпись \(signature(stage)))"
+    }
+
+    /// Pre-launch prediction (Grok guide): warn BEFORE the
+    /// user taps Start, from live signals only. Pure: the
+    /// caller supplies tunnel age / memory / heat, this
+    /// never touches the device or the gates themselves.
+    static func launchAdvice(mode: String, tunnel: String,
+                             tunnelAgeSeconds: Double,
+                             availableMB: Int,
+                             crashCount: Int,
+                             thermalSeverity: Int) -> [String] {
+        var out: [String] = []
+        let fc = launchForecast(mode: mode, tunnel: tunnel,
+                                engine: JITManager.engineKind)
+        let pct = Int((fc.probability * 100).rounded())
+        out.append("Прогноз чистого запуска (\(mode)): ≈\(pct)% по истории этого устройства.")
+        if mode == "jit" {
+            if !tunnel.hasPrefix(LaunchConstants.tunnelPrefix) {
+                out.append("⚠️ Туннель не LocalDevVPN (\(tunnel)): JIT не стартует, запуск уйдёт в медленный TCI или паузу.")
+            } else if tunnelAgeSeconds
+                < LaunchConstants.tunnelStabilizationSeconds {
+                out.append("⚠️ Туннель только что вернулся (\(Int(tunnelAgeSeconds)) с): подожди 10 с, не трогай VPN — иначе brk может уйти в ещё не поднявшийся debugserver.")
+            }
+            if let breaker = jitCircuitBreakerReason() {
+                out.append("⚠️ \(breaker)")
+            }
+        }
+        if crashCount >= 2 {
+            out.append("⚠️ Вылетов подряд: \(crashCount). Тот же запуск, скорее всего, повторит смерть — режим выживания или отчёт информативнее.")
+        }
+        if availableMB > 0, availableMB < 1500 {
+            out.append("⚠️ Доступной памяти мало (\(availableMB) МБ): план будет ужат, лёгкий профиль надёжнее.")
+        }
+        if thermalSeverity >= 2 {
+            out.append("⚠️ Устройство горячее: троттлинг и jetsam вероятнее, дай остыть или профиль «Холодный».")
+        }
+        if out.count == 1 {
+            out.append("✅ Явных предвестников вылета нет.")
+        }
+        return out
+    }
+
+    /// Synthetic-marker self-test: known crash classes
+    /// must classify to their kind. Deterministic, no
+    /// device state (feedback forced empty), so a rule
+    /// edit that breaks classification shows up in the
+    /// report instead of on the user's next crash.
+    static func syntheticSelfTest()
+        -> (passed: Int, total: Int, failures: [String]) {
+        let cases: [(String, [String], String, String, String)] = [
+            ("qemu_init engine=dual mode=jit pTraced=true csDebugged=true tunnel=10.7.0.2 tunnelAge=30 ios=27.2 app=1.5.34.64",
+             [], "", "", "script"),
+            ("qemu_init engine=dual mode=jit pTraced=true tunnel=other-utun ios=27.2 app=1.5.34.64",
+             [], "", "", "tunnel"),
+            ("qemu_init engine=dual mode=jit pTraced=false tunnel=10.7.0.2 ios=27.2 app=1.5.34.64",
+             [], "", "", "gate"),
+            ("qemu_init engine=dual mode=jit pTraced=true tunnel=10.7.0.2 tunnelAge=2 ios=27.2 app=1.5.34.64",
+             [], "", "", "tunnelFresh"),
+            ("qemu_init engine=dual mode=tci pTraced=false tunnel=none accel=tcg,thread=multi,tb-size=16 ios=27.2 app=1.5.34.64",
+             [], "", "", "tci"),
+            ("qemu_init engine=dual mode=tci accel=tcg,thread=single,tb-size=16,split-wx=off ios=27.2 app=1.5.34.64",
+             ["qemu_init engine=dual mode=jit pTraced=true tunnel=10.7.0.2",
+              "qemu_init engine=dual mode=tci accel=tcg,thread=single,tb-size=16,split-wx=off ios=27.2 app=1.5.34.64"],
+             "", "", "bothEngines"),
+            ("qemu_init engine=dual mode=tci accel=tcg,thread=single,tb-size=16,split-wx=off ios=27.2 app=1.5.34.64",
+             [], "", "qemu: unknown device 'virtio-foo'",
+             "stderrDevice"),
+            ("qemu_init engine=dual mode=jit pTraced=true tunnel=10.7.0.2 tunnelAge=30 ios=27.2 app=1.5.34.64",
+             [], "", "error: jit split-wx not supported",
+             "stderrSplitwx"),
+        ]
+        var failures: [String] = []
+        for (stage, history, journal, stderr, want) in cases {
+            let top = diagnose(stage: stage, history: history,
+                               journal: journal, stderr: stderr,
+                               feedback: [:]).first?.kind ?? "none"
+            if top != want {
+                failures.append("\(want) -> \(top)")
+            }
+        }
+        return (cases.count - failures.count, cases.count,
+                failures)
     }
 
     /// Record a real launch outcome. Success is recorded
@@ -752,6 +986,8 @@ enum CrashDoctor {
             lines.append("— модель не нашла гипотез по этому маркеру")
         }
         lines.append("")
+        let selfTest = syntheticSelfTest()
+        lines.append("Синтетические маркеры ИИ: \(selfTest.passed)/\(selfTest.total) классов классифицированы верно\(selfTest.failures.isEmpty ? "" : " — ПРОВАЛЫ: " + selfTest.failures.joined(separator: ", "))")
         lines.append("Симуляция ошибок (fault injection): \(sim.total) комбинаций запуска")
         lines.append("· гейт чисто блокирует: \(sim.blockedByGate)")
         lines.append("· безопасный TCI без JIT: \(sim.safeTCI)")

@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import Darwin
 
 /// 🤖 Chat with the local LinovaVM assistant.
 ///
@@ -31,6 +32,8 @@ struct AssistantChatView: View {
         "Статус", "Почему медленно?", "Диагностика",
         "Запусти Linux", "Пауза", "Перезапусти VM",
         "Сделай снапшот", "Профиль Баланс", "Что ты умеешь?",
+        "Что сделать, чтобы не вылетало?", "Почини запуск",
+        "Подготовь к играм", "Самодиагностика",
     ]
 
     var body: some View {
@@ -195,6 +198,15 @@ struct AssistantChatView: View {
         .liquidGlass(cornerRadius: 0)
     }
 
+    private var thermalSeverity: Int {
+        switch ProcessInfo.processInfo.thermalState {
+        case .critical: return 3
+        case .serious: return 2
+        case .fair: return 1
+        default: return 0
+        }
+    }
+
     private var context: LocalAssistant.Context {
         LocalAssistant.Context(
             state: vm.state,
@@ -210,7 +222,14 @@ struct AssistantChatView: View {
             thermalText: vm.thermalText,
             lastError: vm.lastError,
             snapshotCount: vm.snapshots.count,
-            bootPercent: min(100, max(0, Int(vm.bootProgress * 100))))
+            bootPercent: min(100, max(0, Int(vm.bootProgress * 100))),
+            tunnelAgeSeconds: JITManager.tunnelAgeSeconds,
+            crashCount: JITManager.qemuInitCrashCount,
+            availableMB: Int(os_proc_available_memory()
+                / 1024 / 1024),
+            thermalSeverity: thermalSeverity,
+            engineKind: JITManager.engineKind,
+            hasTCI: JITManager.hasTCIEngine)
     }
 
     private func send(_ raw: String) {
@@ -297,6 +316,22 @@ struct AssistantChatView: View {
         case .fullAccess(let command, let normalized):
             appendResult(await AssistantAccess.perform(
                 command, normalized: normalized, vm: vm))
+        case .survivalMode:
+            vm.config.apply(.battery)
+            vm.config.autoModeEnabled = true
+            appendResult("Режим выживания применён: профиль «\(vm.config.profileDisplayName)», авто-режим включён. Linux не запускала — запуск отдельной командой.")
+        case .prepareGames:
+            vm.config.apply(.games)
+            vm.config.autoModeEnabled = true
+            appendResult("Готово к играм: профиль «\(vm.config.profileDisplayName)», авто-режим включён. Скажи «запусти linux», когда готов.")
+        case .feedback(let helpful):
+            if let kind = CrashDoctor.lastTopKind() {
+                let adj = CrashDoctor.recordFeedback(
+                    kind: kind, helpful: helpful)
+                appendResult("Фидбек записан для гипотезы «\(kind)»: вес \(adj > 0 ? "+" : "")\(adj) из ±12.")
+            } else {
+                appendResult("Записанного диагноза пока нет — фидбек применять не к чему.")
+            }
         case .copyDiagnostics:
             UIPasteboard.general.string =
                 LocalAssistant.diagnostics(context)

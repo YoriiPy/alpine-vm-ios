@@ -26,6 +26,15 @@ enum LocalAssistant {
         var lastError: String
         var snapshotCount: Int
         var bootPercent: Int
+        // Live signals for prediction / self-diagnosis
+        // (Grok AI guide): tunnel age, crash streak,
+        // memory headroom, heat, engine identity.
+        var tunnelAgeSeconds: Double = 0
+        var crashCount: Int = 0
+        var availableMB: Int = 0
+        var thermalSeverity: Int = 0
+        var engineKind: String = "unknown"
+        var hasTCI: Bool = false
     }
 
     enum Action: Equatable {
@@ -42,6 +51,11 @@ enum LocalAssistant {
         case autoMode(Bool)
         case diagnostics
         case copyDiagnostics
+        /// Multi-step plans executed by the view through
+        /// the same VMController methods as buttons.
+        case survivalMode
+        case prepareGames
+        case feedback(Bool)
         /// 🔓 Full access (AssistantAccess): any setting, file,
         /// journal letter, guest command, snapshot, preset,
         /// shortcut or image pack, by chat command.
@@ -93,6 +107,51 @@ enum LocalAssistant {
         }
         if contains(text, ["пауз"]) && contains(text, ["сними с паузы", "возобнови"]) {
             return Reply(text: "Уточни: поставить на паузу или снять с паузы?")
+        }
+
+        // 🧠 Grok AI guide intents: feedback loop,
+        // prediction, multi-step plans, offline knowledge.
+        // Before full-access so «почини запуск» is a plan,
+        // not a guest command guess.
+        if text == "помогло" || text == "это помогло"
+            || text == "верно" {
+            return Reply(
+                text: "Записала: диагноз помог. Вес этой гипотезы чуть подняла (максимум ±12, гейты фидбек не перекрывает).",
+                action: .feedback(true))
+        }
+        if text == "не помогло" || text == "не то"
+            || text == "неверно" {
+            return Reply(
+                text: "Записала: диагноз не тот. Вес гипотезы чуть снизила; пришли отчёт Шопи, если вылет повторяется.",
+                action: .feedback(false))
+        }
+        if contains(text, ["что сделать чтобы не вылетало",
+                           "чтобы не вылетало", "предскажи запуск",
+                           "упадет ли", "упадёт ли",
+                           "можно запускать", "готов к запуску"]) {
+            return Reply(text: launchAdviceText(c))
+        }
+        if contains(text, ["почини запуск", "исправь запуск",
+                           "режим выживания", "выживание"]) {
+            return Reply(
+                text: "План выживания:\n"
+                    + launchAdviceText(c)
+                    + "\nПрименяю безопасную конфигурацию: профиль «Экономия батареи» + авто-режим. Linux сам не запускаю — нажми запуск, когда туннель стабилен 10 с, или скажи «запусти без JIT».",
+                action: .survivalMode)
+        }
+        if contains(text, ["подготовь к играм", "подготовь игры",
+                           "игровой режим", "хочу играть"]) {
+            return Reply(
+                text: "Готовлю к играм: профиль «Игры» + авто-режим. Аппаратная графика — только в GPU-сборке IPA, на обычной честно программная. Запуск — отдельной командой, чтобы ты видел прогноз: скажи «что сделать, чтобы не вылетало».",
+                action: .prepareGames)
+        }
+        if contains(text, ["самодиагностика", "проверь себя",
+                           "целостность", "здоровье ии"]) {
+            return Reply(text: selfDiagnosisText(c),
+                         action: .diagnostics)
+        }
+        if let knowledge = knowledgeAnswer(text) {
+            return Reply(text: knowledge)
         }
 
         // 🔓 Full access first: «выключи звук» is a setting,
@@ -315,8 +374,65 @@ enum LocalAssistant {
         if c.lastError.isEmpty {
             lines.append("Текущей ошибки нет.")
         }
+        lines.append(launchAdviceText(c))
         lines.append("Подробный отчёт можно скопировать кнопкой ниже.")
         return lines.joined(separator: "\n")
+    }
+
+    private static func launchAdviceText(_ c: Context) -> String {
+        let mode = c.jitLive ? "jit" : "tci"
+        return CrashDoctor.launchAdvice(
+            mode: mode, tunnel: c.tunnel,
+            tunnelAgeSeconds: c.tunnelAgeSeconds,
+            availableMB: c.availableMB,
+            crashCount: c.crashCount,
+            thermalSeverity: c.thermalSeverity)
+            .joined(separator: "\n")
+    }
+
+    private static func selfDiagnosisText(_ c: Context) -> String {
+        let selfTest = CrashDoctor.syntheticSelfTest()
+        var lines = [
+            "Самодиагностика локального ИИ:",
+            "· движок IPA: \(c.engineKind), TCI-близнец: \(c.hasTCI ? "есть" : "нет")",
+            "· туннель: \(c.tunnel), возраст \(Int(c.tunnelAgeSeconds)) с",
+            "· вылетов подряд: \(c.crashCount), снапшотов: \(c.snapshotCount)",
+            "· синтетические маркеры CrashDoctor: \(selfTest.passed)/\(selfTest.total)",
+            "· сеть/облако: не использую, всё на устройстве",
+        ]
+        if !selfTest.failures.isEmpty {
+            lines.append("⚠️ Провалы классификации: "
+                + selfTest.failures.joined(separator: ", "))
+        }
+        lines.append(launchAdviceText(c))
+        return lines.joined(separator: "\n")
+    }
+
+    /// Offline knowledge base (Grok guide): structured
+    /// LinovaVM/Alpine answers, no network, no invention
+    /// beyond what the app itself documents.
+    private static func knowledgeAnswer(_ text: String) -> String? {
+        if contains(text, ["legacy.js", "legacy js", "скрипт jit",
+                           "какой скрипт"]) {
+            return "Скрипт JIT — legacy.js из StikDebug (On My iPhone → StikDebug → scripts). Выбери его в LiveContainer ДО запуска: Launch with JIT вкл, Use LiveContainer Bundle ID вкл. No file selected = вылет на первом brk. После обновления IPA назначение может слететь — перепроверь."
+        }
+        if contains(text, ["apk add", "apk update", "как установить пакет",
+                           "установить пакет в alpine", "команды alpine",
+                           "команды альпайн"]) {
+            return "Alpine: apk update — обновить индекс, apk add <пакет> — установить, apk search <слово> — найти, apk del <пакет> — удалить. В госте сеть NAT; при включённом LocalDevVPN интернета телефона нет, пакеты первой установки XFCE качаются только с сетью."
+        }
+        if contains(text, ["что такое tci", "что такое jit",
+                           "чем отличается jit", "txm"]) {
+            return "JIT — быстрая компиляция гостевого кода, на iOS 27 страницы код-кэша готовит StikDebug через legacy.js (TXM не даёт приложению самому). TCI — медленный интерпретатор без JIT, StikDebug и VPN не нужны."
+        }
+        if contains(text, ["livecontainer", "лайвконтейнер"]) {
+            return "LiveContainer: LinovaVM private (не shared), Launch with JIT вкл, скрипт legacy.js, Use LiveContainer Bundle ID вкл, запуск кнопкой Run из LiveContainer. JIT для самого LiveContainer заранее не включай, StikDebug и LocalDevVPN не закрывай до загрузки Linux."
+        }
+        if contains(text, ["почему нет интернета", "нет интернета",
+                           "интернет пропал"]) {
+            return "LocalDevVPN заворачивает трафик в локальный туннель — обычного интернета при нём нет, это нормально. Образ Alpine уже встроен в IPA, качать дистрибутив и переключать VPN больше не надо."
+        }
+        return nil
     }
 
     private static func slowReason(_ c: Context) -> String {
