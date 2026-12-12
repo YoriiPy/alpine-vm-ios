@@ -64,7 +64,8 @@ def extract_truth():
     t["launch_decider"] = ("wait-breaker-pause" in dec
                            and "TunnelMonitor.snapshot()" in ctl
                            and "ResourcePlanner.launchPlan" in ctl)
-    t["tunnel_fresh_2_5"] = "ageSeconds >= 2.5" in dec
+    t["tunnel_fresh_2_5"] = ("ageSeconds >= LaunchConstants.tunnelStabilizationSeconds" in dec
+                           and "tunnelStabilizationSeconds: Double = 2.5" in read("LinovaVM/Services/LaunchConstants.swift"))
     missing = [k for k, v in t.items() if not v]
     return t, missing
 

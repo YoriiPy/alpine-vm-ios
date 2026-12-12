@@ -116,8 +116,8 @@ enum CrashDoctor {
         // Fresh tunnel: debugserver may not be up yet
         // after LocalDevVPN returned (VPN swap scenario).
         if mode == "jit", traced == "true",
-           tunnel?.hasPrefix("10.7.") == true,
-           let age = Int(f["tunnelAge"] ?? ""), age < 10 {
+           tunnel?.hasPrefix(LaunchConstants.tunnelPrefix) == true,
+           let age = Int(f["tunnelAge"] ?? ""), age < LaunchConstants.freshTunnelDiagnosisSeconds {
             hs.append(Hypothesis(
                 kind: "tunnelFresh",
                 title: "Краш сразу после возврата туннеля LocalDevVPN",
@@ -129,7 +129,7 @@ enum CrashDoctor {
         }
 
         if mode == "jit", traced == "true",
-           tunnel?.hasPrefix("10.7.") == true,
+           tunnel?.hasPrefix(LaunchConstants.tunnelPrefix) == true,
            engine != "extract", txm {
             hs.append(Hypothesis(
                 kind: "script",
@@ -140,7 +140,7 @@ enum CrashDoctor {
                 mechanism: "Отладчик и туннель живы, значит гейт честно пропустил. Дальше QEMU (форк UTM) в tcg/region.c делает brk #0x69 (legacy) и при сентинеле отказа повторяет brk #0xf00d (universal): скрипт StikDebug обязан через debugserver подготовить исполняемые страницы код-кэша (TXM не даёт процессу сделать это самому). Если скрипт не запущен, не тот или умер до «Продолжить», регион остаётся неподготовленным, QEMU результат brk не проверяет и умирает на первом же TB внутри qemu_init — при живых P_TRACED/CS_DEBUGGED, как в маркере. Имя скрипта из процесса не видно, поэтому это гипотеза, а не факт."))
         }
         if mode == "jit", traced == "true", let tunnel,
-           !tunnel.hasPrefix("10.7."), engine != "extract", txm {
+           !tunnel.hasPrefix(LaunchConstants.tunnelPrefix), engine != "extract", txm {
             hs.append(Hypothesis(
                 kind: "tunnel",
                 title: "Мёртвый туннель при живом P_TRACED",
@@ -280,7 +280,7 @@ enum CrashDoctor {
                           "unknown"].contains(engine)
             ? engine : "unknown"
         let tclass = safeMode == "tci" ? "any"
-            : (tunnel.hasPrefix("10.7.") ? "localdev"
+            : (tunnel.hasPrefix(LaunchConstants.tunnelPrefix) ? "localdev"
                 : (tunnel == "none" ? "none" : "other"))
         return "crash.\(safeMode).\(tclass).\(safeEngine)"
     }
@@ -471,7 +471,7 @@ enum CrashDoctor {
         var out: [String] = []
         if f["mode"] == "jit" {
             out.append("forceTCI=true → JIT/brk-класс исключён; TCI медленнее и свой краш не исключён")
-            if !(f["tunnel"] ?? "").hasPrefix("10.7.") {
+            if !(f["tunnel"] ?? "").hasPrefix(LaunchConstants.tunnelPrefix) {
                 out.append("туннель 10.7.* (LocalDevVPN) вместо \(f["tunnel"] ?? "?") → гейт пропускает честно")
             }
             if f["pTraced"] == "false" {
@@ -540,7 +540,7 @@ enum CrashDoctor {
                                     let hasJIT = ["dual", "source",
                                                   "gpu"].contains(engine)
                                     let liveJIT = hasJIT && traced
-                                        && tunnel.hasPrefix("10.7.")
+                                        && tunnel.hasPrefix(LaunchConstants.tunnelPrefix)
                                     let mode: String
                                     if engine == "extract" {
                                         mode = "tci"
@@ -560,7 +560,7 @@ enum CrashDoctor {
                                     if iosMajor >= 26,
                                        engine != "extract",
                                        !traced
-                                        || !tunnel.hasPrefix("10.7.") {
+                                        || !tunnel.hasPrefix(LaunchConstants.tunnelPrefix) {
                                         r.blockedByGate += 1
                                         continue
                                     }

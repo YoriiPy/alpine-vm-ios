@@ -169,11 +169,11 @@ VStack(spacing: 0) {
                 .foregroundStyle(.primary)
                 .contentTransition(.numericText())
             Spacer()
-            StatusPill(text: vm.tunnelLive.hasPrefix("10.7.")
+            StatusPill(text: vm.tunnelLive.hasPrefix(LaunchConstants.tunnelPrefix)
                            ? "🟢 LocalDevVPN"
                            : (vm.tunnelLive == "other-utun"
                               ? "🟠 Чужой VPN" : "🔴 Нет туннеля"),
-                       color: vm.tunnelLive.hasPrefix("10.7.")
+                       color: vm.tunnelLive.hasPrefix(LaunchConstants.tunnelPrefix)
                            ? .green
                            : (vm.tunnelLive == "other-utun"
                               ? .orange : .red))

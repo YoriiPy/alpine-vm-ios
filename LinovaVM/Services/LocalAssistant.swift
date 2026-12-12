@@ -292,7 +292,7 @@ enum LocalAssistant {
     }
 
     private static func tunnelText(_ c: Context) -> String {
-        if c.tunnel.hasPrefix("10.7.") {
+        if c.tunnel.hasPrefix(LaunchConstants.tunnelPrefix) {
             return "🟢 LocalDevVPN жив, туннель \(c.tunnel). JIT \(c.jitLive ? "включён" : "ещё не подтверждён: проверь legacy.js в LiveContainer")."
         }
         if c.tunnel == "other-utun" {

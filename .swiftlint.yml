@@ -1,0 +1,26 @@
+# Soft SwiftLint (Grok code-quality guide): catch real
+# hazards, never block work with style noise. Not wired
+# into CI yet — run locally when available.
+included:
+  - LinovaVM
+excluded:
+  - LinovaVM/Core
+disabled_rules:
+  - trailing_whitespace
+  - line_length
+  - identifier_name
+  - todo
+opt_in_rules:
+  - force_unwrapping
+  - fatal_error_message
+  - empty_count
+  - first_where
+function_body_length:
+  warning: 120
+  error: 250
+type_body_length:
+  warning: 1200
+  error: 2600
+file_length:
+  warning: 1500
+  error: 3000

@@ -202,6 +202,7 @@ def load_texts(root):
         "LinovaVM/Services/GamepadMonitor.swift",
         "LinovaVM/Views/ContentView.swift",
         "LinovaVM/Services/LaunchDecider.swift",
+        "LinovaVM/Services/LaunchConstants.swift",
         "LinovaVM/Services/DeviceGovernor.swift",
     ]
     texts = {}
@@ -290,7 +291,7 @@ def contract_results(texts):
         and "TunnelMonitor.snapshot()" in decider
         and "TunnelMonitor.snapshot()" in vm
         and "tunnelAgeLocked" in jit
-        and "ageSeconds >= 2.5" in decider,
+        and "ageSeconds >= LaunchConstants.tunnelStabilizationSeconds" in decider,
         "one consistent tunnel+debugger snapshot, freshness stable>=2.5s")
     planner = func_body(decider, "static func launchPlan") or ""
     porder = ["DeviceGovernor.launchPlan", "AutoPilot.launchPlan",
@@ -352,7 +353,7 @@ def contract_results(texts):
         "RTLD_NOW+FIRST, dladdr all symbols, one image base")
     add("tunnel-freshness",
         "tunnelAgeSeconds" in jit and "noteTunnel" in jit
-        and "tunnelAgeSeconds >= 2.5" in jit
+        and "tunnelAgeSeconds >= LaunchConstants.tunnelStabilizationSeconds" in jit
         and "tunnelFresh" in eng and "tunnelAge=" in eng,
         "half-alive tunnel after VPN swap must not enter qemu_init")
     add("breaker-pause-no-auto-tci",
@@ -402,7 +403,8 @@ def contract_results(texts):
 
     # 6 gates
     ready = func_body(jit, "static var isReadyNow") or ""
-    add("jit-gate", 'hasPrefix("10.7.")' in jit
+    add("jit-gate", "hasPrefix(LaunchConstants.tunnelPrefix)" in jit
+        and 'tunnelPrefix = "10.7."' in texts.get("LinovaVM/Services/LaunchConstants.swift", "")
         and "isDebuggerAttachedNow" in ready
         and "hasLiveTunnel" in ready,
         "ready JIT = debugger + 10.7.* tunnel on TXM")
@@ -597,7 +599,7 @@ def mutant_results(texts):
          "wait-breaker-pause", "tci-auto", "launch-decider-pure"),
         ("tunnel freshness removed",
          "LinovaVM/Services/LaunchDecider.swift",
-         "ageSeconds >= 2.5", "ageSeconds >= 0",
+         "ageSeconds >= LaunchConstants.tunnelStabilizationSeconds", "ageSeconds >= 0",
          "tunnel-monitor-snapshot"),
         ("guest bundle removed", "LinovaVM/Services/JITManager.swift",
          "guestBundleURL", "hostBundleURL", "lc-guest-bundle"),
@@ -648,10 +650,10 @@ USER_ACTIONS = [
      "LinovaVM/Services/VMController.swift", "guard state == .running",
      "команда не эхоится в никуда"),
     ("выключение LocalDevVPN при работающем госте", "common",
-     "LinovaVM/Services/JITManager.swift", "10.7.",
+     "LinovaVM/Services/JITManager.swift", "LaunchConstants.tunnelPrefix",
      "JIT-гость на паузе, не краш на brk"),
     ("чужой VPN вместо LocalDevVPN", "common",
-     "LinovaVM/Services/JITManager.swift", "10.7.",
+     "LinovaVM/Services/JITManager.swift", "LaunchConstants.tunnelPrefix",
      "other-utun не готовый JIT, уход в TCI"),
     ("снапшот/откат при работающей VM", "common",
      "LinovaVM/Services/VMController.swift", "guard state == .stopped",

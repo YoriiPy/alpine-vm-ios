@@ -34,8 +34,8 @@ struct TunnelSnapshot: Equatable {
     var tunnel: String
     var attached: Bool
     var ageSeconds: Double
-    var live: Bool { tunnel.hasPrefix("10.7.") }
-    var stable: Bool { live && ageSeconds >= 2.5 }
+    var live: Bool { tunnel.hasPrefix(LaunchConstants.tunnelPrefix) }
+    var stable: Bool { live && ageSeconds >= LaunchConstants.tunnelStabilizationSeconds }
     var journalLine: String {
         "tunnel=\(tunnel) attached=\(attached) "
             + "tunnelAge=\(String(format: "%.1f", ageSeconds))s "

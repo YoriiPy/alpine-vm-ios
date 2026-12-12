@@ -77,7 +77,7 @@ enum JITManager {
     /// state from the same walk.
     static var tunnelAgeLocked: Double {
         tunnelLock.lock(); defer { tunnelLock.unlock() }
-        guard tunnelIdentity.hasPrefix("10.7."), tunnelSince > 0
+        guard tunnelIdentity.hasPrefix(LaunchConstants.tunnelPrefix), tunnelSince > 0
         else { return 0 }
         return Double(DispatchTime.now().uptimeNanoseconds
             &- tunnelSince) / 1_000_000_000
@@ -115,7 +115,7 @@ enum JITManager {
             inet_ntop(AF_INET, &sin.sin_addr, &buf,
                       socklen_t(buf.count))
             let ip = String(cString: buf)
-            if ip.hasPrefix("10.7.") { return noteTunnel(ip) }
+            if ip.hasPrefix(LaunchConstants.tunnelPrefix) { return noteTunnel(ip) }
         }
         return noteTunnel(sawUtun ? "other-utun" : "none")
     }
@@ -208,7 +208,7 @@ enum JITManager {
     /// qemu_init, where the legacy brk had no debugserver to
     /// answer it. Without a 10.7.* tunnel: TCI, never JIT.
     static var hasLiveTunnel: Bool {
-        tunnelState.hasPrefix("10.7.")
+        tunnelState.hasPrefix(LaunchConstants.tunnelPrefix)
     }
 
     /// Display/pacing truth (VNC frame cap, governor, UI pills),
@@ -408,7 +408,7 @@ enum JITManager {
         // debugserver reachability lags utun creation.
         let deadline = DispatchTime.now().uptimeNanoseconds
             + 5_000_000_000
-        while isReadyNow, tunnelAgeSeconds < 2.5,
+        while isReadyNow, tunnelAgeSeconds < LaunchConstants.tunnelStabilizationSeconds,
               DispatchTime.now().uptimeNanoseconds < deadline {
             try? await Task.sleep(nanoseconds: 200_000_000)
         }
@@ -419,7 +419,7 @@ enum JITManager {
                     nanoseconds: intervalMs * 1_000_000)
             }
         }
-        return isReadyNow && tunnelAgeSeconds >= 2.5
+        return isReadyNow && tunnelAgeSeconds >= LaunchConstants.tunnelStabilizationSeconds
     }
 
     /// Can this build honestly run without JIT? Dual/extract
