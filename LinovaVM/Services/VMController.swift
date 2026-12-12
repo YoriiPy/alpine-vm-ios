@@ -233,6 +233,16 @@ final class VMController: ObservableObject {
             lastError = reason
             bootStatus = reason
             state = .error
+            // 🩺 CrashDoctor: user sees the one minimal line
+            // above; the detailed low-level analysis (ranked
+            // hypotheses + fault-injection simulation) goes
+            // to the journal and settings export.
+            let doctor = CrashDoctor.report(
+                stage: stage,
+                journalTail: Stability.journalText())
+            UserDefaults.standard.set(
+                doctor, forKey: "lastCrashDoctorReport")
+            Stability.journal("crashdoctor:\n\(doctor)")
             UserDefaults.standard.removeObject(forKey: "vmLaunchStage")
             // No console copy: the same text in the green
             // terminal below duplicated the overlay (screenshot).

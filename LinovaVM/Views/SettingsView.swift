@@ -341,6 +341,9 @@ struct SettingsView: View {
             Button("Экспорт журнала аварий") {
                 shareText = Stability.journalText()
             }
+            Button("🩺 Отчёт ИИ-диагностики вылета") {
+                shareText = CrashDoctor.lastReport()
+            }
         }
     }
     @ViewBuilder private var section12: some View {
