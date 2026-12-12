@@ -51,6 +51,14 @@ final class InboxStore: ObservableObject {
         let fm = FileManager.default
         let scoped = src.startAccessingSecurityScopedResource()
         defer { if scoped { src.stopAccessingSecurityScopedResource() } }
+        // Never import a file bigger than free space: filling
+        // the disk to zero breaks the guest disk and snapshots.
+        let srcSize = (try? src.resourceValues(
+            forKeys: [.fileSizeKey]).fileSize) ?? 0
+        let free = (try? folder.resourceValues(forKeys: [
+            .volumeAvailableCapacityForImportantUsageKey])
+            .volumeAvailableCapacityForImportantUsage) ?? 0
+        guard Int64(srcSize) <= free else { return }
         var dest = folder.appendingPathComponent(src.lastPathComponent)
         var n = 1
         while fm.fileExists(atPath: dest.path) {

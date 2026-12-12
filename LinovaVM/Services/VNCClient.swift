@@ -259,11 +259,16 @@ final class VNCClient: ObservableObject {
         send(&msg)
     }
 
+    /// Clipboard/type caps: a 100 MB paste or a million-char
+    /// typeText must not allocate unbounded buffers (jetsam).
+    static let clipboardCap = 1_048_576
+    static let typeTextCap = 65_536
+
     /// iOS clipboard -> guest clipboard (RFB ClientCutText).
     func sendClipboard() {
         guard clipboardEnabled,
               let text = UIPasteboard.general.string else { return }
-        let bytes = Array(text.utf8)
+        let bytes = Array(text.utf8.prefix(Self.clipboardCap))
         var msg: [UInt8] = [6, 0, 0, 0,
                             UInt8((bytes.count >> 24) & 0xff),
                             UInt8((bytes.count >> 16) & 0xff),
@@ -275,7 +280,8 @@ final class VNCClient: ObservableObject {
     func typeText(_ text: String) {
         // One write for the whole string (C++ core builds the
         // down+up pairs), not 2*N socket writes.
-        let keysyms: [UInt32] = text.unicodeScalars.map {
+        let keysyms: [UInt32] = text.unicodeScalars
+            .prefix(Self.typeTextCap).map {
             $0.value < 0x100 ? $0.value : 0x0100_0000 + $0.value
         }
         guard !keysyms.isEmpty else { return }
