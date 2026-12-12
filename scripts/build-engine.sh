@@ -251,7 +251,10 @@ print(f"remove_shared_gst_plugins calls neutralized: {n}")
 sub(
     'QEMU_PLATFORM_BUILD_FLAGS="--enable-shared-lib --disable-cocoa --disable-sdl --disable-coreaudio --disable-slirp-smbd --enable-ucontext --with-coroutine=libucontext $HVF_FLAGS $TCI_BUILD_FLAGS"',
     'QEMU_PLATFORM_BUILD_FLAGS="--enable-shared-lib '
-    '$(case "$PLATFORM" in *-tci) echo --enable-tcg-threaded-interpreter;; esac) '
+    # NOT $(case ...): macOS /bin/bash 3.2 cannot parse a case
+    # pattern ")" inside $() in double quotes (CI aee9498:
+    # build_dependencies.sh line 998 syntax error near newline).
+    '$(if [ "${PLATFORM%-tci}" != "$PLATFORM" ]; then echo --enable-tcg-threaded-interpreter; fi) '
     '--target-list=aarch64-softmmu '
     '--enable-vnc --enable-vnc-jpeg --enable-slirp --disable-slirp-smbd '
     '--enable-ucontext --with-coroutine=libucontext '
