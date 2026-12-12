@@ -140,7 +140,7 @@ enum Stability {
             os_proc_available_memory() / 1024 / 1024)
         let budget = availableMB > 0
             ? max(384, availableMB - 192) : 960
-        let tbCap = mode == .tci ? 64 : 32
+        let tbCap = 32 // TCI too, until proven on device
         let tb = min(c.effectiveTBSizeMB, tbCap)
         if c.jitCacheOverrideMB == nil || tb < c.effectiveTBSizeMB {
             c.jitCacheOverrideMB = tb

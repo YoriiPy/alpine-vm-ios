@@ -122,9 +122,18 @@ final class Engine {
                 "qemu-tci-aarch64-softmmu.framework нет в бандле")
         }
         // RTLD_FIRST: the TCI binary's own qemu_* symbols win
-        // over the already-loaded JIT engine's.
+        // over the already-loaded JIT engine's. RTLD_NOW, not
+        // LAZY: every undefined symbol of the twin must bind
+        // NOW, inside resolveEngine, where a failure is a
+        // clean on-screen error. With LAZY, a missing/mixed
+        // symbol binds on first call deep inside qemu_init —
+        // through the global scope, i.e. potentially into the
+        // already-loaded JIT twin with the same qemu_* names —
+        // and the process dies there with no message (the
+        // 1.5.19 TCI report shape: crash inside qemu_init,
+        // every config, sound already off).
         guard let handle = dlopen(url.path,
-                                  RTLD_LOCAL | RTLD_LAZY | RTLD_FIRST)
+                                  RTLD_LOCAL | RTLD_NOW | RTLD_FIRST)
         else {
             throw EngineError.tciLoadFailed(
                 dlerror().map { String(cString: $0) }
@@ -147,12 +156,14 @@ final class Engine {
         // Check ALL THREE symbols, not just qemu_init: a
         // mixed resolution (init from twin, main_loop from
         // linked JIT) would enter JIT code on the second call.
+        var twinBase: UnsafeMutableRawPointer?
         for (sym, name) in [(i, "qemu_init"),
                             (m, "qemu_main_loop"),
                             (c, "qemu_cleanup")] {
             var info = Dl_info()
             guard dladdr(sym, &info) != 0,
-                  let fname = info.dli_fname else {
+                  let fname = info.dli_fname,
+                  let fbase = info.dli_fbase else {
                 throw EngineError.tciLoadFailed(
                     "\(name): образ не проверен, запуск отменён")
             }
@@ -162,6 +173,16 @@ final class Engine {
                 throw EngineError.tciLoadFailed(
                     "\(name) разрешился в чужой образ \(image), а не в TCI-движок")
             }
+            // All three entry points must come from ONE image:
+            // same path string with a different load base is a
+            // second copy of the twin (or the JIT engine under
+            // a renamed path), and mixing globals between two
+            // QEMU copies corrupts both.
+            if let twinBase, twinBase != fbase {
+                throw EngineError.tciLoadFailed(
+                    "\(name) из другого образа TCI, запуск отменён")
+            }
+            twinBase = fbase
         }
         fnInit = unsafeBitCast(i, to: QemuInit.self)
         fnMainLoop = unsafeBitCast(m, to: QemuVoid.self)
@@ -231,9 +252,16 @@ final class Engine {
                 // plan must not ride into the interpreter.
                 config.cpuOverride = min(config.effectiveCores,
                                          downgraded ? 2 : 3)
-                config.memoryMB = min(config.memoryMB, 1024)
+                // TCI caps until a first frame is proven on
+                // device: RAM <=768 MB, tb <=32 MB. The
+                // 1.5.19 crash ran 1024+64 with 6 GB free, so
+                // jetsam was not it — but a smaller bytecode
+                // cache and guest remove two variables from
+                // the interpreter's first-boot equation, and
+                // 32 MB of TB bytecode is plenty for XFCE.
+                config.memoryMB = min(config.memoryMB, 768)
                 config.jitCacheOverrideMB = min(
-                    config.jitCacheOverrideMB ?? 64, 64)
+                    config.jitCacheOverrideMB ?? 32, 32)
                 config.graphicsMode = .software
                 if downgraded {
                     config.soundEnabled = false
@@ -495,14 +523,27 @@ final class Engine {
             // caps at 3 cores on a cool 6-core phone);
             // thread=single was the 1.4.2 qemu_init crash
             // config (tb16, 2 cores, 768 MB, no debugger).
-            // tb-size still holds TB bytecode: 64 MB (plan
-            // override) cuts TB flush/re-translation of hot
-            // XFCE code; no debugger page-prep cost exists
-            // here, unlike the JIT path's 32 MB cap.
-            let tb = config.jitCacheOverrideMB != nil
-                ? min(max(config.effectiveTBSizeMB, 8), 64)
-                : min(max(config.effectiveTBSizeMB, 32), 64)
-            return "tcg,thread=multi,tb-size=\(tb)"
+            // tb-size holds TB bytecode: capped at 32 MB
+            // until TCI boots proven on device (see the
+            // normalize caps in start()).
+            //
+            // split-wx=off is THE fix for the TCI qemu_init
+            // crash (every attempt, every config, sound off,
+            // ladder or not). Without it QEMU defaults splitwx
+            // ON on Darwin and alloc_code_gen_buffer takes the
+            // vmremap path, where UTM's iOS 26 JIT workaround
+            // maps the region RX and, with no debugger
+            // attached, error_setg(&error_fatal, "debugger
+            // must be attached for jit workaround") — error_fatal
+            // exits the process inside qemu_init. The
+            // interpreter generates no executable code and
+            // needs no RX region at all: split-wx=off makes
+            // alloc_code_gen_buffer take the plain anon RW
+            // path (CONFIG_TCG_INTERPRETER prot is RW), no
+            // debugger, no brk, no TXM. The JIT path keeps
+            // splitwx on: it really executes generated code.
+            let tb = min(max(config.effectiveTBSizeMB, 8), 32)
+            return "tcg,thread=multi,tb-size=\(tb),split-wx=off"
         }
         // iOS 26/27 TXM + legacy.js: the code-cache region is
         // prepared through the debugger breakpoint protocol.

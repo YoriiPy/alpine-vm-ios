@@ -709,12 +709,11 @@ final class VMController: ObservableObject {
             // or explicitly cold/battery/safe launches keep the
             // thermal plan's 1-2 cores — heat, not core count,
             // is what collapses interpreted speed over minutes.
-            // RAM: profiles that asked for >=768 MB get 1024 MB
-            // (diskless root is tmpfs: page cache + XFCE stop
-            // evicting each other); light profiles keep theirs.
-            // tb-size 64 MB: TCI stores TB bytecode there, and
-            // unlike JIT there is no debugger preparing pages,
-            // so the old 16 MB only bought TB flushes. Display
+            // RAM capped at 768 MB and tb-size at 32 MB until
+            // TCI boots proven on device (1.5.19 crashed at
+            // 1024+64; root cause was split-wx, see Engine,
+            // but the smaller plan removes variables).
+            // Display
             // capped at 854x480 = 410k px, 21% fewer than
             // 960x540 and 56% fewer than 1280x720 for the
             // software-rendered guest + Raw VNC path.
@@ -734,10 +733,8 @@ final class VMController: ObservableObject {
             } else {
                 slow.cpuOverride = min(slow.effectiveCores, 2)
             }
-            if slow.memoryMB >= 768 {
-                slow.memoryMB = 1024
-            }
-            slow.jitCacheOverrideMB = min(slow.jitCacheOverrideMB ?? 64, 64)
+            slow.memoryMB = min(slow.memoryMB, 768)
+            slow.jitCacheOverrideMB = min(slow.jitCacheOverrideMB ?? 32, 32)
             slow.graphicsMode = .software
             if slow.displayWidth > 854 {
                 slow.displayOverrideWidth = 854

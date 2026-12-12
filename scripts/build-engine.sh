@@ -392,6 +392,14 @@ if [ "${ALPINE_GPU_ENGINE:-0}" != "1" ]; then
       "$TCI_DST/Info.plist" 2>/dev/null || true
   fi
   strip -x "$TCI_DST/qemu-tci-aarch64-softmmu" || true
+  # The twin must export the three entry points the app
+  # dlsyms (RTLD_NOW at runtime: a missing one is a clean
+  # error there, but catch it here where it is fixable).
+  for sym in qemu_init qemu_main_loop qemu_cleanup; do
+    nm -gU "$TCI_DST/qemu-tci-aarch64-softmmu" | grep -q " _${sym}$" \
+      || { echo "ERROR: TCI twin does not export $sym" >&2; exit 1; }
+  done
+  echo "TCI twin exports qemu_init/qemu_main_loop/qemu_cleanup OK"
   echo "TCI engine dependencies (must be inside the shared closure):"
   otool -L "$TCI_DST/qemu-tci-aarch64-softmmu"
   python3 - "$FRAMEWORKS_DIR" <<'PYEOF2'

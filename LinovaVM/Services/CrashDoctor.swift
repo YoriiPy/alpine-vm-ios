@@ -88,7 +88,7 @@ enum CrashDoctor {
                 score: 70,
                 evidence: ["mode=tci", "engine=\(engine)",
                            "accel=\(f["accel"] ?? "?")"],
-                mechanism: "TCI не генерирует код, brk/TXM тут ни при чём. Кандидаты по убыванию: dlopen разрешил qemu_init в уже загруженный JIT-образ с теми же именами символов (проверка dladdr в Engine должна это ловить); сборка близнеца потеряла флаги threaded TCI UTM (-no_deduplicate/-random_uuid/-no_compact_unwind, это был краш 1.4.2); accel thread=single вместо thread=multi для threaded-интерпретатора; инициализация устройств гостя."))
+                mechanism: "TCI не генерирует код, но без split-wx=off QEMU по умолчанию включает splitwx на Darwin: alloc_code_gen_buffer идёт vmremap-путём, где iOS 26 workaround UTM мапит регион RX и без отладчика делает error_fatal (debugger must be attached) — процесс умирает внутри qemu_init при любом конфиге, звуке и лестнице (отчёты 1.5.17–1.5.19). Фикс 1.5.20: accel TCI с split-wx=off, интерпретатору RX не нужен, буфер обычный RW. Остальные кандидаты: dlopen в JIT-образ (ловят dladdr+RTLD_NOW), флаги threaded TCI, устройства гостя."))
         }
         if ram >= 1536 || (tb ?? 0) >= 128 {
             let pages = (tb ?? 0) * 1024 / 16
@@ -466,7 +466,7 @@ enum CrashDoctor {
         var violations: [String] = []
         let seeds = [seedStage,
                      "qemu_init engine=dual mode=jit pTraced=true tunnel=10.7.0.2 accel=tcg,thread=single,tb-size=32 cores=2 ramMB=1536 attempt=1",
-                     "qemu_init engine=dual mode=tci pTraced=false tunnel=none accel=tcg,thread=multi,tb-size=64 cores=3 ramMB=1024 attempt=6",
+                     "qemu_init engine=dual mode=tci pTraced=false tunnel=none accel=tcg,thread=multi,tb-size=32,split-wx=off cores=3 ramMB=768 attempt=6",
                      "", "garbage", "mode=", "mode=jit pTraced=maybe"]
         var fuzz = 0
         for seed in seeds {
