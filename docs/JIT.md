@@ -142,8 +142,13 @@ LiveContainer, точный порядок:
    документация LiveContainer прямо предупреждает, что порядок
    обратный.
 6. Долгое нажатие на LinovaVM → Settings → **Launch with JIT**
-   вкл → **JIT Launch Script** → Select → выбери
-   `On My iPhone → StikDebug → scripts → legacy.js`.
+   вкл, **Use LiveContainer's Bundle ID** вкл, приложение
+   **private, не shared** → **JIT Launch Script** → Select →
+   `On My iPhone → StikDebug → scripts → legacy.js`. В поле
+   должно стоять имя файла, а не `No file selected` — пустое
+   поле = никто не слушает brk, вылет в qemu_init при живых
+   P_TRACED/CS_DEBUGGED. После обновления/переустановки IPA
+   назначение скрипта может слететь — перепроверять каждый раз.
 7. Запусти LinovaVM кнопкой **Run** из LiveContainer. Статус в
    приложении должен показать подключённый отладчик.
 8. После полного закрытия приложения JIT пропадает: запуск

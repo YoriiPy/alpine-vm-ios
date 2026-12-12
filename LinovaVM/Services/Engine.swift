@@ -996,7 +996,7 @@ final class Engine {
     private func connectUnixSocket(path: String) -> Int32? {
         // sun_path is ~104 bytes: a longer path would silently
         // truncate and connect to the wrong socket (or none).
-        guard path.utf8.count < 100 else {
+        guard path.utf8.count < 104 else {
             Stability.journal("unix socket path too long")
             return nil
         }

@@ -379,11 +379,11 @@ enum JITManager {
             // selected" in LiveContainer looks exactly like
             // this and dies on the first brk. Never promise.
             return isLiveContainer
-                ? "Отладчик+туннель есть. Проверь legacy.js в LiveContainer, иначе вылет."
+                ? "Отладчик+туннель есть. В LiveContainer скрипт должен быть legacy.js, не No file selected, иначе вылет."
                 : "JIT включён."
         }
         if isLiveContainer {
-            return "JIT выключен — TCI. Для JIT: legacy.js + Launch with JIT в LiveContainer."
+            return "JIT выключен — TCI. Для JIT: Launch with JIT + legacy.js + Use LiveContainer Bundle ID."
         }
         return "JIT выключен — TCI."
     }

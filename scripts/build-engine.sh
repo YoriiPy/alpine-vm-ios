@@ -385,10 +385,10 @@ if [ "${ALPINE_GPU_ENGINE:-0}" != "1" ]; then
     "$TCI_DST/qemu-tci-aarch64-softmmu"
   # LiveContainer: @executable_path is the HOST app, so the
   # twin's @rpath deps (glib/pixman/slirp) must also resolve
-  # relative to the twin itself (@loader_path/../.. =
+  # relative to the twin itself (@loader_path/.. =
   # guest Frameworks/). Without this dlopen fails or picks
   # a host copy in LC while SideStore works.
-  install_name_tool -add_rpath "@loader_path/../.." \
+  install_name_tool -add_rpath "@loader_path/.." \
     "$TCI_DST/qemu-tci-aarch64-softmmu" 2>/dev/null || true
   if [ -f "$TCI_DST/Info.plist" ]; then
     /usr/libexec/PlistBuddy \
