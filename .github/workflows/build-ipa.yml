@@ -60,7 +60,6 @@ jobs:
       - name: Build engine from source (plan A)
         id: build-engine
         if: steps.cache-engine.outputs.cache-hit != 'true' && (inputs.engine || 'source') == 'source'
-        continue-on-error: true
         run: |
           set -o pipefail
           bash scripts/build-engine.sh 2>&1 | tee engine-build.log || {
@@ -83,7 +82,7 @@ jobs:
         run: bash scripts/build-engine-gpu.sh
 
       - name: Extract engine from UTM SE (plan B / fallback)
-        if: steps.cache-engine.outputs.cache-hit != 'true' && ((inputs.engine || 'source') == 'extract' || steps.build-engine.outcome == 'failure')
+        if: steps.cache-engine.outputs.cache-hit != 'true' && (inputs.engine || 'source') == 'extract'
         run: |
           echo "::error::Engine plan A failed or extract requested: bundling UTM SE engine WITHOUT JIT. This IPA will be slow; do not publish as a JIT release."
           echo "## ⚠️ Engine: extract (UTM SE, NO JIT)" >> "$GITHUB_STEP_SUMMARY"
@@ -92,7 +91,6 @@ jobs:
       - name: Stamp engine kind into the app bundle
         run: |
           KIND="${{ inputs.engine || 'source' }}"
-          if [ "${{ steps.build-engine.outcome }}" = "failure" ]; then KIND="extract"; fi
           # Successful source build = dual engine (JIT + TCI twin)
           if [ "$KIND" = "source" ] && [ -f Frameworks/qemu-tci-aarch64-softmmu.framework/qemu-tci-aarch64-softmmu ]; then KIND="dual"; fi
           echo "$KIND" > LinovaVM/Resources/engine-kind.txt
@@ -217,11 +215,7 @@ jobs:
           {
             echo "## LinovaVM IPA"
             echo "- Size: $(du -h LinovaVM.ipa | cut -f1)"
-            if [ "${{ steps.build-engine.outcome }}" = "failure" ]; then
-              echo "- Engine: extract (plan A failed, fallback plan B)"
-            else
-              echo "- Engine: ${{ inputs.engine || 'source' }}"
-            fi
+            echo "- Engine: $(cat LinovaVM/Resources/engine-kind.txt)"
             echo "- Install: SideStore/AltStore, then enable JIT (see README)"
           } >> "$GITHUB_STEP_SUMMARY"
 

@@ -86,32 +86,47 @@ git checkout -- scripts/build_dependencies.sh patches
 # 0xE0000069 into x0 and stepping over, QEMU proceeds, and the
 # first TB execution dies inside qemu_init despite a live
 # debugger + tunnel (P_TRACED/CS_DEBUGGED true on device).
-# Patch the UTM patch file itself, keeping its line count so
-# hunk headers stay valid: after brk #0x69, if x0 is the
+# Append a hunk to the UTM qemu patch file: after brk #0x69, if x0 is the
 # sentinel, fall through to the universal protocol
 # (brk #0xf00d, x16=1 CMD_PREPARE_REGION, x0=addr, x1=len).
 # legacy.js prepares on 0x69 and leaves x0 != sentinel, so
 # both scripts now work; legacy.js remains preferred.
 python3 - <<'PYEOF'
-import glob, pathlib, re, sys
-# Replace only the brk line (line count preserved, hunk headers
-# stay valid); x0/x1 were set by the two preceding mov lines.
-pat = re.compile(r'(?m)^\+.*brk #0x69.*$')
-repl = ('+         "brk #0x69\\n" "movz x2, #0x69\\n" '
-        '"movk x2, #0xe000, lsl #16\\n" "cmp x0, x2\\n" "b.ne 1f\\n" '
-        '"mov x0, %0\\n" "mov x1, %1\\n" "mov x16, #1\\n" '
-        '"brk #0xf00d\\n" "1:\\n" :: "r" (addr), "r" (len) '
-        ': "x0", "x1", "x2", "x16", "cc", "memory");')
+import glob, pathlib, sys
+# The brk #0x69 code lives in the utmapp/qemu fork tarball
+# (tcg/region.c), NOT in UTM's patches/ — the previous regex
+# search over patches/qemu-*-utm.patch found 0 hits and every
+# source build since d453545 died in 1s and fell back to the
+# extract engine (CI runs 43-45, annotations). download() in
+# build_dependencies.sh applies patches/<qemu-name>.patch to
+# the unpacked tarball, so append a real hunk for
+# tcg/region.c to that patch file. Verified locally against
+# qemu-10.0.12-utm.tar.xz: patch -p1 applies, line 658.
+hunk = """diff --git a/tcg/region.c b/tcg/region.c
+--- a/tcg/region.c
++++ b/tcg/region.c
+@@ -654,7 +654,7 @@ static void break_prepare_jit_region(mach_vm_address_t addr, size_t len)
+ static void break_prepare_jit_region(mach_vm_address_t addr, size_t len)
+ {
+     asm ("mov x0, %0\\n"
+          "mov x1, %1\\n"
+-         "brk #0x69" :: "r" (addr), "r" (len) : "x0", "x1");
++         "brk #0x69\\n" "movz x2, #0x69\\n" "movk x2, #0xe000, lsl #16\\n" "cmp x0, x2\\n" "b.ne 1f\\n" "mov x0, %0\\n" "mov x1, %1\\n" "mov x16, #1\\n" "brk #0xf00d\\n" "1:\\n" :: "r" (addr), "r" (len) : "x0", "x1", "x2", "x16", "cc", "memory");
+ }
+ #endif
+"""
 hits = 0
 for name in glob.glob("patches/qemu-*-utm.patch"):
     p = pathlib.Path(name)
-    s, n = pat.subn(lambda m: repl, p.read_text(), count=1)
-    if n:
-        p.write_text(s)
+    s = p.read_text()
+    if "brk #0xf00d" in s:
         hits += 1
-        print(f"dual-protocol JIT patch applied to {name}")
+        continue
+    p.write_text(s.rstrip("\n") + "\n" + hunk)
+    hits += 1
+    print(f"dual-protocol JIT hunk appended to {name}")
 if hits != 1:
-    sys.exit(f"PATCH FAILED: brk #0x69 found in {hits} patch files, expected 1")
+    sys.exit(f"PATCH FAILED: qemu patch files found {hits}, expected 1")
 PYEOF
 
 python3 - <<'PYEOF'

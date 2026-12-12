@@ -50,12 +50,10 @@ else
     extract) bash scripts/fetch-engine.sh ;;
     gpu) bash scripts/build-engine-gpu.sh ;;  # без молчаливого фолбэка, docs/GPU.md
     source)
-      if ! bash scripts/build-engine.sh; then
-        echo "WARNING: plan A failed, using extracted UTM SE engine (plan B)"
-        rm -rf Frameworks
-        bash scripts/fetch-engine.sh
-        ACTUAL="extract"
-      fi
+      # No silent extract fallback: a failed source build must
+      # fail the CI, not ship a no-JIT IPA labelled as a release
+      # (runs 43-45). Extract only when ENGINE=extract explicitly.
+      bash scripts/build-engine.sh
       ;;
   esac
   test -f Frameworks/qemu-aarch64-softmmu.framework/qemu-aarch64-softmmu || {
