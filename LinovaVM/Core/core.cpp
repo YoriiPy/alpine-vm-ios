@@ -674,4 +674,137 @@ uint64_t core_pacer_delay_ns(const CorePacer *p, uint64_t now_ns,
     return delay > kMaxDelayNs ? kMaxDelayNs : delay;
 }
 
+// ---- Lock-free input queue (see core.h) -------------------------------
+// Monotonic head/tail counters (never wrap in practice), slot =
+// counter & mask, empty head==tail, full tail-head==cap. Each
+// counter is written by one thread only, so no CAS: producer
+// writes the slot, then tail.store(release); consumer
+// tail.load(acquire), reads, head.store(release); producer
+// head.load(acquire) before overwriting a slot. Each side caches
+// the other's counter and only re-reads it when the ring looks
+// full/empty, so the common path touches no foreign cache line.
+// head and tail sit on separate 128-byte lines (Apple Silicon
+// line size) for the same reason.
+struct CoreInputQueue {
+    CoreInputEvent *slots;
+    size_t cap;   // power of two
+    size_t mask;
+    alignas(128) std::atomic<uint64_t> tail;  // producer-owned
+    uint64_t cached_head;                     // producer only
+    alignas(128) std::atomic<uint64_t> head;  // consumer-owned
+    uint64_t cached_tail;                     // consumer only
+    std::atomic<uint64_t> dropped;
+};
+
+CoreInputQueue *core_input_create(size_t capacity) {
+    if (capacity == 0) return nullptr;
+    size_t cap = 16;
+    while (cap < capacity) cap <<= 1;
+    auto *q = new CoreInputQueue;
+    q->slots = new CoreInputEvent[cap]();
+    q->cap = cap;
+    q->mask = cap - 1;
+    q->tail.store(0, std::memory_order_relaxed);
+    q->head.store(0, std::memory_order_relaxed);
+    q->cached_head = 0;
+    q->cached_tail = 0;
+    q->dropped.store(0, std::memory_order_relaxed);
+    return q;
+}
+
+void core_input_destroy(CoreInputQueue *q) {
+    if (!q) return;
+    delete[] q->slots;
+    delete q;
+}
+
+int core_input_push(CoreInputQueue *q, CoreInputEvent ev) {
+    if (!q) return 0;
+    const uint64_t tail = q->tail.load(std::memory_order_relaxed);
+    if (tail - q->cached_head >= q->cap) {
+        q->cached_head = q->head.load(std::memory_order_acquire);
+        if (tail - q->cached_head >= q->cap) {
+            q->dropped.fetch_add(1, std::memory_order_relaxed);
+            return 0;
+        }
+    }
+    q->slots[tail & q->mask] = ev;
+    q->tail.store(tail + 1, std::memory_order_release);
+    return 1;
+}
+
+int core_input_drain_msgs(CoreInputQueue *q, uint8_t *out,
+                          int out_cap, int max_events,
+                          int *events_out) {
+    if (events_out) *events_out = 0;
+    if (!q || !out || out_cap < 6 || max_events <= 0) return 0;
+    uint64_t head = q->head.load(std::memory_order_relaxed);
+    // Drain is batched, so always refresh tail: a stale cached
+    // tail would leave fresh events for a later drain that may
+    // never be scheduled. (Producer side keeps its cache: a
+    // stale head only looks fuller and refreshes on full.)
+    q->cached_tail = q->tail.load(std::memory_order_acquire);
+    uint64_t avail = q->cached_tail - head;
+    if (avail > (uint64_t)max_events) avail = (uint64_t)max_events;
+    int bytes = 0;
+    int consumed = 0;
+    // A pointer event is emitted only when the next event is not
+    // a same-buttons pointer (coalesce to last position) — so
+    // hold one pending pointer while scanning.
+    bool have_pending = false;
+    CoreInputEvent pending{};
+    // consumed counts an event only once its effect is emitted
+    // or it was collapsed away; a pending pointer that cannot
+    // flush (out full) stays queued for the next drain.
+    auto flush_pending = [&]() -> bool {
+        if (!have_pending) return true;
+        if (bytes + 6 > out_cap) return false;
+        bytes += core_pointer_msg(out + bytes, pending.x,
+                                  pending.y, pending.buttons);
+        have_pending = false;
+        consumed++;
+        return true;
+    };
+    for (uint64_t i = 0; i < avail; i++) {
+        const CoreInputEvent ev = q->slots[(head + i) & q->mask];
+        if (ev.type == 1 && have_pending
+            && ev.buttons == pending.buttons) {
+            pending = ev;  // collapse move, keep last position
+            consumed++;    // the superseded position
+            continue;
+        }
+        if (!flush_pending()) break;
+        if (ev.type == 1) {
+            pending = ev;
+            have_pending = true;
+        } else if (ev.type == 2 || ev.type == 3) {
+            if (bytes + 8 > out_cap) break;
+            bytes += core_key_msg(out + bytes, ev.keysym,
+                                  ev.type == 2 ? 1 : 0);
+            consumed++;
+        } else {
+            consumed++;  // unknown type: skip, never wedge queue
+        }
+    }
+    flush_pending();
+    if (consumed > 0) {
+        head += (uint64_t)consumed;
+        q->head.store(head, std::memory_order_release);
+    }
+    if (events_out) *events_out = consumed;
+    return bytes;
+}
+
+size_t core_input_pending(const CoreInputQueue *q) {
+    if (!q) return 0;
+    const uint64_t tail = q->tail.load(std::memory_order_acquire);
+    const uint64_t head = q->head.load(std::memory_order_acquire);
+    return (size_t)(tail - head);
+}
+
+uint64_t core_input_dropped(const CoreInputQueue *q) {
+    if (!q) return 0;
+    return q->dropped.load(std::memory_order_relaxed);
+}
+
 }  // extern "C"

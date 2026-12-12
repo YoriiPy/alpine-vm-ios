@@ -199,6 +199,48 @@ uint64_t core_pacer_delay_ns(const CorePacer *p, uint64_t now_ns,
                              uint64_t last_publish_ns,
                              uint64_t interval_ns);
 
+// ---- Lock-free input queue (SPSC) --------------------------------------
+// One producer (UI thread: touches, keyboard, gamepad skins), one
+// consumer (the VNC send queue, sole socket writer for input).
+// Replaces the NSLock + 4 ms DispatchWorkItem pointer coalescing:
+// the UI thread never waits on the socket path, and coalescing
+// moves to the consumer, which collapses everything queued into
+// ONE write. A single ordered channel also guarantees press/
+// release order across keys+pointer, which two separate locks
+// never did. Honest scope: input is tens of events/s, this is
+// about never blocking UI and about ordering, not throughput.
+//
+// Overflow policy is the caller's: push returns 0 when full.
+// Pointer moves may drop (the next move replaces them); key and
+// button-change events must not — the caller falls back to a
+// direct send rather than risk a stuck key in the guest.
+typedef struct {
+    uint8_t type;      // 1 = pointer, 2 = key down, 3 = key up
+    uint8_t buttons;   // pointer only
+    uint16_t reserved;
+    int32_t x, y;      // pointer only
+    uint32_t keysym;   // key only
+} CoreInputEvent;      // 16 bytes, no timestamp: order is the queue
+
+typedef struct CoreInputQueue CoreInputQueue;
+// capacity rounded up to a power of two (min 16); 0 returns NULL.
+CoreInputQueue *core_input_create(size_t capacity);
+void core_input_destroy(CoreInputQueue *q);
+// Producer thread only. Returns 1 queued, 0 full (counted as
+// dropped) or NULL queue. Never blocks, never allocates.
+int core_input_push(CoreInputQueue *q, CoreInputEvent ev);
+// Consumer thread only. Drain up to max_events into RFB messages
+// in out (needs max_events * 8 bytes), coalescing consecutive
+// pointer events with unchanged buttons to the last position —
+// button changes and keys are never coalesced away. Returns
+// bytes written; *events_out (if non-NULL) gets events consumed,
+// which is >= messages written. Stops early only if out is full.
+int core_input_drain_msgs(CoreInputQueue *q, uint8_t *out,
+                          int out_cap, int max_events,
+                          int *events_out);
+size_t core_input_pending(const CoreInputQueue *q);
+uint64_t core_input_dropped(const CoreInputQueue *q);
+
 #ifdef __cplusplus
 }
 #endif

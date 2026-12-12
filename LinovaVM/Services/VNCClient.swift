@@ -84,15 +84,22 @@ final class VNCClient: ObservableObject {
     /// allocation; 512 rects cover any real framebuffer).
     private var uploadRects = [CoreRect](
         repeating: CoreRect(x: 0, y: 0, w: 0, h: 0), count: 512)
-    /// Pointer coalescing (BOOST): touch drags fire far faster
-    /// than the guest can consume; moves with unchanged buttons
-    /// inside 4 ms collapse into one RFB message. Button changes
-    /// always go out immediately — clicks are never delayed.
-    private var lastPointerSend = Date.distantPast
+    /// Lock-free input queue (BOOST): UI thread pushes pointer/
+    /// key events into a C++ SPSC ring, the send queue drains
+    /// them coalesced into one write. Replaces NSLock + 4 ms
+    /// DispatchWorkItem coalescing: UI never waits on the socket
+    /// path, drag moves collapse at the consumer, and one ordered
+    /// channel guarantees press/release order. Producer side is
+    /// the UI thread only (gamepad skins included); a future
+    /// Bluetooth controller must hop to main before pushing.
+    private let inputQueue = core_input_create(1024)
+    /// Producer-only: decides whether a full-queue pointer event
+    /// is a droppable move (buttons unchanged) or a click that
+    /// must fall back to a direct send.
     private var lastPointerButtons: UInt8 = 0
-    private var pendingPointer: (x: Int, y: Int, buttons: UInt8)?
-    private var pointerFlush: DispatchWorkItem?
-    private let pointerLock = NSLock()
+    /// Drain scratch, touched only on sendQueue (1024 events x
+    /// 8-byte key message worst case).
+    private var inputDrainBuf = [UInt8](repeating: 0, count: 8192)
     /// Measured presentation rate (BOOST: honest FPS for the
     /// governor/HUD instead of a guessed number).
     private var fpsMeter = core_fps_make()
@@ -147,6 +154,19 @@ final class VNCClient: ObservableObject {
         // and closes its own socket. Closing here would let the
         // fd number be reused while that thread still holds it.
         if old >= 0 { shutdown(old, Int32(SHUT_RDWR)) }
+        // Drop queued input so it cannot replay on reconnect;
+        // ordered on sendQueue ahead of any later drain.
+        sendQueue.async { [weak self] in
+            guard let self else { return }
+            var buf = [UInt8](repeating: 0, count: 8192)
+            while core_input_pending(self.inputQueue) > 0 {
+                _ = buf.withUnsafeMutableBufferPointer {
+                    core_input_drain_msgs(self.inputQueue,
+                                          $0.baseAddress,
+                                          Int32($0.count), 1024, nil)
+                }
+            }
+        }
         DispatchQueue.main.async { self.connected = false }
     }
 
@@ -168,53 +188,73 @@ final class VNCClient: ObservableObject {
     // MARK: - Input
 
     func pointer(x: Int, y: Int, buttons: UInt8) {
-        pointerLock.lock()
-        let now = Date()
-        let coalesce = buttons == lastPointerButtons
-            && now.timeIntervalSince(lastPointerSend) < 0.004
-        if coalesce {
-            pendingPointer = (x, y, buttons)
-            if pointerFlush == nil {
-                let work = DispatchWorkItem { [weak self] in
-                    guard let self else { return }
-                    self.pointerLock.lock()
-                    let pending = self.pendingPointer
-                    self.pendingPointer = nil
-                    self.pointerFlush = nil
-                    self.pointerLock.unlock()
-                    if let pending {
-                        self.sendPointer(x: pending.x, y: pending.y,
-                                         buttons: pending.buttons)
-                    }
-                }
-                pointerFlush = work
-                DispatchQueue.global(qos: .userInteractive)
-                    .asyncAfter(deadline: .now() + 0.004, execute: work)
-            }
-            pointerLock.unlock()
-            return
-        }
-        pendingPointer = nil
-        pointerFlush?.cancel()
-        pointerFlush = nil
-        lastPointerSend = now
+        let droppableMove = buttons == lastPointerButtons
         lastPointerButtons = buttons
-        pointerLock.unlock()
-        sendPointer(x: x, y: y, buttons: buttons)
-    }
-
-    private func sendPointer(x: Int, y: Int, buttons: UInt8) {
-        var msg = [UInt8](repeating: 0, count: 6)
-        _ = msg.withUnsafeMutableBufferPointer {
-            core_pointer_msg($0.baseAddress, Int32(x), Int32(y), buttons)
+        let ev = CoreInputEvent(type: 1, buttons: buttons,
+                                reserved: 0, x: Int32(x),
+                                y: Int32(y), keysym: 0)
+        if core_input_push(inputQueue, ev) == 1 {
+            scheduleInputDrainIfNeeded()
+        } else if !droppableMove {
+            // Queue full (consumer stalled past 1024 events):
+            // a click must never vanish — direct send, order
+            // vs queued moves is the lesser evil vs stuck button.
+            sendPointerDirect(x: x, y: y, buttons: buttons)
         }
-        send(&msg)
+        // Droppable move on a full queue: next move replaces it.
     }
 
     func key(_ keysym: UInt32, down: Bool) {
-        var msg = [UInt8](repeating: 0, count: 8)
+        let ev = CoreInputEvent(type: down ? 2 : 3, buttons: 0,
+                                reserved: 0, x: 0, y: 0,
+                                keysym: keysym)
+        if core_input_push(inputQueue, ev) == 1 {
+            scheduleInputDrainIfNeeded()
+        } else {
+            var msg = [UInt8](repeating: 0, count: 8)
+            _ = msg.withUnsafeMutableBufferPointer {
+                core_key_msg($0.baseAddress, keysym, down ? 1 : 0)
+            }
+            send(&msg)
+        }
+    }
+
+    /// Schedule a drain only when this push made the queue
+    /// non-empty; the drain itself reschedules if events landed
+    /// while it was writing, so nothing strands and ordering vs
+    /// typeText/clipboard blocks on sendQueue is preserved.
+    private func scheduleInputDrainIfNeeded() {
+        guard core_input_pending(inputQueue) == 1 else { return }
+        sendQueue.async { [weak self] in self?.drainInput() }
+    }
+
+    /// sendQueue only: coalesce everything queued into one write.
+    private func drainInput() {
+        var consumed: Int32 = 0
+        let n = inputDrainBuf.withUnsafeMutableBufferPointer { buf in
+            core_input_drain_msgs(inputQueue, buf.baseAddress,
+                                  Int32(buf.count), 1024, &consumed)
+        }
+        if n > 0 {
+            fdLock.lock()
+            let socketFD = fd
+            fdLock.unlock()
+            if socketFD >= 0 {
+                var msg = Array(inputDrainBuf[..<Int(n)])
+                send(&msg, to: socketFD)
+            }
+            // fd < 0: disconnected — drained and discarded, so
+            // stale input never replays into the next session.
+        }
+        if core_input_pending(inputQueue) > 0 {
+            sendQueue.async { [weak self] in self?.drainInput() }
+        }
+    }
+
+    private func sendPointerDirect(x: Int, y: Int, buttons: UInt8) {
+        var msg = [UInt8](repeating: 0, count: 6)
         _ = msg.withUnsafeMutableBufferPointer {
-            core_key_msg($0.baseAddress, keysym, down ? 1 : 0)
+            core_pointer_msg($0.baseAddress, Int32(x), Int32(y), buttons)
         }
         send(&msg)
     }

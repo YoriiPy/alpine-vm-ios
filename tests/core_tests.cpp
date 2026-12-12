@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstring>
 #include <vector>
+#include <thread>
 
 namespace {
 
@@ -344,6 +345,104 @@ void test_pacer() {
            && p.ema_transfer_ns < 5 * MS);
 }
 
+void test_input_queue() {
+    assert(core_input_create(0) == nullptr);
+    assert(core_input_push(nullptr, CoreInputEvent{}) == 0);
+    CoreInputQueue *q = core_input_create(1024);
+    assert(q && core_input_pending(q) == 0);
+    uint8_t out[8192];
+    int consumed = -1;
+    assert(core_input_drain_msgs(q, out, sizeof out, 1024,
+                                 &consumed) == 0 && consumed == 0);
+    auto ptr = [](int x, int y, uint8_t b) {
+        CoreInputEvent e{}; e.type = 1; e.x = x; e.y = y;
+        e.buttons = b; return e;
+    };
+    auto key = [](uint32_t ks, bool down) {
+        CoreInputEvent e{}; e.type = down ? 2 : 3;
+        e.keysym = ks; return e;
+    };
+    // Drag coalescing: 3 moves same buttons -> 1 msg, last pos.
+    // Button change and keys never coalesce; order preserved.
+    core_input_push(q, ptr(10, 10, 0));
+    core_input_push(q, ptr(20, 20, 0));
+    core_input_push(q, ptr(30, 30, 0));
+    core_input_push(q, ptr(30, 30, 1));   // press
+    core_input_push(q, key(0x61, true));
+    core_input_push(q, key(0x61, false));
+    core_input_push(q, ptr(30, 30, 0));   // release
+    assert(core_input_pending(q) == 7);
+    int n = core_input_drain_msgs(q, out, sizeof out, 1024,
+                                  &consumed);
+    assert(consumed == 7 && core_input_pending(q) == 0);
+    // 3 pointer msgs (6 B) + 2 key msgs (8 B) = 34
+    assert(n == 34);
+    assert(out[0] == 5 && out[1] == 0);              // move, no btn
+    assert((out[2] << 8 | out[3]) == 30);            // last x wins
+    assert(out[6] == 5 && out[7] == 1);              // press
+    assert(out[12] == 4 && out[13] == 1);            // key down
+    assert(out[20] == 4 && out[21] == 0);            // key up
+    assert(out[28] == 5 && out[29] == 0);            // release
+    // max_events caps consumption; rest stays queued in order.
+    for (int i = 0; i < 5; i++) core_input_push(q, key(0x62, true));
+    n = core_input_drain_msgs(q, out, sizeof out, 2, &consumed);
+    assert(n == 16 && consumed == 2 && core_input_pending(q) == 3);
+    n = core_input_drain_msgs(q, out, sizeof out, 1024, &consumed);
+    assert(n == 24 && consumed == 3);
+    // Small out buffer: nothing lost, pending pointer re-queued.
+    core_input_push(q, ptr(1, 2, 0));
+    core_input_push(q, key(0x63, true));
+    n = core_input_drain_msgs(q, out, 6, 1024, &consumed);
+    assert(n == 6 && consumed == 1 && core_input_pending(q) == 1);
+    n = core_input_drain_msgs(q, out, sizeof out, 1024, &consumed);
+    assert(n == 8 && consumed == 1 && core_input_pending(q) == 0);
+    core_input_destroy(q);
+    // Full ring: push fails + counted, wraparound keeps order.
+    q = core_input_create(16);
+    for (int i = 0; i < 16; i++)
+        assert(core_input_push(q, key(0x100 + i, true)) == 1);
+    assert(core_input_push(q, key(0x999, true)) == 0);
+    assert(core_input_dropped(q) == 1);
+    n = core_input_drain_msgs(q, out, sizeof out, 4, &consumed);
+    assert(consumed == 4);
+    for (int i = 0; i < 4; i++)
+        assert(core_input_push(q, key(0x200 + i, true)) == 1);
+    n = core_input_drain_msgs(q, out, sizeof out, 1024, &consumed);
+    assert(consumed == 16 && n == 128);
+    assert((out[7] | out[6] << 8) == 0x104);         // 5th original
+    assert((out[127] | out[126] << 8) == 0x203);     // last wrapped
+    core_input_destroy(q);
+    // Two threads: 2M key events, none lost/reordered/duplicated.
+    q = core_input_create(1024);
+    const int total = 2000000;
+    std::thread producer([&] {
+        for (int i = 0; i < total; i++) {
+            CoreInputEvent e{}; e.type = 2; e.keysym = (uint32_t)i;
+            while (!core_input_push(q, e)) std::this_thread::yield();
+        }
+    });
+    uint32_t expect = 0;
+    std::vector<uint8_t> buf(1024 * 8);
+    while (expect < (uint32_t)total) {
+        int c = 0;
+        int bytes = core_input_drain_msgs(
+            q, buf.data(), (int)buf.size(), 1024, &c);
+        assert(bytes == c * 8);
+        for (int i = 0; i < c; i++) {
+            const uint8_t *m = buf.data() + i * 8;
+            uint32_t ks = (uint32_t)m[4] << 24 | (uint32_t)m[5] << 16
+                        | (uint32_t)m[6] << 8 | m[7];
+            assert(ks == expect);
+            expect++;
+        }
+        if (c == 0) std::this_thread::yield();
+    }
+    producer.join();
+    assert(core_input_pending(q) == 0);
+    core_input_destroy(q);
+    core_input_destroy(nullptr);
+}
+
 }  // namespace
 
 int main() {
@@ -363,6 +462,7 @@ int main() {
     test_copy_rect_overlap();
     test_audio_ring();
     test_pacer();
+    test_input_queue();
     std::printf("core_tests: all passed\n");
     return 0;
 }
