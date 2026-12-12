@@ -876,6 +876,7 @@ final class VMController: ObservableObject {
             UserDefaults.standard.synchronize()
             lastError = "Ошибка запуска: \(error.localizedDescription)"
             bootStatus = lastError
+            Stability.journalNow("launch clean error mode=\(mode.rawValue): \(error.localizedDescription)")
             append("Ошибка запуска: \(error.localizedDescription)\n")
             state = .error
         }

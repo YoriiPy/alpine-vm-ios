@@ -78,7 +78,8 @@ final class Engine {
         case alreadyRan
         case alreadyRunning
         case lowMemory
-        case badSocketPath
+        case badSocketPath(String)
+        case noFreePort(String)
         case jitNotLive
         case tciLoadFailed(String)
         var errorDescription: String? {
@@ -89,8 +90,10 @@ final class Engine {
                 return "Linux уже запускается."
             case .lowMemory:
                 return "Мало памяти."
-            case .badSocketPath:
-                return "Ошибка запуска."
+            case .badSocketPath(let why):
+                return "Сокет консоли: \(why)"
+            case .noFreePort(let why):
+                return "Порт: \(why)"
             case .jitNotLive:
                 return "Нет JIT и нет TCI."
             case .tciLoadFailed(let why):
@@ -310,23 +313,54 @@ final class Engine {
             || (availNowMB == 0 && plannedMB > 1024) {
             throw EngineError.lowMemory
         }
+        // sun_path is 104 bytes. LiveContainer tmp paths run
+        // ~99-107 bytes with the old socket names, so the
+        // 1.5.21 length guard refused EVERY launch with a
+        // generic "Ошибка запуска." before qemu_init (no
+        // crash, no guest-started journal line). Never refuse
+        // for a name we chose: relocate to short names in
+        // tmp, and only fail with the exact lengths shown.
+        var paths = paths
+        if paths.serialSocket.path.utf8.count >= 100
+            || paths.qmpSocket.path.utf8.count >= 100 {
+            let tmp = FileManager.default.temporaryDirectory
+            let ser = tmp.appendingPathComponent("lv-ser.sock")
+            let qmp = tmp.appendingPathComponent("lv-qmp.sock")
+            Stability.journalNow(
+                "socket paths too long (serial=\(paths.serialSocket.path.utf8.count) qmp=\(paths.qmpSocket.path.utf8.count) bytes), relocated to \(ser.path) / \(qmp.path)")
+            paths.serialSocket = ser
+            paths.qmpSocket = qmp
+        }
         guard paths.serialSocket.path.utf8.count < 100,
               paths.qmpSocket.path.utf8.count < 100 else {
-            throw EngineError.badSocketPath
+            throw EngineError.badSocketPath(
+                "путь сокета длиннее 100 байт даже с коротким именем: serial=\(paths.serialSocket.path) (\(paths.serialSocket.path.utf8.count) байт), qmp=\(paths.qmpSocket.path) (\(paths.qmpSocket.path.utf8.count) байт). Запуск отменён до QEMU.")
         }
+        // Port probe is advisory, never a hard gate: if every
+        // bind probe fails (sandbox/LiveContainer may deny
+        // the probe itself), fall back to the preferred port
+        // and let QEMU try, exactly as pre-1.5.21 launches
+        // that reached qemu_init. A probe stricter than QEMU
+        // turned a working launch into a clean error screen.
         if config.enableGraphics {
-            guard let port = Self.freePort(
-                preferred: config.vncPort, range: 5900...5999)
-            else { throw EngineError.badSocketPath }
-            config.vncPort = port
-            selectedVNCPort = port
+            if let port = Self.freePort(
+                preferred: config.vncPort, range: 5900...5999) {
+                config.vncPort = port
+            } else {
+                Stability.journalNow(
+                    "VNC port probe failed for 5900-5999 (errno=\(Self.lastProbeErrno)), using preferred \(config.vncPort)")
+            }
+            selectedVNCPort = config.vncPort
         }
         if config.enableNetwork, config.sshForwarding {
-            guard let port = Self.freePort(
-                preferred: config.sshPort, range: 2222...2321)
-            else { throw EngineError.badSocketPath }
-            config.sshPort = port
-            selectedSSHPort = port
+            if let port = Self.freePort(
+                preferred: config.sshPort, range: 2222...2321) {
+                config.sshPort = port
+            } else {
+                Stability.journalNow(
+                    "SSH port probe failed for 2222-2321 (errno=\(Self.lastProbeErrno)), using preferred \(config.sshPort)")
+            }
+            selectedSSHPort = config.sshPort
         }
         if mode == .tci, JITManager.engineKind != "extract",
            !JITManager.hasTCIEngine {
@@ -519,24 +553,34 @@ final class Engine {
         qmpCommand("system_powerdown")
     }
 
+    private(set) static var lastProbeErrno: Int32 = 0
+
     private static func freePort(preferred: Int,
                                  range: ClosedRange<Int>) -> Int? {
         func available(_ port: Int) -> Bool {
             let fd = socket(AF_INET, SOCK_STREAM, 0)
-            guard fd >= 0 else { return false }
+            guard fd >= 0 else {
+                lastProbeErrno = errno
+                return false
+            }
             defer { close(fd) }
+            var reuse: Int32 = 1
+            setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse,
+                       socklen_t(MemoryLayout<Int32>.size))
             var addr = sockaddr_in()
             addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
             addr.sin_family = sa_family_t(AF_INET)
             addr.sin_port = in_port_t(UInt16(port)).bigEndian
             addr.sin_addr.s_addr = inet_addr("127.0.0.1")
-            return withUnsafePointer(to: &addr) {
+            let rc = withUnsafePointer(to: &addr) {
                 $0.withMemoryRebound(to: sockaddr.self,
                                      capacity: 1) {
                     bind(fd, $0,
                          socklen_t(MemoryLayout<sockaddr_in>.size))
                 }
-            } == 0
+            }
+            if rc != 0 { lastProbeErrno = errno }
+            return rc == 0
         }
         if available(preferred) { return preferred }
         for port in range where port != preferred {

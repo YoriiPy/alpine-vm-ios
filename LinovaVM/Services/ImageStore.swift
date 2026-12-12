@@ -97,10 +97,10 @@ actor ImageStore {
     var sharedFolder: URL { documents.appendingPathComponent("Shared", isDirectory: true) }
     var snapshotsFolder: URL { documents.appendingPathComponent("Snapshots", isDirectory: true) }
     var serialSocket: URL {
-        FileManager.default.temporaryDirectory.appendingPathComponent("alpine-serial.sock")
+        FileManager.default.temporaryDirectory.appendingPathComponent("lv-ser.sock")
     }
     var qmpSocket: URL {
-        FileManager.default.temporaryDirectory.appendingPathComponent("alpine-qmp.sock")
+        FileManager.default.temporaryDirectory.appendingPathComponent("lv-qmp.sock")
     }
     /// FIFO the QEMU wav audiodev writes guest PCM into
     /// (see GuestAudio); tmp, never persisted.
