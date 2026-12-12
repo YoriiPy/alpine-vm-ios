@@ -134,7 +134,7 @@ struct VMConfig: Codable, Equatable {
         case resolution, governorAggressiveness, thermalLimit, autoPauseEnabled
         case autoSnapshotMode, autoSnapshotKeep, clipboardSync, mouseMode
         case soundEnabled, sshForwarding, idleSaverEnabled, idleTimeoutSec
-        case customProfileName, fullscreenDefault
+        case customProfileName, fullscreenDefault, allowNoJITLaunch
     }
 
     init() {}
@@ -175,6 +175,7 @@ struct VMConfig: Codable, Equatable {
         idleTimeoutSec = try c.decodeIfPresent(Int.self, forKey: .idleTimeoutSec) ?? 180
         customProfileName = try c.decodeIfPresent(String.self, forKey: .customProfileName) ?? "Своя"
         fullscreenDefault = try c.decodeIfPresent(Bool.self, forKey: .fullscreenDefault) ?? false
+        allowNoJITLaunch = try c.decodeIfPresent(Bool.self, forKey: .allowNoJITLaunch) ?? false
         sanitize()
     }
 
@@ -247,6 +248,10 @@ struct VMConfig: Codable, Equatable {
     /// bars) from app launch. Display preference only — not
     /// profile-owned, profiles never flip it.
     var fullscreenDefault: Bool = false
+    /// Honest no-JIT launch: slow interpreter/legacy path where
+    /// the engine supports it; on iOS 26/27 TXM source engine it
+    /// shows instructions instead of crashing in qemu_init.
+    var allowNoJITLaunch: Bool = false
 
     var profileDisplayName: String {
         profile == .custom && !customProfileName.isEmpty
@@ -275,7 +280,10 @@ struct VMConfig: Codable, Equatable {
     var minimalDevices: Bool = false
     var displayOverrideWidth: Int? = nil
     var displayOverrideHeight: Int? = nil
-    var effectiveCores: Int { max(1, min(cpuCores, cpuOverride ?? cpuCores)) }
+    var effectiveCores: Int {
+        let host = max(1, ProcessInfo.processInfo.processorCount)
+        return max(1, min(cpuCores, cpuOverride ?? cpuCores, host))
+    }
     /// An explicit override may go below the 64 MB profile floor:
     /// safe/crash-ladder launches ask for 32/16/8 MB on purpose, and
     /// clamping them back up to 64 silently defeated the shrink

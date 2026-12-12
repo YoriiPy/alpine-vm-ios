@@ -326,6 +326,7 @@ struct SettingsView: View {
     @ViewBuilder private var section11: some View {
         Section(header: SectionTitle(text: "Стабильность", icon: "shield.fill", color: .green)) {
             Toggle("Безопасный режим запуска", isOn: $vm.config.safeMode)
+            Toggle("Запуск без JIT (медленно, где возможно)", isOn: $vm.config.allowNoJITLaunch)
             Text("1 ядро, 512 МБ, программная графика — для восстановления после сбоев профиля или экспериментальной графики. Перед стартом проверяются свободное место, диск и память; обрыв экрана сам переподключается.")
                 .font(.footnote).foregroundStyle(.secondary)
             Button("Экспорт журнала аварий") {

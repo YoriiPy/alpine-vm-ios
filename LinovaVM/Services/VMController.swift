@@ -465,9 +465,12 @@ final class VMController: ObservableObject {
         let justDownloaded = UserDefaults.standard
             .bool(forKey: "imageJustDownloaded")
         jitAttachedNow = JITManager.isDebuggerAttachedNow
+        let jitReady = JITManager.isReadyNow
+        let noJITOK = config.allowNoJITLaunch && JITManager.canRunWithoutJIT
         if (JITManager.engineKind == "source" || JITManager.engineKind == "gpu"),
            #available(iOS 26.0, *),
-           !jitAttachedNow || (justDownloaded && !continuingAfterJITWait) {
+           !noJITOK,
+           !jitReady || (justDownloaded && !continuingAfterJITWait) {
             // Not an error and not a crash: pause here. The
             // image is already downloaded (that part works
             // without LocalDevVPN); the user can now turn
@@ -479,6 +482,9 @@ final class VMController: ObservableObject {
             jitWaitManualOnly = justDownloaded
             if justDownloaded, !continuingAfterJITWait {
                 jitWaitCountdown = 15
+            }
+            if config.allowNoJITLaunch, !JITManager.canRunWithoutJIT {
+                append("[Без JIT] \(JITManager.noJITExplanation)\n")
             }
             bootStatus = jitWaitManualOnly
                 ? "Образ скачан. Если качал через другой VPN — выключи его, включи LocalDevVPN и проверь StikDebug (legacy.js), затем нажми «JIT включён — продолжить». Сам запуск не пойдёт: P_TRACED мог остаться от мёртвого туннеля."
@@ -533,6 +539,16 @@ final class VMController: ObservableObject {
             plan = Stability.crashLadderConfig(plan.config,
                                                level: ladderLevel)
             append("[Лестница восстановления после вылета qemu_init: ступень \(ladderLevel)/3]\n")
+        }
+        if config.allowNoJITLaunch, !JITManager.isReadyNow,
+           JITManager.canRunWithoutJIT {
+            var slow = plan.config
+            slow.cpuOverride = 1
+            slow.memoryMB = min(slow.memoryMB, 512)
+            slow.jitCacheOverrideMB = 16
+            slow.graphicsMode = .software
+            plan = (config: slow,
+                    reason: "без JIT: медленный режим, 1 ядро, до 512 МБ")
         }
         append("[JIT/тепло: \(plan.reason)]\n")
         // Preflight the *planned* config: checking the full

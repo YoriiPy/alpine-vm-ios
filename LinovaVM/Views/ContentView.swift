@@ -108,6 +108,15 @@ VStack(spacing: 0) {
         .tint(.green)
         .fontWeight(.semibold)
         .disabled(vm.state == .running || vm.state == .booting || vm.state == .downloading)
+        if vm.state == .waitingJIT {
+            Button {
+                vm.config.allowNoJITLaunch = true
+                Task { await vm.start() }
+            } label: {
+                Label("Без JIT", systemImage: "tortoise.fill")
+            }
+            .tint(.orange)
+        }
     }
     ToolbarItem(placement: .topBarTrailing) {
         HStack {

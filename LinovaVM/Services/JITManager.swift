@@ -177,6 +177,30 @@ enum JITManager {
         return "Вылет при запуске движка (\(facts); стадия: \(stage)). Проверь LocalDevVPN + StikDebug legacy.js (не universal.js)."
     }
 
+    /// Debugger AND tunnel both live right now: the only state
+    /// in which the TXM source engine may enter qemu_init.
+    static var isReadyNow: Bool {
+        if engineKind == "extract" { return true }
+        return isDebuggerAttachedNow && tunnelState != "none"
+    }
+
+    /// Can this engine honestly run without JIT? Extract (TCI
+    /// interpreter) always can, slowly. Source engine on
+    /// iOS < 26 can fall back. Source on iOS 26/27 TXM cannot:
+    /// executable code pages must be prepared via debugger,
+    /// otherwise first TB dies in qemu_init — no setting fixes it.
+    static var canRunWithoutJIT: Bool {
+        if engineKind == "extract" { return true }
+        if #available(iOS 26.0, *) { return false }
+        return true
+    }
+
+    static var noJITExplanation: String {
+        canRunWithoutJIT
+            ? "Запуск без JIT: медленный режим, 1 ядро, до 512 МБ. Linux загрузится, но заметно медленнее."
+            : "Без JIT на iOS 26/27 этот движок честно не запустится: Apple требует подготовку исполняемых страниц через отладчик, иначе вылет в qemu_init. Не включай JIT вручную для LiveContainer в StikDebug — в LiveContainer открой настройки LinovaVM, Launch with JIT + legacy.js (universal.js тоже поддерживается), Use LiveContainer Bundle ID, затем Run LinovaVM из LiveContainer. LocalDevVPN включён, другой VPN выключен."
+    }
+
     static var statusText: String {
         if engineKind == "extract" {
             return "В этой сборке движок UTM SE без JIT (план Б): Linux работает медленно, скрипты не помогут. Нужна сборка с движком из исходников (план А)."
