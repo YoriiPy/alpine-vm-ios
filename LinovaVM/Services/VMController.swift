@@ -105,6 +105,7 @@ final class VMController: ObservableObject {
                 normalizingConfig = false
             }
             vnc.clipboardEnabled = config.clipboardSync
+        ShopiAutoReport.flush()
             if !config.idleSaverEnabled, vnc.idleThrottled {
                 vnc.idleThrottled = false
                 applyGovernor()
@@ -187,6 +188,7 @@ final class VMController: ObservableObject {
             customProfile = saved
         }
         vnc.clipboardEnabled = config.clipboardSync
+        ShopiAutoReport.flush()
         if let data = UserDefaults.standard.data(forKey: snapshotsKey),
            let saved = try? JSONDecoder().decode([Snapshot].self, from: data) {
             snapshots = saved
@@ -244,9 +246,9 @@ final class VMController: ObservableObject {
             UserDefaults.standard.set(
                 doctor, forKey: "lastCrashDoctorReport")
             Stability.journal("crashdoctor:\n\(doctor)")
-            // 📨 Local AI prepares the ready-to-send report
-            // for Shopi by itself; sending stays manual
-            // (share/copy in settings), never automatic.
+            // 📨 Local AI prepares the report by itself and,
+            // if the user opted in with his own endpoint,
+            // sends it automatically (ShopiAutoReport).
             ShopiErrorReport.prepare()
             UserDefaults.standard.removeObject(forKey: "vmLaunchStage")
             // No console copy: the same text in the green

@@ -5,6 +5,11 @@ struct SettingsView: View {
     @EnvironmentObject var vm: VMController
     /// Simple screen by default; this opens the hood.
     @AppStorage("advancedUI") private var advancedUI = false
+    @AppStorage(ShopiAutoReport.enabledKey)
+    private var autoReport = false
+    @AppStorage(ShopiAutoReport.endpointKey)
+    private var autoReportEndpoint = ""
+    @State private var autoReportStatus = ShopiAutoReport.status
     @Environment(\.dismiss) var dismiss
     @State private var confirmReset = false
     @State private var pendingPreset: Preset?
@@ -351,6 +356,26 @@ struct SettingsView: View {
             }
             Button("📋 Копировать отчёт Шопи") {
                 ShopiErrorReport.copyToPasteboard()
+            }
+            Toggle("📨 Отправлять отчёт Шопи автоматически",
+                   isOn: $autoReport)
+            if autoReport {
+                TextField("Адрес: https://ntfy.sh/длинная-случайная-тема",
+                          text: $autoReportEndpoint)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                    .keyboardType(.URL)
+                Text("Токенов в приложении нет и не будет: адрес вводишь ты сам. Кто знает тему ntfy, тот читает её — делай длинной и случайной. Без адреса отправки нет.")
+                    .font(.footnote).foregroundStyle(.secondary)
+                Button("Проверить отправку") {
+                    ShopiAutoReport.sendTest()
+                    autoReportStatus = "Проверка отправлена в очередь…"
+                }
+                Text(autoReportStatus)
+                    .font(.footnote).foregroundStyle(.secondary)
+                    .onAppear {
+                        autoReportStatus = ShopiAutoReport.status
+                    }
             }
         }
     }

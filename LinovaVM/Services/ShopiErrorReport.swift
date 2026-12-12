@@ -5,8 +5,9 @@ import UIKit
 /// the local AI (CrashDoctor) itself: what happened, the
 /// ranked causes with evidence, how to eliminate the
 /// error completely, and what each side does next.
-/// Nothing is ever sent automatically — the user shares
-/// or copies it manually. No passwords/tokens inside.
+/// Auto-send is opt-in to a user-entered endpoint
+/// (ShopiAutoReport below); share/copy always work.
+/// No passwords/tokens inside, none embedded either.
 enum ShopiErrorReport {
     private static let key = "shopiErrorReport"
     private static let dateKey = "shopiErrorReportDate"
@@ -16,6 +17,10 @@ enum ShopiErrorReport {
     @discardableResult
     static func prepare() -> String {
         let text = build()
+        if let stage = lastStage(), !stage.isEmpty,
+           stage != "нет записанного вылета" {
+            ShopiAutoReport.enqueue(stage: stage, text: text)
+        }
         UserDefaults.standard.set(text, forKey: key)
         UserDefaults.standard.set(Date(), forKey: dateKey)
         return text
@@ -115,7 +120,7 @@ enum ShopiErrorReport {
             lines.append(String(journal.suffix(1500)))
         }
         lines.append("")
-        lines.append("Паролей и токенов в отчёте нет. Отправлен вручную Гасаном.")
+        lines.append("Паролей и токенов в отчёте нет.")
         return lines.joined(separator: "\n")
     }
 
@@ -144,5 +149,138 @@ enum ShopiErrorReport {
         }
         steps.append("Пришли этот отчёт Шопи — дальше он чинит код и выпускает сборку.")
         return steps.enumerated().map { "\($0.offset + 1). \($0.element)" }
+    }
+}
+
+/// 📨 Automatic delivery of the error report, opt-in.
+///
+/// Honest limits: there is no token in the app and there
+/// never will be — anything embedded in an IPA can be
+/// extracted, and GitHub does not accept anonymous issues.
+/// So auto-send goes to an endpoint the user enters
+/// himself (an ntfy topic URL or any https webhook that
+/// accepts a plain-text POST). No endpoint entered = no
+/// sending, ever. The endpoint is a capability: whoever
+/// knows an ntfy topic can read/spam it, so it should be
+/// long and random, or a private server. Reports queue
+/// on disk, dedup by crash stage, retry on next launch.
+enum ShopiAutoReport {
+    static let enabledKey = "shopiAutoReportEnabled"
+    static let endpointKey = "shopiAutoReportEndpoint"
+    private static let queueKey = "shopiAutoReportQueue"
+    private static let sentKey = "shopiAutoReportSentStages"
+    private static let statusKey = "shopiAutoReportStatus"
+
+    private struct Item: Codable {
+        var stage: String
+        var text: String
+    }
+
+    static var isEnabled: Bool {
+        UserDefaults.standard.bool(forKey: enabledKey)
+    }
+
+    static var endpoint: URL? {
+        let raw = (UserDefaults.standard
+            .string(forKey: endpointKey) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: raw),
+              url.scheme == "https", url.host != nil else {
+            return nil
+        }
+        return url
+    }
+
+    static var status: String {
+        UserDefaults.standard.string(forKey: statusKey)
+            ?? "Авто-отправка не настроена."
+    }
+
+    private static func loadQueue() -> [Item] {
+        guard let data = UserDefaults.standard
+            .data(forKey: queueKey),
+              let items = try? JSONDecoder()
+                .decode([Item].self, from: data) else {
+            return []
+        }
+        return items
+    }
+
+    private static func saveQueue(_ items: [Item]) {
+        // Cap: newest 5 reports, each already bounded.
+        let capped = Array(items.suffix(5))
+        if let data = try? JSONEncoder().encode(capped) {
+            UserDefaults.standard.set(data, forKey: queueKey)
+        }
+    }
+
+    private static func setStatus(_ text: String) {
+        UserDefaults.standard.set(text, forKey: statusKey)
+    }
+
+    /// Queue a crash report and try to send now.
+    /// No-op unless the user opted in AND entered an
+    /// endpoint. Same crash stage never sends twice.
+    static func enqueue(stage: String, text: String) {
+        guard isEnabled, endpoint != nil else { return }
+        let sent = UserDefaults.standard
+            .stringArray(forKey: sentKey) ?? []
+        guard !sent.contains(stage) else { return }
+        var queue = loadQueue()
+        guard !queue.contains(where: { $0.stage == stage })
+        else { flush(); return }
+        queue.append(Item(stage: stage,
+                          text: String(text.prefix(24000))))
+        saveQueue(queue)
+        flush()
+    }
+
+    /// Send everything queued. Called on launch and
+    /// after a crash report is prepared.
+    static func flush() {
+        guard isEnabled, let url = endpoint else { return }
+        let queue = loadQueue()
+        guard let item = queue.first else { return }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 15
+        req.setValue("text/plain; charset=utf-8",
+                     forHTTPHeaderField: "Content-Type")
+        // ntfy reads these; generic webhooks ignore them.
+        req.setValue("LinovaVM error report",
+                     forHTTPHeaderField: "Title")
+        req.setValue("high", forHTTPHeaderField: "Priority")
+        req.httpBody = Data(item.text.utf8)
+        URLSession.shared.dataTask(with: req) { _, resp, err in
+            let code = (resp as? HTTPURLResponse)?
+                .statusCode ?? 0
+            DispatchQueue.main.async {
+                if err == nil, (200..<300).contains(code) {
+                    var sent = UserDefaults.standard
+                        .stringArray(forKey: sentKey) ?? []
+                    sent.append(item.stage)
+                    UserDefaults.standard.set(
+                        Array(sent.suffix(50)), forKey: sentKey)
+                    saveQueue(loadQueue().filter {
+                        $0.stage != item.stage
+                    })
+                    setStatus("Отчёт отправлен автоматически.")
+                    flush()
+                } else {
+                    // Stays queued; retried next launch.
+                    setStatus("Отчёт в очереди, отправка не прошла. Повтор при следующем запуске.")
+                }
+            }
+        }.resume()
+    }
+
+    /// One-tap check that the entered endpoint works.
+    static func sendTest() {
+        guard isEnabled, endpoint != nil else {
+            setStatus("Включи авто-отправку и вставь адрес.")
+            return
+        }
+        enqueue(stage: "test-\(Int(Date().timeIntervalSince1970))",
+                text: "LinovaVM: проверка авто-отправки отчёта Шопи. Если видишь это — канал работает.")
     }
 }
