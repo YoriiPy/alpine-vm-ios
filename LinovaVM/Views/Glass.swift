@@ -223,7 +223,11 @@ struct ActionTile: View {
             VStack(spacing: 5) {
                 Image(systemName: icon)
                     .font(.title3.weight(.semibold))
-                    .foregroundStyle(color)
+                    .foregroundStyle(
+                        LinearGradient(colors: [color, .purple],
+                                       startPoint: .top,
+                                       endPoint: .bottom))
+                    .shadow(color: color.opacity(0.55), radius: 5)
                 Text(title)
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.primary)
@@ -232,6 +236,7 @@ struct ActionTile: View {
             .frame(maxWidth: .infinity)
             .padding(.vertical, 10)
             .liquidGlassTinted(color, cornerRadius: 18)
+            .neonBorder(cornerRadius: 18, active: false)
         }
         .buttonStyle(FunPressStyle())
     }
@@ -256,5 +261,113 @@ struct StatusDot: View {
                 : .default, value: glow)
             .onAppear { glow = pulsing }
             .onChange(of: pulsing) { _, now in glow = now }
+    }
+}
+
+/// Neon palette for event animations: cyan -> blue -> purple
+/// -> pink. One gradient reused everywhere, cheap to render.
+enum NeonPalette {
+    static let colors: [Color] = [.cyan, .blue, .purple, .pink]
+    static var angular: AngularGradient {
+        AngularGradient(colors: colors + [.cyan], center: .center)
+    }
+    static var linear: LinearGradient {
+        LinearGradient(colors: colors,
+                       startPoint: .leading, endPoint: .trailing)
+    }
+}
+
+/// Neon ring that fills to `progress` with a glowing head:
+/// gamepad connect, JIT ready, snapshot saved.
+struct NeonRing: View {
+    let progress: Double
+    var lineWidth: CGFloat = 5
+    var body: some View {
+        ZStack {
+            Circle().stroke(Color.white.opacity(0.12),
+                            lineWidth: lineWidth)
+            Circle()
+                .trim(from: 0, to: min(1, max(0, progress)))
+                .stroke(NeonPalette.angular,
+                        style: StrokeStyle(lineWidth: lineWidth,
+                                           lineCap: .round))
+                .rotationEffect(.degrees(-90))
+                .shadow(color: .cyan.opacity(0.8), radius: 8)
+                .shadow(color: .purple.opacity(0.6), radius: 14)
+        }
+        .animation(.spring(response: 0.9, dampingFraction: 0.75),
+                   value: progress)
+    }
+}
+
+/// Celebration card when a physical gamepad connects: neon
+/// ring fills, pad icon pops, sparkles burst out. Shown for
+/// a couple of seconds over the guest, never blocks input.
+struct NeonConnectView: View {
+    let name: String
+    @State private var fill = 0.0
+    @State private var popped = false
+    var body: some View {
+        VStack(spacing: 10) {
+            ZStack {
+                NeonRing(progress: fill, lineWidth: 6)
+                    .frame(width: 104, height: 104)
+                ForEach(0..<8, id: \.self) { i in
+                    Circle()
+                        .fill(NeonPalette.colors[i % 4])
+                        .frame(width: 6, height: 6)
+                        .offset(x: cos(Double(i) * .pi / 4)
+                                    * (popped ? 66 : 30),
+                                y: sin(Double(i) * .pi / 4)
+                                    * (popped ? 66 : 30))
+                        .opacity(popped ? 0 : 1)
+                        .shadow(color: NeonPalette.colors[i % 4],
+                                radius: 5)
+                }
+                Image(systemName: "gamecontroller.fill")
+                    .font(.system(size: 40, weight: .bold))
+                    .foregroundStyle(NeonPalette.linear)
+                    .scaleEffect(popped ? 1 : 0.4)
+                    .shadow(color: .cyan.opacity(0.8), radius: 10)
+            }
+            Text("🎮 \(name)")
+                .font(.headline.weight(.bold))
+                .foregroundStyle(.white)
+            Text("Джойстик подключён")
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(.cyan)
+        }
+        .padding(22)
+        .background(Color.black.opacity(0.72),
+                    in: RoundedRectangle(cornerRadius: 28))
+        .overlay(
+            RoundedRectangle(cornerRadius: 28)
+                .strokeBorder(NeonPalette.linear, lineWidth: 1.5))
+        .shadow(color: .purple.opacity(0.55), radius: 24)
+        .allowsHitTesting(false)
+        .onAppear {
+            withAnimation(.spring(response: 0.55,
+                                  dampingFraction: 0.5)) {
+                popped = true
+            }
+            fill = 1
+        }
+    }
+}
+
+extension View {
+    /// Animated neon gradient border + glow for hero cards
+    /// and active tiles. Static gradient, spring on toggle.
+    func neonBorder(cornerRadius: CGFloat = 18,
+                    active: Bool = true) -> some View {
+        overlay(
+            RoundedRectangle(cornerRadius: cornerRadius)
+                .strokeBorder(NeonPalette.linear,
+                              lineWidth: active ? 1.5 : 0.5)
+                .opacity(active ? 0.9 : 0.25))
+            .shadow(color: active ? .cyan.opacity(0.35) : .clear,
+                    radius: active ? 10 : 0)
+            .animation(.spring(response: 0.4, dampingFraction: 0.7),
+                       value: active)
     }
 }

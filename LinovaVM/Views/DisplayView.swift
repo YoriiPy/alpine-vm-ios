@@ -40,6 +40,10 @@ struct DisplayView: View {
     @State private var resizeTask: Task<Void, Never>?
     @State private var lastSize = CGSize.zero
     @State private var gamepadMode = false
+    /// Physical gamepad: neon connect celebration + guest input.
+    @StateObject private var gamepad = GamepadMonitor()
+    @State private var showNeonConnect = false
+    @State private var neonTask: Task<Void, Never>?
     /// Selected gamepad skin (PadSkin.builtins id). Also written
     /// by GuestShortcut launch, so a game shortcut brings its pad.
     @AppStorage("padSkinId") private var padSkinId = "wasd"
@@ -107,6 +111,13 @@ struct DisplayView: View {
                 if showQuickMenu {
                     quickMenu
                         .environment(\.colorScheme, .dark)
+                        .transition(.scale(scale: 0.85)
+                            .combined(with: .opacity))
+                }
+                if showNeonConnect, let name = gamepad.connectedName {
+                    NeonConnectView(name: name)
+                        .transition(.scale(scale: 0.7)
+                            .combined(with: .opacity))
                 }
                 Color.clear
                     .allowsHitTesting(false)
@@ -161,7 +172,25 @@ struct DisplayView: View {
             .onChange(of: replay.failureCount) { _, _ in
                 replayEnabled = false
             }
-            .onAppear { syncReplay() }
+            .onAppear {
+                syncReplay()
+                gamepad.start(onKey: { vnc.key($0, down: $1) },
+                              noteInput: { vm.noteInput() })
+            }
+            .onChange(of: gamepad.connectEvent) { _, _ in
+                withAnimation(.spring(response: 0.5,
+                                      dampingFraction: 0.6)) {
+                    showNeonConnect = true
+                }
+                neonTask?.cancel()
+                neonTask = Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 2_600_000_000)
+                    guard !Task.isCancelled else { return }
+                    withAnimation(.easeOut(duration: 0.4)) {
+                        showNeonConnect = false
+                    }
+                }
+            }
         }
     }
 
@@ -377,8 +406,14 @@ struct DisplayView: View {
                 keyboardFocused.toggle()
                 showQuickMenu = false
             }
+            if let name = gamepad.connectedName {
+                StatusPill(text: "🎮 \(name)", color: .cyan)
+            }
             Button(gamepadMode ? "Выключить сенсорный геймпад" : "🎮 Сенсорный геймпад") {
-                gamepadMode.toggle()
+                withAnimation(.spring(response: 0.45,
+                                      dampingFraction: 0.65)) {
+                    gamepadMode.toggle()
+                }
                 showQuickMenu = false
             }
             Menu("🎮 Скин геймпада: \(PadSkin.builtin(id: padSkinId).name)") {

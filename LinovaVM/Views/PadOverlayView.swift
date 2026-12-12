@@ -35,24 +35,52 @@ struct PadOverlayView: View {
         .onDisappear { releaseAll() }
     }
 
+    private func neonColor(_ element: PadElement) -> Color {
+        switch element.mode {
+        case .hold: return .green
+        case .turbo: return .pink
+        case .momentary: return .cyan
+        }
+    }
+
     private func button(_ element: PadElement) -> some View {
         let diameter = 56 * element.scale
         let isActive = active.contains(element.id)
-        return Text(element.label)
-            .font(.headline.monospaced())
-            .lineLimit(1)
-            .minimumScaleFactor(0.6)
-            .frame(width: diameter, height: diameter)
-            .background(isActive ? Color.blue.opacity(0.6)
-                                 : Color.black.opacity(0.35))
-            .foregroundStyle(.white)
-            .overlay(
-                Circle().stroke(
-                    element.mode == .hold && isActive
-                        ? Color.green : Color.white.opacity(0.25),
-                    lineWidth: element.mode == .hold && isActive ? 3 : 1))
+        let neon = neonColor(element)
+        return ZStack {
+            Circle().fill(Color.black.opacity(0.4))
+            // Neon fill rises inside the button while held.
+            VStack(spacing: 0) {
+                Spacer(minLength: 0)
+                Rectangle()
+                    .fill(LinearGradient(
+                        colors: [neon.opacity(0.25), neon, .purple],
+                        startPoint: .bottom, endPoint: .top))
+                    .frame(height: diameter
+                           * (isActive ? 1 : 0.12))
+            }
             .clipShape(Circle())
-            .contentShape(Circle())
+            Text(element.label)
+                .font(.headline.monospaced())
+                .lineLimit(1)
+                .minimumScaleFactor(0.6)
+                .foregroundStyle(.white)
+                .shadow(color: neon.opacity(isActive ? 0.9 : 0.3),
+                        radius: isActive ? 8 : 2)
+        }
+        .frame(width: diameter, height: diameter)
+        .overlay(
+            Circle().stroke(
+                isActive
+                    ? AnyShapeStyle(NeonPalette.angular)
+                    : AnyShapeStyle(neon.opacity(0.45)),
+                lineWidth: isActive ? 3 : 1.5))
+        .shadow(color: neon.opacity(isActive ? 0.85 : 0.25),
+                radius: isActive ? 14 : 4)
+        .scaleEffect(isActive ? 1.14 : 1)
+        .animation(.spring(response: 0.28, dampingFraction: 0.55),
+                   value: isActive)
+        .contentShape(Circle())
             .gesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { _ in fingerDown(element) }
