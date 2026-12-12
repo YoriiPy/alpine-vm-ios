@@ -663,6 +663,38 @@ struct LoadingOverlayView: View {
         return lines.joined(separator: "\n")
     }
 
+    /// Present the AI error report in the system share
+    /// sheet immediately (one tap, no intermediate screen).
+    /// The current error line rides on top of the prepared
+    /// report so non-crash errors are not lost.
+    private func sendReportToShopi() {
+        var text = ShopiErrorReport.message()
+        if !vm.lastError.isEmpty,
+           !text.contains(vm.lastError) {
+            text = "Ошибка на экране: \(vm.lastError)\n\n" + text
+        }
+        let sheet = UIActivityViewController(
+            activityItems: [text], applicationActivities: nil)
+        guard let scene = UIApplication.shared.connectedScenes
+                .compactMap({ $0 as? UIWindowScene })
+                .first(where: {
+                    $0.activationState == .foregroundActive
+                }),
+              let root = scene.keyWindow?.rootViewController
+        else { return }
+        var top = root
+        while let presented = top.presentedViewController {
+            top = presented
+        }
+        // iPad popover anchor; harmless on iPhone.
+        sheet.popoverPresentationController?.sourceView = top.view
+        sheet.popoverPresentationController?.sourceRect =
+            CGRect(x: top.view.bounds.midX,
+                   y: top.view.bounds.midY,
+                   width: 1, height: 1)
+        top.present(sheet, animated: true)
+    }
+
     var body: some View {
         ScrollView {
             VStack(spacing: 12) {
@@ -701,6 +733,22 @@ struct LoadingOverlayView: View {
                                      ? Color.orange : Color.primary)
                     .font(.footnote)
                     .padding(.horizontal)
+                if vm.state == .error {
+                    // One tap from the error itself: the local
+                    // AI report (cause, elimination, next
+                    // steps) goes straight to the share sheet.
+                    // Nothing is sent without this tap.
+                    Button {
+                        sendReportToShopi()
+                    } label: {
+                        Label("Отправить Шопи",
+                              systemImage: "paperplane.fill")
+                            .font(.headline)
+                    }
+                    .buttonStyle(AccentPillButtonStyle(color: .purple))
+                    .accessibilityLabel(
+                        "Отправить Шопи отчёт об ошибке")
+                }
                 if vm.state == .waitingJIT {
                     JITLightning(on: vm.jitLive)
                         .padding(14)
