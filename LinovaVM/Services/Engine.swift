@@ -239,8 +239,13 @@ final class Engine {
     private var sendPendingBytes = 0
     private let sendLock = NSLock()
 
+    /// Returns the ACTUAL mode after the entry downgrade
+    /// check: controller engineMode/bootStatus must match
+    /// the engine that really runs, or the tunnel monitor
+    /// QMP-pauses a TCI guest when LocalDevVPN dies.
+    @discardableResult
     func start(config rawConfig: VMConfig, paths: Paths,
-               mode: EngineMode = .jit) throws {
+               mode: EngineMode = .jit) throws -> EngineMode {
         // Never trust numeric fields blindly (sshPort is a free
         // TextField): a negative diskGB would trap in UInt64()
         // below and an out-of-range port makes QEMU refuse to
@@ -500,10 +505,10 @@ final class Engine {
             // no tunnel, no gate — it just runs, slowly.
             let tunnelDead = !JITManager.hasLiveTunnel
             // Freshness re-check at the last moment: tunnel
-            // swapped back <2 s ago = debugserver may not
+            // swapped back <2.5 s ago (same threshold as readyStable) = debugserver may not
             // answer the brk yet (Grok root-cause report).
             let tunnelAge = JITManager.tunnelAgeSeconds
-            let tunnelFresh = tunnelAge < 2.0
+            let tunnelFresh = tunnelAge < 2.5
             if mode == .jit, #available(iOS 26.0, *),
                JITManager.engineKind != "extract",
                !JITManager.isDebuggerAttachedNow || tunnelDead
@@ -572,9 +577,9 @@ final class Engine {
                 CrashDoctor.recordLaunchOutcome(stage: stage,
                                                 success: true)
                 UserDefaults.standard.set("running", forKey: "vmLaunchStage")
-                // Crash count resets on first VNC frame
-                // (VMController), not here: jetsam between
-                // rc=0 and the frame keeps the ladder armed.
+                // Crash count resets on guest login
+                // (VMController milestone), not here: jetsam
+                // between rc=0 and login keeps ladder armed.
                 UserDefaults.standard.synchronize()
             }
             if rc == 0 {
@@ -587,6 +592,11 @@ final class Engine {
                     JITManager.qemuInitCrashCount + 1,
                     forKey: "qemuInitCrashCount")
                 CrashDoctor.recordQemuInitFailure(stage: stage)
+                // Counted once here: clear the recovery
+                // marker or next app launch counts it again
+                // and the ladder jumps two steps per crash.
+                UserDefaults.standard.set(false, forKey: "vmWasRunning")
+                UserDefaults.standard.removeObject(forKey: "vmLaunchStage")
                 UserDefaults.standard.synchronize()
                 self?.onError?("QEMU не запустился (код \(rc)).")
             }
@@ -604,6 +614,7 @@ final class Engine {
         t.qualityOfService = .userInitiated
         thread = t
         t.start()
+        return mode
     }
 
     /// Graceful ACPI powerdown via QMP; the guest shuts itself down.

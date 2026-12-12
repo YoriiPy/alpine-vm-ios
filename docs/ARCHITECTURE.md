@@ -41,6 +41,13 @@ Views ──▶ Services ──▶ Models
   Liquid Glass через `glassEffect` на iOS 26, фолбэк на материал ниже.
 - **Services** — вся логика без интерфейса:
   - `VMController` — оркестратор жизненного цикла VM, снапшоты, пресеты;
+    только исполняет вердикты, сам решений о запуске не принимает;
+  - `LaunchDecider` — единая точка решения запуска (Grok, 1.5.32):
+    чистая функция входы → `.jit` / `.tci` / `.wait` / `.error`;
+    `TunnelMonitor` — один снимок туннель+отладчик+возраст на решение;
+    `ResourcePlanner` — один конвейер ресурсов запуска
+    governor → AutoPilot → safe → TCI → лестница крашей → fitMemory
+    (порядок стережёт doctor-контракт `resource-planner-order`);
   - `Engine` — аргументы QEMU и запуск движка один раз на процесс;
   - `VNCClient` — RFB-клиент: Raw+CopyRect, ввод, буфер обмена;
   - `DeviceGovernor` — FPS/разрешение по JIT, теплу и батарее;

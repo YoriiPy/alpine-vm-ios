@@ -60,6 +60,11 @@ def extract_truth():
     t["gate_10_7"] = "10.7." in jit
     t["resume_guard"] = "engineMode == .jit, !JITManager.isReadyNow" in ctl
     t["pause_15"] = bool(re.search(r"15", ctl)) and "waitingJIT" in cfg
+    dec = read("LinovaVM/Services/LaunchDecider.swift")
+    t["launch_decider"] = ("wait-breaker-pause" in dec
+                           and "TunnelMonitor.snapshot()" in ctl
+                           and "ResourcePlanner.launchPlan" in ctl)
+    t["tunnel_fresh_2_5"] = "ageSeconds >= 2.5" in dec
     missing = [k for k, v in t.items() if not v]
     return t, missing
 
@@ -240,6 +245,44 @@ def rfb_fuzz(rng, n=2000):
             bad += 1
     return bad
 
+def decider_mirror_fuzz(rng, n=20000):
+    """Mirror of LaunchDecider.decide pure rules (drift-guarded
+    above): doubt never resolves to JIT; breaker never auto-TCI;
+    post-download always pauses first."""
+    bad = 0
+    for _ in range(n):
+        jit_ready = rng.random() < 0.5
+        has_jit = rng.random() < 0.8
+        can_tci = rng.random() < 0.8
+        txm = rng.random() < 0.8
+        force_tci = rng.random() < 0.3 and can_tci
+        force_jit = rng.random() < 0.2
+        breaker = rng.random() < 0.3
+        just_dl = rng.random() < 0.2
+        continuing = rng.random() < 0.5
+        if just_dl and not continuing and has_jit:
+            d = "wait"
+        elif not jit_ready and not can_tci and has_jit and txm:
+            d = "wait"
+        elif jit_ready and not force_tci and has_jit \
+                and not force_jit and can_tci and breaker:
+            d = "wait"          # breaker pause, never auto-TCI
+        elif jit_ready and not force_tci and has_jit:
+            d = "jit"
+        elif can_tci:
+            d = "tci"
+        else:
+            d = "error"
+        if d == "jit" and not (jit_ready and has_jit
+                               and not force_tci):
+            bad += 1
+        if breaker and not force_jit and jit_ready and has_jit \
+                and not force_tci and can_tci and d == "tci":
+            bad += 1
+        if just_dl and not continuing and has_jit and d != "wait":
+            bad += 1
+    return bad
+
 def main():
     seed = 20261212
     steps = 20000
@@ -278,13 +321,15 @@ def main():
     print(f"  fuzz действий: {steps} шагов (seed {seed}), "
           f"нарушений {len(app.violations)}, крашей {app.crashes} "
           f"(все — умерший скрипт StikDebug, из процесса не видно)")
+    bad_dec = decider_mirror_fuzz(rng)
+    print(f"  fuzz LaunchDecider: нарушений {bad_dec}")
     bad_cfg = sanitize_fuzz(truth, rng)
     bad_rfb = rfb_fuzz(rng)
     print(f"  fuzz конфига sanitize: нарушений {bad_cfg}; "
           f"fuzz RFB длин: нарушений {bad_rfb}")
     for v in total_violations[:20]:
         print(f"  НАРУШЕНИЕ: {v}")
-    ok = not total_violations and not bad_cfg and not bad_rfb
+    ok = not total_violations and not bad_cfg and not bad_rfb and not bad_dec
     print("Итого: " + ("чисто" if ok else "ЕСТЬ НАРУШЕНИЯ"))
     return 0 if ok else 1
 

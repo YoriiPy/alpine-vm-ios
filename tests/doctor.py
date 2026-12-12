@@ -267,7 +267,7 @@ def contract_results(texts):
     # fitMemory inside planner) -> preflight -> engine.start.
     # Planner-internal order is its own contract below.
     start = func_body(vm, "func start() async") or ""
-    order = ["jitCircuitBreakerReason", "LaunchDecider.decide",
+    order = ["LaunchDecider.decide", "jitCircuitBreakerReason",
              "readyStable", "ResourcePlanner.launchPlan",
              "preflight", "engine.start"]
     pos = [start.find(x) for x in order]
@@ -299,6 +299,19 @@ def contract_results(texts):
         all(x >= 0 for x in ppos) and ppos == sorted(ppos)
         and "ResourcePlanner.launchPlan" in vm,
         f"planner order positions={ppos} for {porder}")
+    eng = texts.get("LinovaVM/Services/Engine.swift", "")
+    add("engine-actual-mode-sync",
+        "throws -> EngineMode" in eng
+        and "let actualMode = try engine.start" in vm
+        and "engineMode = actualMode" in vm,
+        "Engine downgrade reaches controller engineMode")
+    add("jit-lost-second-error",
+        "JIT отвалился повторно" in vm,
+        "second JIT-lost is an honest error, not a hang")
+    add("rc-failure-counted-once",
+        "Counted once here" in eng
+        and "tunnelAge < 2.5" in eng,
+        "rc!=0 crash counted once, freshness threshold 2.5 everywhere")
     add("pre-marker", "pre_qemu_init" in start
         and start.find("pre_qemu_init") < start.find("engine.start"),
         "marker before synchronous engine work")

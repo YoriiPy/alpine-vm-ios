@@ -269,7 +269,15 @@ final class VMController: ObservableObject {
         }
         engine.onJITLost = { [weak self] in
             Task { @MainActor in
-                guard let self, !self.jitLostAutoRetried else {
+                guard let self else { return }
+                if self.jitLostAutoRetried {
+                    // Second JIT-lost in one process: honest
+                    // error, never a silent .running hang.
+                    self.engineFailed = true
+                    self.lastError = "JIT отвалился повторно. Перезапусти приложение или запусти без JIT."
+                    self.bootStatus = self.lastError
+                    self.append("[\(self.lastError)]\n")
+                    self.state = .error
                     return
                 }
                 self.jitLostAutoRetried = true
@@ -468,12 +476,15 @@ final class VMController: ObservableObject {
     }
 
     private func refreshJITLive() {
-        let attached = JITManager.isDebuggerAttachedNow
-        let tunnel = JITManager.tunnelState
+        // One TunnelMonitor snapshot: attached and tunnel
+        // from the same instant, one interface walk.
+        let snap = TunnelMonitor.snapshot()
+        let attached = snap.attached
+        let tunnel = snap.tunnel
         // Only 10.7.* counts: a foreign VPN (other-utun)
         // must flip JIT off / pause a JIT guest, not pass.
         let live = JITManager.hasJITEngine
-            && attached && tunnel.hasPrefix("10.7.")
+            && attached && snap.live
         if jitAttachedNow != attached { jitAttachedNow = attached }
         if tunnelLive != tunnel { tunnelLive = tunnel }
         guard jitLive != live else { return }
@@ -684,46 +695,48 @@ final class VMController: ObservableObject {
         let justDownloaded = UserDefaults.standard
             .bool(forKey: "imageJustDownloaded")
         jitAttachedNow = JITManager.isDebuggerAttachedNow
-        // Dual-engine selection, automatic and honest:
-        // JIT live (debugger + tunnel) -> JIT engine, full
-        // speed. JIT off -> TCI interpreter engine, Linux
-        // still launches, slowly, no crash and no waiting
-        // screen. allowNoJITLaunch now means "always TCI"
-        // (force slow), it no longer gates the fallback.
-        // The only pause left is the 15 s post-download one:
-        // downloading usually means another VPN replaced
-        // LocalDevVPN, so give the user that window to
-        // restore JIT; after it, whichever engine matches
-        // the live JIT state starts by itself. Continue /
-        // "Без JIT" buttons skip the pause either way.
-        let jitReady = JITManager.isReadyNow
-        let forceTCI = (config.allowNoJITLaunch
-            || forceTCINextLaunch)
-            && JITManager.canRunWithoutJIT
-        if justDownloaded, !continuingAfterJITWait,
-           JITManager.hasJITEngine {
+        // 🧭 One decider, one tunnel snapshot (Grok
+        // combination guide): VMController only executes
+        // the verdict. Initial verdict handles the
+        // post-download pause / JIT-only wait; the final
+        // verdict after snapshot/ghost delays re-decides
+        // from a FRESH snapshot, because JIT can die during
+        // those awaits and a stale ready flag must never
+        // send a dead tunnel into qemu_init.
+        let initial = LaunchDecider.decide(
+            LaunchDecider.liveInputs(
+                forceTCI: config.allowNoJITLaunch
+                    || forceTCINextLaunch,
+                forceJIT: forceJITNextLaunch,
+                breakerTripped: false,
+                justDownloaded: justDownloaded,
+                continuingAfterWait: continuingAfterJITWait,
+                availableMB: Int(os_proc_available_memory()
+                                 / 1024 / 1024)))
+        Stability.journal(initial.journalLine)
+        if case .wait(let reason, let manualOnly,
+                      let countdown) = initial.decision {
             lastError = ""
-            jitWaitManualOnly = true
-            jitWaitCountdown = 15
-            bootStatus = "Пауза 15 с."
-            append("Пауза 15 с после загрузки образа (\(JITManager.diagnosticText)).\n")
-            Stability.journalNow("post-download pause \(JITManager.diagnosticText)")
+            jitWaitManualOnly = manualOnly
+            jitWaitCountdown = countdown
+            bootStatus = reason
+            if countdown > 0 {
+                append("Пауза 15 с после загрузки образа (\(JITManager.diagnosticText)).\n")
+                Stability.journalNow("post-download pause \(JITManager.diagnosticText)")
+            } else {
+                append("[Без JIT] \(JITManager.noJITExplanation)\n")
+            }
             state = .waitingJIT
             startJITWaitPoll()
             return
         }
-        if !jitReady, !JITManager.canRunWithoutJIT,
-           JITManager.hasJITEngine, #available(iOS 26.0, *) {
-            // JIT-only build (no TCI framework in bundle):
-            // old behaviour — pause with instructions instead
-            // of a qemu_init crash.
-            lastError = ""
-            jitWaitManualOnly = false
-            jitWaitCountdown = 0
-            bootStatus = "Нет TCI. Нужен JIT."
-            append("[Без JIT] \(JITManager.noJITExplanation)\n")
-            state = .waitingJIT
-            startJITWaitPoll()
+        if case .error(let message) = initial.decision {
+            lastError = message
+            bootStatus = message
+            append("[\(message)]\n")
+            state = .error
+            forceTCINextLaunch = false
+            forceJITNextLaunch = false
             return
         }
         UserDefaults.standard.removeObject(forKey: "imageJustDownloaded")
@@ -737,36 +750,76 @@ final class VMController: ObservableObject {
         if config.ghostMode {
             await makeGhostBackup()
         }
-        // Engine choice LAST, after every await above: JIT can
-        // die during snapshot/ghost delays, and a stale
-        // jitReady must never send a dead tunnel into the JIT
-        // engine (1.4.2 qemu_init crash). Live JIT now -> JIT
-        // engine; anything else -> TCI, always. Engine.start
-        // re-checks once more and downgrades/refuses itself.
-        var mode: EngineMode = (JITManager.isReadyNow && !forceTCI
-            && JITManager.hasJITEngine) ? .jit : .tci
-        if mode == .jit, !forceJITNextLaunch,
-           JITManager.canRunWithoutJIT,
-           let breaker = CrashDoctor.jitCircuitBreakerReason() {
-            // No auto-TCI in the same flow: pause, user picks
-            // Продолжить (JIT retry) or Без JIT (TCI).
-            breakerPaused = true
-            jitWaitManualOnly = true
+        // Engine choice LAST, after every await above,
+        // from a fresh TunnelMonitor snapshot via the same
+        // decider (breaker included). readyStable is the
+        // executor step for a .jit verdict: instability
+        // re-decides with jitReady=false -> clean TCI.
+        let breakerReason = CrashDoctor.jitCircuitBreakerReason()
+        let verdict = LaunchDecider.decide(
+            LaunchDecider.liveInputs(
+                forceTCI: config.allowNoJITLaunch
+                    || forceTCINextLaunch,
+                forceJIT: forceJITNextLaunch,
+                breakerTripped: breakerReason != nil,
+                justDownloaded: false,
+                continuingAfterWait: true,
+                availableMB: Int(os_proc_available_memory()
+                                 / 1024 / 1024)))
+        Stability.journal(verdict.journalLine)
+        if let warning = verdict.warning {
+            append("[\(warning)]\n")
+        }
+        var mode: EngineMode
+        switch verdict.decision {
+        case .wait(let reason, let manualOnly, _):
+            // Breaker pause: no auto-TCI in the same flow,
+            // user picks Продолжить (JIT) or Без JIT (TCI).
+            // A JIT-only wait (JIT died during snapshot, no
+            // TCI in bundle) keeps auto-continue on return.
+            breakerPaused = breakerReason != nil
+            jitWaitManualOnly = manualOnly
             jitWaitCountdown = 0
-            bootStatus = "Пауза: проверь legacy.js."
-            append("[\(breaker)]\n")
-            append("[Пауза. Продолжить — ещё раз с JIT, Без JIT — медленный TCI.]\n")
-            Stability.journalNow("jit circuit breaker -> pause (no auto TCI)")
+            bootStatus = reason
+            if let breakerReason {
+                append("[\(breakerReason)]\n")
+                append("[Пауза. Продолжить — ещё раз с JIT, Без JIT — медленный TCI.]\n")
+                Stability.journalNow("jit circuit breaker -> pause (no auto TCI)")
+            } else {
+                append("[Без JIT] \(JITManager.noJITExplanation)\n")
+            }
             state = .waitingJIT
             startJITWaitPoll()
             return
-        }
-        if mode == .jit {
+        case .error(let message):
+            lastError = message
+            bootStatus = message
+            append("[\(message)]\n")
+            state = .error
+            forceTCINextLaunch = false
+            forceJITNextLaunch = false
+            return
+        case .tci:
+            mode = .tci
+        case .jit:
             bootStatus = "Проверка стабильности JIT…"
-            if await !JITManager.readyStable() {
-                mode = .tci
+            if await JITManager.readyStable() {
+                mode = .jit
+            } else if JITManager.canRunWithoutJIT {
                 append("[JIT нестабилен (туннель/отладчик мигают) — запуск без JIT, чтобы не вылетало.]\n")
                 Stability.journalNow("jit unstable -> TCI")
+                mode = .tci
+            } else {
+                // JIT-only build: unstable JIT must wait,
+                // not downgrade into a missing TCI twin.
+                jitWaitManualOnly = false
+                jitWaitCountdown = 0
+                bootStatus = "JIT нестабилен. Нужен стабильный туннель."
+                append("[JIT нестабилен, TCI в сборке нет — жду стабильный LocalDevVPN.]\n")
+                Stability.journalNow("jit unstable, no TCI -> wait")
+                state = .waitingJIT
+                startJITWaitPoll()
+                return
             }
         }
         forceTCINextLaunch = false
@@ -789,81 +842,13 @@ final class VMController: ObservableObject {
             qmpSocket: await store.qmpSocket,
             audioFIFO: await store.audioFIFO,
             alpineChannel: await store.activePack.channel)
-        // Thermal launch plan: shrink this launch (never the saved
-        // profile) when hot/low-power/no-JIT. Reason is shown.
-        var plan = DeviceGovernor.launchPlan(config)
-        if config.autoModeEnabled {
-            // 🤖 Auto launch resources BEFORE safe-mode, the
-            // crash ladder and the TCI plan: every safety
-            // shrink below overrides the model.
-            plan = AutoPilot.launchPlan(plan, engineMode: mode)
-        }
-        if config.safeMode {
-            plan = (config: Stability.safeModeConfig(plan.config),
-                    reason: "безопасный режим: 1 ядро, до 512 МБ, программная графика")
-            append("[Безопасный режим включён]\n")
-        }
-        if mode == .tci {
-            // Maximal interpreter plan (1.4.4). Threaded TCI
-            // runs one interpreter thread per vCPU, so a cool
-            // 6-core phone (iPhone 16: 2P+4E) gets 3 vCPUs:
-            // XFCE foreground + background services + kernel
-            // work in parallel, while 3 host cores stay free
-            // for VNC/UI/IO and sustained clocks. Hot, low-power
-            // or explicitly cold/battery/safe launches keep the
-            // thermal plan's 1-2 cores — heat, not core count,
-            // is what collapses interpreted speed over minutes.
-            // RAM capped at 768 MB and tb-size at 32 MB until
-            // TCI boots proven on device (1.5.19 crashed at
-            // 1024+64; root cause was split-wx, see Engine,
-            // but the smaller plan removes variables).
-            // Display
-            // capped at 854x480 = 410k px, 21% fewer than
-            // 960x540 and 56% fewer than 1280x720 for the
-            // software-rendered guest + Raw VNC path.
-            var slow = plan.config
-            let thermal = ProcessInfo.processInfo.thermalState
-            let coolEnough = thermal == .nominal || thermal == .fair
-            let lightProfile = config.safeMode
-                || config.profile == .cold
-                || config.profile == .battery
-            if coolEnough, !lightProfile,
-               !ProcessInfo.processInfo.isLowPowerModeEnabled,
-               ProcessInfo.processInfo.processorCount >= 6 {
-                // Never raise above the user's chosen profile.
-                slow.cpuOverride = min(slow.effectiveCores, 3)
-            } else {
-                slow.cpuOverride = min(slow.effectiveCores, 2)
-            }
-            slow.memoryMB = min(slow.memoryMB, 768)
-            slow.jitCacheOverrideMB = min(slow.jitCacheOverrideMB ?? 32, 32)
-            slow.graphicsMode = .software
-            if slow.displayWidth > 854 {
-                slow.displayOverrideWidth = 854
-                slow.displayOverrideHeight = 480
-            }
-            plan = (config: slow,
-                    reason: "TCI: \(slow.effectiveCores) ядра, \(slow.memoryMB) МБ")
-        }
-        // Crash ladder LAST, for BOTH modes: it used to run
-        // only for JIT and before the TCI plan, so a TCI
-        // qemu_init crash repeated the identical config
-        // (sound on, same RAM/cores) attempt after attempt
-        // while the marker claimed ladder=3. Now each crash
-        // shrinks the next launch whichever engine runs.
-        let ladderLevel = Stability.crashLadderLevel(
-            crashCount: JITManager.qemuInitCrashCount)
-        if ladderLevel > 0 {
-            plan = Stability.crashLadderConfig(plan.config,
-                                               level: ladderLevel)
-            append("[Лестница восстановления после вылета qemu_init: ступень \(ladderLevel)/4, звук выкл]\n")
-        }
-        append("[JIT/тепло: \(plan.reason)]\n")
-        let fitted = Stability.fitMemory(plan.config, mode: mode)
-        plan = (config: fitted.config, reason: plan.reason)
-        if let fitReason = fitted.reason {
-            append("[\(fitReason)]\n")
-        }
+        // 🧩 One resource pipeline (ResourcePlanner):
+        // governor -> AutoPilot -> safe -> TCI -> ladder
+        // -> fitMemory, order is the safety contract.
+        let planned = ResourcePlanner.launchPlan(
+            config: config, mode: mode)
+        for note in planned.notes { append(note + "\n") }
+        let plan = (config: planned.config, reason: "")
         // Preflight the *planned* config: checking the full
         // profile would block exactly the shrunken safe/thermal
         // launch that fits in the available memory.
@@ -887,8 +872,12 @@ final class VMController: ObservableObject {
         UserDefaults.standard.set(true, forKey: "vmWasRunning")
         UserDefaults.standard.synchronize()
         do {
-            try engine.start(config: plan.config, paths: paths,
-                             mode: mode)
+            let actualMode = try engine.start(
+                config: plan.config, paths: paths, mode: mode)
+            if actualMode != mode {
+                engineMode = actualMode
+                append("[Движок сам ушёл в \(actualMode.label): JIT не живой на входе.]\n")
+            }
             markBootMilestone("engine", "Движок QEMU запущен")
             Stability.journal("guest started mode=\(mode.rawValue) profile=\(config.profile.rawValue) gpu=\(plan.config.graphicsMode.rawValue) safe=\(config.safeMode)")
             state = .running
@@ -1176,7 +1165,7 @@ final class VMController: ObservableObject {
         let severity = DeviceGovernor.thermalSeverity(
             ProcessInfo.processInfo.thermalState,
             limit: config.thermalLimit)
-        let decision = AutoPilot.decide(AutoPilot.Signals(
+        let signals = AutoPilot.Signals(
             measuredFPS: vnc.currentMeasuredFPS(),
             fpsCeiling: ceiling,
             thermalSeverity: severity,
@@ -1185,7 +1174,8 @@ final class VMController: ObservableObject {
                 || UIDevice.current.batteryState == .full,
             lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled,
             engineMode: engineMode,
-            idleSeconds: Date().timeIntervalSince(lastInputAt)))
+            idleSeconds: Date().timeIntervalSince(lastInputAt))
+        let decision = AutoPilot.decide(signals)
         // Tier hysteresis: two ticks to change, eco on critical
         // heat immediately.
         if autoTier == nil || severity >= 3 {
@@ -1223,16 +1213,7 @@ final class VMController: ObservableObject {
         AutoPilot.noteApplied(tier: tier,
                               fpsCap: decision.fpsCap,
                               resolutionDrop: decision.resolutionDrop,
-                              signals: AutoPilot.Signals(
-                                measuredFPS: vnc.currentMeasuredFPS(),
-                                fpsCeiling: ceiling,
-                                thermalSeverity: severity,
-                                battery: Double(UIDevice.current.batteryLevel),
-                                charging: UIDevice.current.batteryState == .charging
-                                    || UIDevice.current.batteryState == .full,
-                                lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled,
-                                engineMode: engineMode,
-                                idleSeconds: Date().timeIntervalSince(lastInputAt)))
+                              signals: signals)
         // Resolution target from the model, applied through the
         // same streak/cooldown path as dynamic resolution. The
         // dynamic-resolution toggle stays an explicit user veto.
