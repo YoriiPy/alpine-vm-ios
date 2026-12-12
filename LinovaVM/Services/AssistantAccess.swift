@@ -40,6 +40,7 @@ enum AssistantAccess {
 
     static func isCommand(_ normalized: String) -> Bool {
         markers.contains { normalized.contains($0) }
+            || GuestControl.isCommand(normalized)
             || settingToggle(normalized) != nil
     }
 
@@ -47,6 +48,9 @@ enum AssistantAccess {
     /// the confirmation bar; perform() re-checks nothing — the
     /// view only calls it after the user taps «Выполнить».
     static func dangerTitle(_ normalized: String) -> String? {
+        if let guest = GuestControl.dangerTitle(normalized) {
+            return guest
+        }
         if normalized.contains("выполни в госте")
             || normalized.contains("команда в гость")
             || normalized.hasPrefix("гость:") {
@@ -78,6 +82,11 @@ enum AssistantAccess {
         let text = raw.lowercased()
             .replacingOccurrences(of: "ё", with: "е")
             .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // ---- Linux guest control + guest logs ----
+        if GuestControl.isCommand(text) {
+            return await GuestControl.perform(raw, vm: vm)
+        }
 
         // ---- Read everything, every letter ----
         if text.contains("полный доступ") || text.contains("все команды") {
@@ -313,13 +322,14 @@ enum AssistantAccess {
         return "Не поняла. Спроси «все команды»."
     }
 
-    static let help = """
+    static var help: String { """
     Полный доступ: читаю всё и делаю всё, что умеют кнопки.
     Читать: «все настройки», «консоль», «журнал», «список файлов», «прочитай файл имя», «список снапшотов», «ярлыки», «образы», «свободное место».
     Настройки: «поставь ядра 4», «поставь память 1024», «поставь fps 30», «разрешение 960», «включи звук», «выключи сеть» и любой тоггл настроек.
     Гость: «выполни в госте: apk add htop», «ctrl+c», «первая установка», «пресет Python», «запусти ярлык Терминал».
+    \(GuestControl.help)
     Опасное подтверждаю: команда в госте, восстановить/удалить снапшот, удалить файл/образ/ярлык, сброс образа, принудительная остановка.
-    """
+    """ }
 
     // MARK: - Settings toggles (every switch in Settings)
 
