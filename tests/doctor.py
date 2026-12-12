@@ -405,7 +405,7 @@ def contract_results(texts):
             "virtio-balloon-pci,id=balloon0,deflate-on-oom=on,free-page-reporting=on",
             "virtio-serial-pci", "virtserialport",
             "org.qemu.guest_agent.0", "ipv6=off",
-            "virtio-net-pci,id=nic0,netdev=net0,romfile=",
+            "virtio-net-pci,id=nic0,netdev=net0,mac=52:54:00:6c:69:6e,romfile=",
             "virtio-sound-pci,audiodev=snd0,streams=1",
             "virtio-gpu-pci,max_outputs=1",
             "virtio-gpu-gl-pci,max_outputs=1,hostmem=512M",
@@ -415,6 +415,15 @@ def contract_results(texts):
         and "err.contains($0)" in cd
         and "journalLow" not in cd,
         "no -global disable-legacy (fatal on non-transitional); argv devices valid; stderr rules read stderr only, journal argv cannot invent split-wx")
+    add("argv-hardening-1.5.40",
+        'JITManager.engineKind == "extract"' in eng
+        and "min(config.effectiveTBSizeMB, 32)" in eng
+        and eng.count("mode != .tci") >= 2
+        and "qgaName" in eng and "lvqga.sock" not in eng
+        and "id=blk0" in eng and "id=blk1" in eng
+        and "mac=52:54:00:6c:69:6e" in eng
+        and "argv devices verified" in texts.get("scripts/ci-build-ipa.sh", ""),
+        "extract accel split-wx=off, tb cap, balloon/QGA not in TCI, instance QGA, stable MAC/blk ids, CI device checklist")
     add("compat-memory-observer-once",
         "guard memoryPressureSource == nil" in vm
         and "memoryPaused" in vm,
@@ -426,7 +435,7 @@ def contract_results(texts):
         "alpineChannel" in eng and "activePack.channel" in vm
         and "v3.21/main" not in eng and "v3.21/community" not in cfg,
         "apk repo channel matches active image pack")
-    add("compat-qga-unlink", "lvqga.sock" in eng
+    add("compat-qga-unlink", "g.sock" in eng and "qgaName" in eng
         and eng.count("removeItem") >= 3,
         "serial/QMP/QGA sockets unlinked before start")
     add("engine-thread-stack", "stackSize = 8 << 20" in eng,
@@ -779,6 +788,11 @@ def mutant_results(texts):
          '"-chardev", "socket,id=ser0',
          '"-global", "virtio-pci.disable-legacy=on", "-chardev", "socket,id=ser0',
          "qemu-argv-compat"),
+        ("extract accel guard removed",
+         "LinovaVM/Services/Engine.swift",
+         'JITManager.engineKind == "extract"',
+         'JITManager.engineKind == "extractX"',
+         "argv-hardening-1.5.40"),
         ("ai survival plan removed",
          "LinovaVM/Services/LocalAssistant.swift",
          "survivalMode", "survivalRemoved",

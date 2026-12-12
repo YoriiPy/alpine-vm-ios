@@ -415,7 +415,10 @@ final class Engine {
         // unlinked, QGA was not).
         try? FileManager.default.removeItem(
             at: paths.qmpSocket.deletingLastPathComponent()
-                .appendingPathComponent("lvqga.sock"))
+                .appendingPathComponent(
+                    paths.qmpSocket.lastPathComponent
+                        .replacingOccurrences(of: "q.sock",
+                                              with: "g.sock")))
         try FileManager.default.createDirectory(
             at: paths.sharedFolder, withIntermediateDirectories: true)
 
@@ -798,8 +801,18 @@ final class Engine {
             let tb = min(config.effectiveTBSizeMB, cap)
             return "tcg,thread=single,tb-size=\(tb),split-wx=on"
         }
+        // Extract engine is the TCI interpreter even if a
+        // caller defaults mode=.jit: split-wx=on is its
+        // error_fatal. Cap tb here too (512 MB code cache
+        // is jetsam bait, never proven on device).
+        if JITManager.engineKind == "extract" {
+            let tb = min(max(config.effectiveTBSizeMB, 8), 32)
+            let thread = config.effectiveCores > 1 ? "multi" : "single"
+            return "tcg,thread=\(thread),tb-size=\(tb),split-wx=off"
+        }
         let multi = config.effectiveCores > 1 && JITManager.isAvailable
-        return "tcg,thread=\(multi ? "multi" : "single"),tb-size=\(config.effectiveTBSizeMB),split-wx=on"
+        let tb = min(config.effectiveTBSizeMB, 32)
+        return "tcg,thread=\(multi ? "multi" : "single"),tb-size=\(tb),split-wx=on"
     }
 
     /// Extra virtqueues only pay when vCPUs really run in
@@ -892,7 +905,9 @@ final class Engine {
             // Crash ladder step 3 swaps in cortex-a72 wholesale:
             // sve/pmu properties do not exist on that model and
             // QEMU would refuse the unknown property.
-            "-cpu", config.cpuModelOverride ?? "max,sve=off,pmu=off",
+            "-cpu", ["cortex-a72", "max,sve=off,pmu=off"]
+                .contains(config.cpuModelOverride ?? "")
+                ? config.cpuModelOverride! : "max,sve=off,pmu=off",
             // MTTCG: one host thread per vCPU. No icount (it is
             // incompatible with MTTCG and serialises vCPUs), no
             // one-insn-per-tb. split-wx is explicit in
@@ -913,9 +928,9 @@ final class Engine {
             // iothread: block IO off the main loop thread.
             "-object", "iothread,id=io1",
             "-drive", "file=\(qemuOptionPath(paths.disk.path)),format=raw,if=none,id=disk0,cache=writeback,discard=unmap,detect-zeroes=unmap,aio=threads,werror=enospc,rerror=report",
-            "-device", "virtio-blk-pci,drive=disk0,iothread=io1,num-queues=\(virtioQueues(config, mode: mode))",
+            "-device", "virtio-blk-pci,id=blk0,drive=disk0,iothread=io1,num-queues=\(virtioQueues(config, mode: mode))",
             "-drive", "file=\(qemuOptionPath(paths.modloop.path)),format=raw,if=none,id=modloop0,readonly=on,cache=unsafe,aio=threads",
-            "-device", "virtio-blk-pci,drive=modloop0,iothread=io1,num-queues=\(virtioQueues(config, mode: mode))",
+            "-device", "virtio-blk-pci,id=blk1,drive=modloop0,iothread=io1,num-queues=\(virtioQueues(config, mode: mode))",
             // NO "-global virtio-pci.disable-legacy=on":
             // a global property is applied to every
             // virtio-pci subclass, and modern-only /
@@ -947,7 +962,7 @@ final class Engine {
             // the host constantly; 1 KB/s is plenty for a desktop.
             a += ["-device", "virtio-rng-pci,max-bytes=1024,period=1000"]
         }
-        if !config.minimalDevices,
+        if !config.minimalDevices, mode != .tci,
            UserDefaults.standard.bool(forKey: "everProvenBoot") {
             // Balloon/QGA are NEW in 1.5.25 and unproven on
             // device: both 1.5.27 launches (JIT+TCI, ladder=1,
@@ -962,9 +977,14 @@ final class Engine {
             // --disable-guest-agent only cuts host qemu-ga
             // binary, not this device. Socket lives beside
             // the (already relocated, sun_path-safe) QMP one.
+            // Instance-tagged like serial/QMP: two LC guests
+            // share pid/tmp, fixed QGA name let the second
+            // unlink the first guest's live QGA socket.
+            let qgaName = paths.qmpSocket.lastPathComponent
+                .replacingOccurrences(of: "q.sock", with: "g.sock")
             let qga = paths.qmpSocket
                 .deletingLastPathComponent()
-                .appendingPathComponent("lvqga.sock")
+                .appendingPathComponent(qgaName)
             a += ["-device",
                   "virtio-balloon-pci,id=balloon0,deflate-on-oom=on,free-page-reporting=on",
                   "-chardev",
@@ -984,7 +1004,7 @@ final class Engine {
                 : "user,id=net0,ipv6=off,hostname=linovavm"
             a += [
                 "-netdev", netdev,
-                "-device", "virtio-net-pci,id=nic0,netdev=net0,romfile=",
+                "-device", "virtio-net-pci,id=nic0,netdev=net0,mac=52:54:00:6c:69:6e,romfile=",
             ]
         }
         if config.soundEnabled {
@@ -1023,8 +1043,8 @@ final class Engine {
             // the Vulkan capset out until the user opts into
             // the Venus experiment in Settings.
             let gpuDevice = config.graphicsMode.isHardware
-                ? "virtio-gpu-gl-pci,max_outputs=1,hostmem=512M,blob=true,venus=\(config.graphicsMode.venusEnabled),xres=\(config.displayWidth),yres=\(config.displayHeight)"
-                : "virtio-gpu-pci,max_outputs=1,xres=\(config.displayWidth),yres=\(config.displayHeight)"
+                ? "virtio-gpu-gl-pci,max_outputs=1,hostmem=512M,blob=true,venus=\(config.graphicsMode.venusEnabled),xres=\(min(max(config.displayWidth, 320), 2560)),yres=\(min(max(config.displayHeight, 240), 1600))"
+                : "virtio-gpu-pci,max_outputs=1,xres=\(min(max(config.displayWidth, 320), 2560)),yres=\(min(max(config.displayHeight, 240), 1600))"
             a += ["-device", gpuDevice]
             if !config.minimalDevices {
                 a += ["-device", "qemu-xhci",

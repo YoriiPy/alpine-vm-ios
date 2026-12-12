@@ -118,6 +118,17 @@ for fw in sorted(present):
 print("All frameworks arm64-only (LiveContainer-safe)")
 PYEOF
 
+# Every device/property argv names must exist in the built
+# binary, else first proof is a qemu_init fatal on the phone
+# (disable-legacy class). Check both twins when present.
+for fw in Frameworks/qemu-aarch64-softmmu.framework/qemu-aarch64-softmmu Frameworks/qemu-tci-aarch64-softmmu.framework/qemu-tci-aarch64-softmmu; do
+  [ -f "$fw" ] || continue
+  for dev in virtio-blk-pci virtio-net-pci virtio-gpu-pci virtio-rng-pci virtio-balloon-pci virtio-serial-pci virtio-sound-pci qemu-xhci usb-kbd usb-tablet split-wx; do
+    grep -a -q "$dev" "$fw" || { echo "ERROR: $fw missing device/property $dev"; exit 1; }
+  done
+  echo "argv devices verified in $fw"
+done
+
 if [ "$ENGINE" = "gpu" ]; then
   # A gpu IPA without the virglrenderer/Vulkan closure is a
   # software IPA with a lying toggle: fail here, not on device.
@@ -125,7 +136,7 @@ if [ "$ENGINE" = "gpu" ]; then
     echo "ERROR: gpu engine missing virglrenderer framework"; ls Frameworks; exit 1; }
   ls -d Frameworks/vulkan*.framework >/dev/null 2>&1 || {
     echo "ERROR: gpu engine missing vulkan framework"; ls Frameworks; exit 1; }
-  strings Frameworks/qemu-aarch64-softmmu.framework/qemu-aarch64-softmmu | grep -q "virtio-gpu-gl" || {
+  grep -a -q "virtio-gpu-gl" Frameworks/qemu-aarch64-softmmu.framework/qemu-aarch64-softmmu || {
     echo "ERROR: gpu engine binary has no virtio-gpu-gl device"; exit 1; }
   echo "GPU engine verified: virglrenderer + vulkan + virtio-gpu-gl"
 fi

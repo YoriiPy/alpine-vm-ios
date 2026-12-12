@@ -136,7 +136,7 @@ actor ImageStore {
     /// (see GuestAudio); tmp, never persisted.
     var audioFIFO: URL {
         Self.socketDirectory.appendingPathComponent(
-            "lv\(ProcessInfo.processInfo.processIdentifier % 100000).fifo")
+            "lv\(pidTag).fifo")
     }
 
     private func folder(for pack: ImagePack) -> URL {
