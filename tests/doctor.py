@@ -529,6 +529,19 @@ def contract_results(texts):
         and "< LaunchConstants.tunnelStabilizationSeconds" in eng
         and "tunnelAge < 2.5" not in eng,
         "resume (bg return + manual) needs stable tunnel; pause ownership transfers; Engine threshold single-sourced")
+    # Pause owners stack (manual/auto/memory/tunnel):
+    # foreground return resumed over a manual pause taken
+    # before backgrounding and over a memory pause taken in
+    # background (critical branch refused to stack over
+    # autoPaused); onExit/onError reset only jit/manual, so
+    # stale auto/memory blocked the next guest's resume.
+    add("pause-owners-stack",
+        vm.count("clearPauseOwners()") >= 3
+        and "if !otherPauseOwnersHold" in vm
+        and "self.state == .running, !self.memoryPaused {" in vm
+        and "!self.autoPaused, !self.memoryPaused" not in vm
+        and "if !jitPausedForTunnel { engine.resume() }" not in vm,
+        "pause owners stack; fg return respects manual/memory; exit/error clear all owners")
     add("compat-memory-observer-once",
         "guard memoryPressureSource == nil" in vm
         and "memoryPaused" in vm,
@@ -935,6 +948,14 @@ def mutant_results(texts):
          "LinovaVM/Services/VMController.swift",
          "jitResumeGateOpen", "jitGateGone",
          "resume-stable-gate"),
+        ("pause owners clear removed",
+         "LinovaVM/Services/VMController.swift",
+         "clearPauseOwners()", "clearOwnersGone()",
+         "pause-owners-stack"),
+        ("fg resume over other owners",
+         "LinovaVM/Services/VMController.swift",
+         "if !otherPauseOwnersHold", "if true",
+         "pause-owners-stack"),
         ("gh recursive sign removed",
          ".github/workflows/build-ipa.yml",
          "Mach-O", "MachX", "ci-packaging-parity"),

@@ -179,6 +179,22 @@ final class VMController: ObservableObject {
     /// (foreground critical pause had no path to clear,
     /// and poisoned the next background pause).
     private var memoryPaused = false
+    /// Pause owners stack: manual / background-auto /
+    /// memory-pressure / JIT-tunnel each hold the guest
+    /// independently, and the engine resumes only when no
+    /// owner remains. Guest exit/error clears every owner —
+    /// a stale auto/memory flag from the dead guest used to
+    /// block the next guest's tunnel-resume forever (only
+    /// jit/manual were reset in onExit/onError).
+    private func clearPauseOwners() {
+        manualPaused = false
+        autoPaused = false
+        memoryPaused = false
+        jitPausedForTunnel = false
+    }
+    private var otherPauseOwnersHold: Bool {
+        manualPaused || memoryPaused || jitPausedForTunnel
+    }
     private var lastInputAt = Date()
     private var idleTimer: Timer?
     // BOOST dynamic resolution state (Games profile only).
@@ -455,8 +471,7 @@ final class VMController: ObservableObject {
                 }
                 self?.vncWatchdog?.invalidate()
                 self?.resetThermalLadder()
-                self?.jitPausedForTunnel = false
-                self?.manualPaused = false
+                self?.clearPauseOwners()
                 self?.append("\n[Alpine выключилась.]\n")
                 self?.vnc.disconnect()
                 self?.usage.sessionStopped()
@@ -484,8 +499,7 @@ final class VMController: ObservableObject {
                     object: nil)
                 self.vncWatchdog?.invalidate()
                 self.resetThermalLadder()
-                self.jitPausedForTunnel = false
-                self.manualPaused = false
+                self.clearPauseOwners()
                 self.vnc.disconnect()
                 self.usage.sessionStopped()
                 self.append("\n[Ошибка: \(message)]\n")
@@ -1752,9 +1766,14 @@ final class VMController: ObservableObject {
                 self.engine.balloon(
                     targetMB: (self.engine.launchedMemoryMB ?? self.config.memoryMB) * (frac - 1) / frac)
             }
+            // Stack, do not skip: critical pressure while
+            // background-auto or manual pause holds must
+            // still register — foreground return used to
+            // resume straight into the jetsam the pause
+            // was meant to avoid, because this branch
+            // refused to set memoryPaused over autoPaused.
             if event.contains(.critical),
-               self.state == .running, !self.manualPaused,
-               !self.autoPaused, !self.memoryPaused {
+               self.state == .running, !self.memoryPaused {
                 self.memoryPaused = true
                 self.engine.pause()
                 self.bootStatus =
@@ -1810,9 +1829,19 @@ final class VMController: ObservableObject {
                     append("\n[JIT в фоне не стабилен, пауза — продолжу сам.]\n")
                 } else {
                     autoPaused = false
-                    if !jitPausedForTunnel { engine.resume() }
+                    // Other owners stack over the background
+                    // pause: manual pause set before
+                    // backgrounding (autoPaused stacked on
+                    // top) or a memory-pressure pause taken
+                    // in background must survive the return —
+                    // this branch used to resume over both.
+                    if !otherPauseOwnersHold {
+                        engine.resume()
+                        append("\n[Продолжаем после сворачивания]\n")
+                    } else {
+                        append("\n[Снова на экране, гость остаётся на паузе]\n")
+                    }
                     applyGovernor()
-                    append("\n[Продолжаем после сворачивания]\n")
                 }
             }
             // VNC may have died frozen: nudge reconnect now,
