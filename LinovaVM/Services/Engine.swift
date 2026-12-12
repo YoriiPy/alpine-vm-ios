@@ -116,7 +116,7 @@ final class Engine {
             // inside it (TXM/JIT brk without legacy.js) kills
             // the process, so the reason must already be on
             // disk for the next launch to show it on screen.
-            let stage = "qemu_init engine=\(JITManager.engineKind) pTraced=\(JITManager.isDebuggerAttachedNow) csDebugged=\(JITManager.isDebuggerAttached) tunnel=\(JITManager.tunnelState) attempt=\(JITManager.qemuInitCrashCount + 1) liveContainer=\(JITManager.isLiveContainer) accel=\(Self.accelArg(config)) sound=\(config.soundEnabled) gpu=\(config.graphicsMode.rawValue) cores=\(config.effectiveCores) ramMB=\(config.memoryMB)"
+            let stage = "qemu_init engine=\(JITManager.engineKind) pTraced=\(JITManager.isDebuggerAttachedNow) csDebugged=\(JITManager.isDebuggerAttached) tunnel=\(JITManager.tunnelState) attempt=\(JITManager.qemuInitCrashCount + 1) liveContainer=\(JITManager.isLiveContainer) accel=\(Self.accelArg(config)) sound=\(config.soundEnabled) gpu=\(config.graphicsMode.rawValue) cores=\(config.effectiveCores) ramMB=\(config.memoryMB) ladder=\(Stability.crashLadderLevel(crashCount: JITManager.qemuInitCrashCount)) cpu=\(config.cpuModelOverride ?? "max") minimal=\(config.minimalDevices)"
             UserDefaults.standard.set(stage, forKey: "vmLaunchStage")
             UserDefaults.standard.set(true, forKey: "vmWasRunning")
             // Flush now: UserDefaults writes are async, and a
@@ -253,7 +253,13 @@ final class Engine {
         // crash, auto safe mode drops to 16 MB.
         if #available(iOS 26.0, *),
            JITManager.engineKind != "extract" {
-            let cap = JITManager.qemuInitCrashCount > 0 ? 16 : 32
+            // Ladder: 16 MB after the first qemu_init crash,
+            // 8 MB from the second (Stability.crashLadderConfig
+            // asks for the same via jitCacheOverrideMB; the cap
+            // here is the belt to that braces on the TXM path).
+            let level = Stability.crashLadderLevel(
+                crashCount: JITManager.qemuInitCrashCount)
+            let cap = level >= 2 ? 8 : (level == 1 ? 16 : 32)
             let tb = min(config.effectiveTBSizeMB, cap)
             return "tcg,thread=single,tb-size=\(tb)"
         }
@@ -307,7 +313,10 @@ final class Engine {
             // NEON paths; SVE state is huge and TCG translates it
             // slowly) and PMU (perf counters nobody reads, periodic
             // interrupts). Everything else max gives stays.
-            "-cpu", "max,sve=off,pmu=off",
+            // Crash ladder step 3 swaps in cortex-a72 wholesale:
+            // sve/pmu properties do not exist on that model and
+            // QEMU would refuse the unknown property.
+            "-cpu", config.cpuModelOverride ?? "max,sve=off,pmu=off",
             // MTTCG: one host thread per vCPU. No icount (it is
             // incompatible with MTTCG and serialises vCPUs), no
             // one-insn-per-tb. split-wx is left to the UTM fork:
@@ -330,9 +339,6 @@ final class Engine {
             "-device", "virtio-blk-pci,drive=disk0,iothread=io1,num-queues=\(config.effectiveCores)",
             "-drive", "file=\(paths.modloop.path),format=raw,if=none,id=modloop0,readonly=on,aio=threads",
             "-device", "virtio-blk-pci,drive=modloop0,iothread=io1,num-queues=\(config.effectiveCores)",
-            // Entropy, throttled: unthrottled virtio-rng can wake the
-            // host constantly; 1 KB/s is plenty for a desktop guest.
-            "-device", "virtio-rng-pci,max-bytes=1024,period=1000",
             // Modern virtio only: no legacy transport emulation.
             "-global", "virtio-pci.disable-legacy=on",
             "-chardev", "socket,id=ser0,path=\(paths.serialSocket.path),server=on,wait=off",
@@ -343,6 +349,11 @@ final class Engine {
             "-nodefaults",
             "-no-reboot",
         ]
+        if !config.minimalDevices {
+            // Entropy, throttled: unthrottled virtio-rng can wake
+            // the host constantly; 1 KB/s is plenty for a desktop.
+            a += ["-device", "virtio-rng-pci,max-bytes=1024,period=1000"]
+        }
         if config.enableNetwork {
             // Wide settings: NAT with or without the SSH forward.
             // No network at all = isolated guest (no netdev device).
@@ -391,11 +402,13 @@ final class Engine {
             let gpuDevice = config.graphicsMode == .hardwareExperimental
                 ? "virtio-gpu-gl-pci,max_outputs=1,hostmem=512M,blob=true,venus=true,xres=\(config.displayWidth),yres=\(config.displayHeight)"
                 : "virtio-gpu-pci,max_outputs=1,xres=\(config.displayWidth),yres=\(config.displayHeight)"
-            a += ["-device", gpuDevice,
-                  "-device", "qemu-xhci",
-                  "-device", "usb-kbd",
-                  "-device", "usb-tablet",
-                  "-display", "vnc=127.0.0.1:\(config.vncPort - 5900),lossy=off,non-adaptive=on"]
+            a += ["-device", gpuDevice]
+            if !config.minimalDevices {
+                a += ["-device", "qemu-xhci",
+                      "-device", "usb-kbd",
+                      "-device", "usb-tablet"]
+            }
+            a += ["-display", "vnc=127.0.0.1:\(config.vncPort - 5900),lossy=off,non-adaptive=on"]
         } else {
             a += ["-display", "none"]
         }

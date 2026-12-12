@@ -169,7 +169,7 @@ enum JITManager {
             let tunnelHint = tunnel == "none"
                 ? "Туннеля LocalDevVPN в момент старта НЕ было (нет utun) — он был выключен, brk отвечать было некому."
                 : "Туннель был (\(tunnel)), значит вероятнее скрипт: выбран universal.js/нет скрипта вместо legacy.js, либо StikDebug не запустил скрипт."
-            return "Вылет внутри qemu_init, хотя отладчик БЫЛ подключён (\(facts)). \(tunnelHint) Имя скрипта приложению не видно. Следующий запуск сам пойдёт в безопасном режиме движка (tb-size меньше, 1 ядро, без звука). Проверь: другой VPN выключен, LocalDevVPN включён, в LiveContainer для LinovaVM Launch with JIT + legacy.js, затем «Запуск»."
+            return "Вылет внутри qemu_init, хотя отладчик БЫЛ подключён (\(facts)). \(tunnelHint) Имя скрипта приложению не видно. Следующий запуск сам пойдёт по лестнице восстановления (ступень \(min(3, Int(field("attempt") ?? "1") ?? 1)) из 3: tb-size и устройства урезаются сильнее с каждым вылетом, профиль не трогается). Проверь: другой VPN выключен, LocalDevVPN включён, в LiveContainer для LinovaVM Launch with JIT + legacy.js, затем «Запуск»."
         }
         if traced == "false" {
             return "Вылет внутри qemu_init без отладчика (\(facts)): StikDebug отвалился между проверкой JIT и стартом движка. Включи LocalDevVPN + StikDebug (legacy.js) и нажми «Запуск»."

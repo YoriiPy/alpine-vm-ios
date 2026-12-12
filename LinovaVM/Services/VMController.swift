@@ -442,15 +442,17 @@ final class VMController: ObservableObject {
                     reason: "безопасный режим: 1 ядро, до 512 МБ, программная графика")
             append("[Безопасный режим включён]\n")
         }
-        if JITManager.qemuInitCrashCount > 0 {
-            // Auto safe engine mode after a qemu_init crash:
-            // same shrink + no sound device, tb cap drops to
-            // 16 MB in Engine.accelArg. Saved profile untouched.
-            var c = Stability.safeModeConfig(plan.config)
-            c.soundEnabled = false
-            plan = (config: c,
-                    reason: "авто-безопасный режим движка после вылета: tb-size 16 МБ, 1 ядро, без звука")
-            append("[Авто-безопасный режим движка после вылета qemu_init]\n")
+        let ladderLevel = Stability.crashLadderLevel(
+            crashCount: JITManager.qemuInitCrashCount)
+        if ladderLevel > 0 {
+            // Crash-recovery ladder after qemu_init crashes:
+            // each consecutive crash shrinks the next launch
+            // further instead of repeating one fixed safe config
+            // forever. Saved profile untouched; counter resets
+            // on first qemu_init success.
+            plan = Stability.crashLadderConfig(plan.config,
+                                               level: ladderLevel)
+            append("[Лестница восстановления после вылета qemu_init: ступень \(ladderLevel)/3]\n")
         }
         append("[JIT/тепло: \(plan.reason)]\n")
         // Preflight the *planned* config: checking the full
@@ -1303,6 +1305,8 @@ final class VMController: ObservableObject {
         cfg.jitCacheOverrideMB = nil
         cfg.displayOverrideWidth = nil
         cfg.displayOverrideHeight = nil
+        cfg.cpuModelOverride = nil
+        cfg.minimalDevices = false
         config = cfg
         // config didSet may relabel a mismatched preset to
         // «Своя»; report the name that actually took effect.

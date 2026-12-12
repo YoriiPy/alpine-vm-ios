@@ -104,4 +104,59 @@ enum Stability {
         c.jitCacheOverrideMB = 32
         return c
     }
+
+    /// Crash-recovery ladder level from consecutive qemu_init
+    /// crashes: 0 = normal launch, 1...3 = escalating shrink.
+    /// One fixed auto-safe config repeated forever was a loop:
+    /// if that exact config also died in qemu_init, every next
+    /// launch repeated the same crash with nothing new tried.
+    static func crashLadderLevel(crashCount: Int) -> Int {
+        min(3, max(0, crashCount))
+    }
+
+    /// Launch config for a ladder level. Each step only shrinks
+    /// (never grows a small setup), touches launch-only fields,
+    /// and leaves the saved profile alone; the counter resets on
+    /// the first qemu_init success (Engine), so a proven engine
+    /// returns to the full profile by itself.
+    /// - 1: safe mode + no sound, tb-size 16 MB.
+    /// - 2: tb-size 8 MB, RAM <=384 MB, 640x360, no SSH forward
+    ///   (one less slirp listener), no dynamic resolution.
+    /// - 3: RAM <=256 MB, cortex-a72 instead of cpu=max (fewer
+    ///   TCG features to translate), minimal devices (no USB
+    ///   xhci/kbd/tablet, no virtio-rng): framebuffer still
+    ///   shows over VNC, input is serial-console only — this
+    ///   step proves engine+kernel, it is not a desktop.
+    static func crashLadderConfig(_ config: VMConfig, level: Int)
+        -> (config: VMConfig, reason: String) {
+        var c = safeModeConfig(config)
+        c.soundEnabled = false
+        switch level {
+        case 2:
+            c.jitCacheOverrideMB = 8
+            c.memoryMB = min(384, c.memoryMB)
+            if c.displayWidth > 640 {
+                c.displayOverrideWidth = 640
+                c.displayOverrideHeight = 360
+            }
+            c.sshForwarding = false
+            c.dynamicResolution = false
+            return (c, "лестница восстановления, ступень 2/3: tb-size 8 МБ, 1 ядро, до 384 МБ, 640×360, без звука и SSH")
+        case 3...:
+            c.jitCacheOverrideMB = 8
+            c.memoryMB = min(256, c.memoryMB)
+            if c.displayWidth > 640 {
+                c.displayOverrideWidth = 640
+                c.displayOverrideHeight = 360
+            }
+            c.sshForwarding = false
+            c.dynamicResolution = false
+            c.cpuModelOverride = "cortex-a72"
+            c.minimalDevices = true
+            return (c, "лестница восстановления, ступень 3/3: tb-size 8 МБ, 1 ядро cortex-a72, до 256 МБ, минимум устройств (ввод только через серийную консоль)")
+        default:
+            c.jitCacheOverrideMB = 16
+            return (c, "лестница восстановления, ступень 1/3: tb-size 16 МБ, 1 ядро, без звука")
+        }
+    }
 }

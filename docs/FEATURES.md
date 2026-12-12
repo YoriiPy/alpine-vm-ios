@@ -265,7 +265,7 @@ Windows on Arm x86-эмуляция https://onarm.net/games/paint-the-town-red ;
 Box64 musl https://github.com/ptitseb/box64/issues/998 ;
 Alpine gaming https://wiki.alpinelinux.org/wiki/Gaming_on_Alpine ;
 UTM graphics https://github.com/utmapp/UTM/releases .
-Аппаратная графика: GPU.md (VirGL/Venus spike, тоггл default off, CI engine=gpu). Стабильность: preflight, безопасный режим, VNC-watchdog, журнал аварий, crash-recovery, капы гость-контролируемых размеров VNC до аллокации.
+Аппаратная графика: GPU.md (VirGL/Venus spike, тоггл default off, CI engine=gpu). Стабильность: preflight, безопасный режим, лестница восстановления 1→2→3 после вылетов qemu_init (tb 16→8 МБ, RAM 512→384→256, cortex-a72+минимум устройств на 3-й), VNC-watchdog, журнал аварий, crash-recovery, капы гость-контролируемых размеров VNC до аллокации.
 
 ## Полноэкранный режим без рамок (реализовано)
 

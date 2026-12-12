@@ -268,10 +268,22 @@ struct VMConfig: Codable, Equatable {
     /// chosen profile. Cold device = no overrides = full profile.
     var cpuOverride: Int? = nil
     var jitCacheOverrideMB: Int? = nil
+    /// Crash-ladder overrides (Stability): simpler CPU model and
+    /// minimal device tree on the last recovery step. Launch-only,
+    /// never persisted (not in CodingKeys), like the overrides above.
+    var cpuModelOverride: String? = nil
+    var minimalDevices: Bool = false
     var displayOverrideWidth: Int? = nil
     var displayOverrideHeight: Int? = nil
     var effectiveCores: Int { max(1, min(cpuCores, cpuOverride ?? cpuCores)) }
-    var effectiveTBSizeMB: Int { max(64, min(tbSizeMB, jitCacheOverrideMB ?? tbSizeMB)) }
+    /// An explicit override may go below the 64 MB profile floor:
+    /// safe/crash-ladder launches ask for 32/16/8 MB on purpose, and
+    /// clamping them back up to 64 silently defeated the shrink
+    /// (preflight and non-TXM accel both read this value).
+    var effectiveTBSizeMB: Int {
+        guard let override = jitCacheOverrideMB else { return tbSizeMB }
+        return max(8, min(tbSizeMB, override))
+    }
 
     /// Clamp every numeric field to a range the phone/engine can
     /// survive; imported or hand-edited JSON cannot smuggle in
