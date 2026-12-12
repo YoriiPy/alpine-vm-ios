@@ -361,9 +361,9 @@ done
 # same minimal set), but only the QEMU framework itself is
 # shipped from there — the dependency closure is shared with
 # the JIT engine, exactly one copy of glib/pixman/slirp/…
-# TCI twin failure must not sink the working JIT engine:
-# ship JIT-only (stamp stays source, app waits for JIT)
-# with a loud warning instead of falling back to extract.
+# TCI twin failure is fatal: dual is required (workflow
+# stamp refuses JIT-only), and a JIT-only success here
+# poisons the engine cache under this script's hash.
 if [ "${ALPINE_GPU_ENGINE:-0}" != "1" ]; then
 ( set -e
   echo "Building TCI twin engine (ios-tci, interpreter, no JIT)..."
@@ -425,12 +425,20 @@ if [ "${ALPINE_GPU_ENGINE:-0}" != "1" ]; then
   # Identity is not TCI-ness: if the ios-tci platform flags
   # did not apply, the twin is a second JIT engine and the
   # no-JIT launch dies in qemu_init exactly like JIT.
-  # Interpreter builds carry TCI strings; JIT builds do not.
-  if ! strings "$TCI_DST/qemu-tci-aarch64-softmmu" | grep -qi "tcg interpreter\|threaded interpreter\|CONFIG_TCG_INTERPRETER"; then
-    echo "ERROR: TCI twin has no interpreter strings — platform flags did not apply, refusing dual stamp" >&2
+  # The discriminator is the aarch64-tcti target path baked
+  # into assert strings: present in the twin, absent in the
+  # JIT engine (verified on the v1.5.27 IPA binaries). The
+  # word "interpreter" appears in NEITHER binary — checking
+  # for it (1.5.28) rejected a real TCTI twin in CI build
+  # #65 (configure: tcg_threaded_interpreter=true), deleted
+  # it, and the JIT-only frameworks were cached under the
+  # same script hash, so every later build restored the
+  # poisoned cache and failed the dual stamp (build #66).
+  if ! strings "$TCI_DST/qemu-tci-aarch64-softmmu" | grep -q "aarch64-tcti"; then
+    echo "ERROR: TCI twin has no aarch64-tcti marker — platform flags did not apply, refusing dual stamp" >&2
     exit 1
   fi
-  echo "TCI twin interpreter strings OK"
+  echo "TCI twin aarch64-tcti marker OK"
   echo "TCI engine dependencies (must be inside the shared closure):"
   otool -L "$TCI_DST/qemu-tci-aarch64-softmmu"
   python3 - "$FRAMEWORKS_DIR" <<'PYEOF2'
@@ -448,8 +456,9 @@ if missing:
 print("TCI engine deps inside shared closure:", sorted(deps))
 PYEOF2
 ) || {
-    echo "WARNING: TCI twin build failed — shipping JIT-only engine (no-JIT launches will wait for JIT). Fix the ios-tci build."
+    echo "ERROR: TCI twin build failed — dual engine required, refusing JIT-only frameworks" >&2
     rm -rf "$FRAMEWORKS_DIR/qemu-tci-aarch64-softmmu.framework"
+    exit 1
   }
 fi
 
