@@ -216,6 +216,15 @@ struct SettingsView: View {
     }
     @ViewBuilder private var section6: some View {
         Section(header: SectionTitle(text: "Оптимизация и тепло", icon: "thermometer.sun.fill", color: .red)) {
+            Toggle("🤖 Авто-режим (локальный ИИ)",
+                   isOn: $vm.config.autoModeEnabled)
+            if vm.config.autoModeEnabled {
+                Text(vm.autoText.isEmpty
+                     ? "Локальная модель на устройстве выбирает производительность, FPS и разрешение по нагрузке гостя, теплу, батарее и JIT/TCI. Без облака; честно — это взвешенная эвристика, а не нейросеть."
+                     : vm.autoText)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
             Picker("Губернатор", selection: $vm.config.governorAggressiveness) {
                 ForEach(GovernorAggressiveness.allCases, id: \.self) { g in
                     Text(g.rawValue).tag(g)

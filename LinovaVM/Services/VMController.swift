@@ -83,7 +83,15 @@ final class VMController: ObservableObject {
                 || oldValue.governorAggressiveness
                     != config.governorAggressiveness
                 || oldValue.thermalLimit != config.thermalLimit
-                || oldValue.profile != config.profile {
+                || oldValue.profile != config.profile
+                || oldValue.autoModeEnabled != config.autoModeEnabled {
+                if !config.autoModeEnabled {
+                    autoFPSCap = nil
+                    autoTier = nil
+                    autoTierCandidate = nil
+                    autoTierStreak = 0
+                    autoText = ""
+                }
                 applyGovernor()
             }
             // Wide settings honesty: touching a detailed setting
@@ -115,6 +123,13 @@ final class VMController: ObservableObject {
     /// COMBO governor output, shown in UI so the FPS cap is never
     /// a mystery: "20 FPS · устройство горячее".
     @Published var governorText: String = ""
+    /// 🤖 Auto mode (AutoPilot) live verdict for settings/UI:
+    /// tier + load score + reason. Empty while auto mode off.
+    @Published var autoText: String = ""
+    private var autoTier: AutoPilot.Tier?
+    private var autoTierCandidate: AutoPilot.Tier?
+    private var autoTierStreak = 0
+    private var autoFPSCap: Int?
     /// COMBO #14 guest thermal ladder state for Quick Menu;
     /// empty while the device is cool enough (step 0–1).
     @Published var thermalText: String = ""
@@ -559,6 +574,12 @@ final class VMController: ObservableObject {
         // Thermal launch plan: shrink this launch (never the saved
         // profile) when hot/low-power/no-JIT. Reason is shown.
         var plan = DeviceGovernor.launchPlan(config)
+        if config.autoModeEnabled {
+            // 🤖 Auto launch resources BEFORE safe-mode, the
+            // crash ladder and the TCI plan: every safety
+            // shrink below overrides the model.
+            plan = AutoPilot.launchPlan(plan, engineMode: mode)
+        }
         if config.safeMode {
             plan = (config: Stability.safeModeConfig(plan.config),
                     reason: "безопасный режим: 1 ядро, до 512 МБ, программная графика")
@@ -798,9 +819,105 @@ final class VMController: ObservableObject {
     /// live; called on start and on thermal/power notifications.
     func applyGovernor() {
         let decision = DeviceGovernor.decide(userLimit: config.fpsLimit, config: config, engineMode: engineMode)
-        vnc.fpsLimit = decision.fpsCap
-        let text = "\(decision.fpsCap) FPS · \(decision.reason)"
+        // 🤖 Auto mode may only lower the governor/manual
+        // ceiling, never raise it: heat and an explicit user
+        // limit always win over the local model.
+        var fps = decision.fpsCap
+        if config.autoModeEnabled, let autoCap = autoFPSCap {
+            fps = min(fps, autoCap)
+        }
+        vnc.fpsLimit = fps
+        var text = "\(fps) FPS · \(decision.reason)"
+        if config.autoModeEnabled, !autoText.isEmpty {
+            text += " · " + autoText
+        }
         if governorText != text { governorText = text }
+    }
+
+    /// 🤖 Auto mode tick (5 s, shared with dynamic resolution):
+    /// local scoring model reads measured FPS, heat, battery,
+    /// JIT/TCI and input recency, then picks tier + FPS cap +
+    /// resolution target. Tier changes need two consecutive
+    /// ticks (critical heat is instant); resolution keeps the
+    /// existing streak/cooldown machinery. Idle saver (5 FPS)
+    /// still wins while it is active.
+    private func autoTick() {
+        guard config.autoModeEnabled, !vnc.idleThrottled else { return }
+        let ceiling = DeviceGovernor.decide(
+            userLimit: config.fpsLimit, config: config,
+            engineMode: engineMode).fpsCap
+        if !UIDevice.current.isBatteryMonitoringEnabled {
+            UIDevice.current.isBatteryMonitoringEnabled = true
+        }
+        let severity = DeviceGovernor.thermalSeverity(
+            ProcessInfo.processInfo.thermalState,
+            limit: config.thermalLimit)
+        let decision = AutoPilot.decide(AutoPilot.Signals(
+            measuredFPS: vnc.currentMeasuredFPS(),
+            fpsCeiling: ceiling,
+            thermalSeverity: severity,
+            battery: Double(UIDevice.current.batteryLevel),
+            charging: UIDevice.current.batteryState == .charging
+                || UIDevice.current.batteryState == .full,
+            lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled,
+            engineMode: engineMode,
+            idleSeconds: Date().timeIntervalSince(lastInputAt)))
+        // Tier hysteresis: two ticks to change, eco on critical
+        // heat immediately.
+        if autoTier == nil || severity >= 3 {
+            autoTier = decision.tier
+            autoTierCandidate = nil
+            autoTierStreak = 0
+        } else if decision.tier == autoTier {
+            autoTierCandidate = nil
+            autoTierStreak = 0
+        } else if decision.tier == autoTierCandidate {
+            autoTierStreak += 1
+            if autoTierStreak >= 2 {
+                autoTier = decision.tier
+                autoTierCandidate = nil
+                autoTierStreak = 0
+                append("\n[🤖 Авто-режим: \(decision.tier.icon) \(decision.tier.rawValue), нагрузка \(decision.loadScore)% — \(decision.reason)]\n")
+            }
+        } else {
+            autoTierCandidate = decision.tier
+            autoTierStreak = 1
+        }
+        let tier = autoTier ?? decision.tier
+        let text = "🤖 \(tier.icon) \(tier.rawValue) · нагрузка \(decision.loadScore)% · \(decision.reason)"
+        if autoText != text { autoText = text }
+        if autoFPSCap != decision.fpsCap {
+            autoFPSCap = decision.fpsCap
+            applyGovernor()
+        }
+        // Resolution target from the model, applied through the
+        // same streak/cooldown path as dynamic resolution. The
+        // dynamic-resolution toggle stays an explicit user veto.
+        guard config.dynamicResolution, !fullscreenActive,
+              !dynResDisabled, Date() >= dynResCooldownUntil
+        else { return }
+        let target = min(dynResMaxIndex + decision.resolutionDrop,
+                         DeviceGovernor.resolutionLadder.count - 1)
+        if target > dynResIndex {
+            dynResUpStreak = 0
+            dynResDownStreak += 1
+            if dynResDownStreak >= 2 {
+                dynResIndex += 1
+                applyDynamicResolution(
+                    reason: "🤖 авто: \(decision.reason)")
+            }
+        } else if target < dynResIndex {
+            dynResDownStreak = 0
+            dynResUpStreak += 1
+            if dynResUpStreak >= 4 {
+                dynResIndex -= 1
+                applyDynamicResolution(
+                    reason: "🤖 авто: запас есть, возвращаю пиксели")
+            }
+        } else {
+            dynResDownStreak = 0
+            dynResUpStreak = 0
+        }
     }
 
     /// COMBO #14: cut the guest's background work when hot, not
@@ -880,14 +997,32 @@ final class VMController: ObservableObject {
         dynResUpStreak = 0
         dynResMaxIndex = DeviceGovernor.ladderIndex(maxWidth: plan.displayWidth)
         dynResIndex = dynResMaxIndex
-        guard config.dynamicResolution, config.enableGraphics else { return }
+        guard config.enableGraphics,
+              config.dynamicResolution || config.autoModeEnabled
+        else { return }
         dynResTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.dynamicResolutionTick() }
         }
     }
 
     private func dynamicResolutionTick() {
-        guard state == .running, !dynResDisabled, !fullscreenActive,
+        guard state == .running else { return }
+        if config.autoModeEnabled {
+            // Pending-resize verification below still applies;
+            // run it first, then let the model decide.
+            if let pending = dynResPending,
+               Date().timeIntervalSince(dynResPendingAt) > 10 {
+                dynResPending = nil
+                if vnc.guestWidth != pending.w
+                    || vnc.guestHeight != pending.h {
+                    dynResDisabled = true
+                    append("\n[Динамическое разрешение выключено: гость не сменил режим \(pending.w)×\(pending.h)]\n")
+                }
+            }
+            autoTick()
+            return
+        }
+        guard !dynResDisabled, !fullscreenActive,
               config.dynamicResolution, !vnc.idleThrottled else { return }
         // Verify the previous xrandr actually resized the guest.
         if let pending = dynResPending,

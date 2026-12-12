@@ -134,7 +134,7 @@ struct VMConfig: Codable, Equatable {
         case resolution, governorAggressiveness, thermalLimit, autoPauseEnabled
         case autoSnapshotMode, autoSnapshotKeep, clipboardSync, mouseMode
         case soundEnabled, sshForwarding, idleSaverEnabled, idleTimeoutSec
-        case customProfileName, fullscreenDefault, allowNoJITLaunch
+        case customProfileName, fullscreenDefault, allowNoJITLaunch, autoModeEnabled
     }
 
     init() {}
@@ -176,6 +176,7 @@ struct VMConfig: Codable, Equatable {
         customProfileName = try c.decodeIfPresent(String.self, forKey: .customProfileName) ?? "Своя"
         fullscreenDefault = try c.decodeIfPresent(Bool.self, forKey: .fullscreenDefault) ?? false
         allowNoJITLaunch = try c.decodeIfPresent(Bool.self, forKey: .allowNoJITLaunch) ?? false
+        autoModeEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoModeEnabled) ?? true
         sanitize()
     }
 
@@ -253,6 +254,12 @@ struct VMConfig: Codable, Equatable {
     /// (JIT live -> JIT engine, JIT off -> TCI, slow but
     /// launches). Persisted key name kept from 1.4.1.
     var allowNoJITLaunch: Bool = false
+    /// 🤖 Auto mode (AutoPilot): local on-device scoring model
+    /// picks performance tier / FPS cap / resolution by guest
+    /// load, heat, battery and JIT/TCI. Not a neural network,
+    /// no cloud. Default on; not profile-owned (profiles never
+    /// flip it, toggling does not relabel the profile «Своя»).
+    var autoModeEnabled: Bool = true
 
     var profileDisplayName: String {
         profile == .custom && !customProfileName.isEmpty
