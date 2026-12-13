@@ -315,7 +315,8 @@ actor ImageStore {
               manifest.files.count == Self.files.count else {
             return false
         }
-        var sources: [(src: URL, name: String)] = []
+        var sources: [(src: URL, name: String,
+                       entry: EmbeddedManifest.Entry)] = []
         var total: Int64 = 0
         for file in Self.files {
             guard let entry = manifest.files.first(
@@ -331,27 +332,99 @@ actor ImageStore {
                     "embedded alpine \(file.name) hash/size mismatch, network fallback")
                 return false
             }
-            sources.append((src, file.name))
+            sources.append((src, file.name, entry))
             total += size
         }
         try requireSpace(expectedBytes: total)
         let dir = folder(for: pack)
         try fm.createDirectory(at: dir,
                                withIntermediateDirectories: true)
-        for (src, name) in sources {
-            let dest = dir.appendingPathComponent(name)
-            let tmp = dir.appendingPathComponent(
-                ".\(name).seed-\(UUID().uuidString)")
-            try fm.copyItem(at: src, to: tmp)
-            if fm.fileExists(atPath: dest.path) {
-                try fm.removeItem(at: dest)
+        sweepSeedTemps(in: dir)
+        // Stage the whole trio beside the destinations and
+        // re-verify every staged copy before touching a
+        // live file. The old per-file copy/remove/move left
+        // a mixed-version trio (new kernel, old modloop)
+        // when the app died mid-seed, and the size-only
+        // isReady blessed it: modules would not load and
+        // the failure looked like a QEMU crash. Staged
+        // copies that fail their hash never go live; the
+        // caller falls back to the network instead.
+        let tag = UUID().uuidString
+        var staged: [(tmp: URL, dest: URL, name: String)] = []
+        do {
+            for (src, name, entry) in sources {
+                let tmp = dir.appendingPathComponent(
+                    ".\(name).seed-\(tag)")
+                try fm.copyItem(at: src, to: tmp)
+                staged.append((tmp,
+                               dir.appendingPathComponent(name),
+                               name))
+                guard fileSize(tmp) == entry.bytes,
+                      try sha256(of: tmp) == entry.sha256 else {
+                    Stability.journalNow(
+                        "embedded alpine staged \(name) hash mismatch, network fallback")
+                    for s in staged { try? fm.removeItem(at: s.tmp) }
+                    return false
+                }
             }
-            try fm.moveItem(at: tmp, to: dest)
+        } catch {
+            for s in staged { try? fm.removeItem(at: s.tmp) }
+            throw error
         }
-        try writeManifest(pack)
+        // Swap with backups: a failure mid-swap restores
+        // the previous trio whole instead of leaving a
+        // hole where the kernel was. A kill mid-swap can
+        // still mix versions, but the manifest below is
+        // written last from the embedded hashes (never
+        // re-hashed from whatever landed), so the
+        // pre-boot verify catches the mix and reseeds.
+        var backups: [(backup: URL, dest: URL)] = []
+        var placed: [URL] = []
+        do {
+            for s in staged where fm.fileExists(atPath: s.dest.path) {
+                let backup = dir.appendingPathComponent(
+                    ".\(s.name).seed-old-\(tag)")
+                try fm.moveItem(at: s.dest, to: backup)
+                backups.append((backup, s.dest))
+            }
+            for s in staged {
+                try fm.moveItem(at: s.tmp, to: s.dest)
+                placed.append(s.dest)
+            }
+        } catch {
+            for dest in placed { try? fm.removeItem(at: dest) }
+            for b in backups where !fm.fileExists(atPath: b.dest.path) {
+                try? fm.moveItem(at: b.backup, to: b.dest)
+            }
+            for s in staged { try? fm.removeItem(at: s.tmp) }
+            throw error
+        }
+        for b in backups { try? fm.removeItem(at: b.backup) }
+        try writeManifest(pack, entries: sources.map {
+            Manifest.Entry(name: $0.entry.name,
+                           bytes: $0.entry.bytes,
+                           sha256: $0.entry.sha256)
+        })
         Stability.journalNow(
             "embedded alpine seeded from bundle bytes=\(total) no network, no VPN toggle")
         return isReady(pack)
+    }
+
+    /// Remove staged/backup leftovers of a seed the app
+    /// died inside (each can hold a whole 35 MB trio in
+    /// Documents). Only our own hidden seed names go.
+    func sweepSeedTemps() {
+        sweepSeedTemps(in: folder(for: activePack))
+    }
+
+    private func sweepSeedTemps(in dir: URL) {
+        let names = (try? fm.contentsOfDirectory(
+            atPath: dir.path)) ?? []
+        for name in names
+        where name.hasPrefix(".") && name.contains(".seed-") {
+            try? fm.removeItem(
+                at: dir.appendingPathComponent(name))
+        }
     }
 
     private struct EmbeddedManifest: Codable {
@@ -450,13 +523,26 @@ actor ImageStore {
         let files: [Entry]
     }
 
-    private func writeManifest(_ pack: ImagePack) throws {
+    /// entries nil: hash whatever is on disk (download
+    /// path, no authoritative hashes). The embedded seed
+    /// passes the bundle manifest's entries instead, so
+    /// the saved manifest is the authority the pre-boot
+    /// verify checks against — a mixed trio left by a
+    /// kill mid-swap mismatches instead of being blessed
+    /// by re-hashing the mix.
+    private func writeManifest(_ pack: ImagePack,
+                               entries given: [Manifest.Entry]? = nil) throws {
         let dir = folder(for: pack)
-        let entries = try Self.files.map { file -> Manifest.Entry in
-            let url = dir.appendingPathComponent(file.name)
-            return Manifest.Entry(name: file.name,
-                                  bytes: fileSize(url),
-                                  sha256: try sha256(of: url))
+        let entries: [Manifest.Entry]
+        if let given {
+            entries = given
+        } else {
+            entries = try Self.files.map { file -> Manifest.Entry in
+                let url = dir.appendingPathComponent(file.name)
+                return Manifest.Entry(name: file.name,
+                                      bytes: fileSize(url),
+                                      sha256: try sha256(of: url))
+            }
         }
         let manifest = Manifest(packID: pack.id, channel: pack.channel,
                                 downloadedAt: Date(), files: entries)

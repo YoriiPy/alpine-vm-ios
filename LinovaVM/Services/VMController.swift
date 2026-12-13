@@ -900,13 +900,25 @@ final class VMController: ObservableObject {
         // below, rechecked at that moment (a debugger that
         // detached during a long download must not crash us).
         bootStatus = "Проверка образа Alpine…"
-        if JITManager.qemuInitCrashCount >= 3,
-           await store.isImageReady {
+        // Verify the trio against its manifest on EVERY
+        // start, not only after 3 qemu_init crashes: a
+        // mixed/corrupt trio (kill mid-seed, bit rot, a
+        // file replaced in the Files app) has plausible
+        // sizes, passed the size-only isReady, and died
+        // inside the guest as a fake QEMU crash — burning
+        // the crash ladder and shrinking RAM for a file
+        // problem. SHA-256 of ~35 MB is a fraction of a
+        // second next to a minute of boot. Mismatch
+        // invalidates the pack and the branch below
+        // reseeds from the embedded trio (no network)
+        // or re-downloads, before qemu_init is spent.
+        await store.sweepSeedTemps()
+        if await store.isImageReady {
             do {
                 _ = try await store.verifyActivePack()
             } catch {
-                append("[Образ не прошёл SHA-256 — скачаю заново.]\n")
-                Stability.journalNow("image sha mismatch after crashes; invalidating pack")
+                append("[Образ не прошёл SHA-256 — восстановлю заново.]\n")
+                Stability.journalNow("image sha mismatch before boot; invalidating pack")
                 await store.invalidateActivePackFiles()
             }
         }

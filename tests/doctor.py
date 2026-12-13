@@ -877,6 +877,24 @@ def contract_results(texts):
         and "cp LinovaVM/Resources/embedded-vmlinuz-virt" in ci
         and "if fromNetwork" in vm,
         "trio in IPA, seed from guest bundle, no pause after seed")
+    # 13a trio integrity (1.5.57): seed stages + re-verifies
+    # the whole trio before any live file moves, swaps with
+    # backups/rollback, writes the manifest from the
+    # embedded hashes last; every start re-verifies the
+    # trio before qemu_init, not only after 3 crashes —
+    # a mixed trio from a kill mid-seed has plausible
+    # sizes and used to die as a fake QEMU crash.
+    add("trio-seed-atomic",
+        "staged" in store
+        and ".seed-old-" in store
+        and "writeManifest(pack, entries:" in store
+        and "sweepSeedTemps" in store,
+        "seed staged+verified, backup rollback, manifest from embedded")
+    add("trio-verify-before-boot",
+        "image sha mismatch before boot" in vm
+        and "qemuInitCrashCount >= 3" not in vm
+        and "sweepSeedTemps()" in vm,
+        "SHA verify every start before qemu_init, seed temps swept")
     # 13b packaging parity: every CI route (GitHub Actions,
     # Codemagic, ci-build-ipa.sh for Bitrise/CircleCI) must
     # copy trio+stamps explicitly (XcodeGen scan dropped the
@@ -1417,6 +1435,21 @@ def mutant_results(texts):
          "func ghostDiscard() {\n        guard !diskBusy else { return }",
          "func ghostDiscard() {\n        guard true else { return }",
          "disk-door-interlocks"),
+        ("seed manifest rehashes landed mix again",
+         "LinovaVM/Services/ImageStore.swift",
+         "writeManifest(pack, entries:",
+         "writeManifest(pack, landedEntries:",
+         "trio-seed-atomic"),
+        ("seed swap without backups again",
+         "LinovaVM/Services/ImageStore.swift",
+         ".seed-old-",
+         ".seed-bak-",
+         "trio-seed-atomic"),
+        ("trio verify only after crashes again",
+         "LinovaVM/Services/VMController.swift",
+         "image sha mismatch before boot",
+         "image sha mismatch after crashes",
+         "trio-verify-before-boot"),
     ]
     for name, rel, old, new, contract in mutants:
         mutated = dict(texts)
