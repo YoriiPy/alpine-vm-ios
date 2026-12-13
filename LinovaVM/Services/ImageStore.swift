@@ -222,64 +222,116 @@ actor ImageStore {
     @discardableResult
     func downloadPack(_ pack: ImagePack,
                       progress: @escaping @Sendable (Double) -> Void) async throws -> Bool {
-        if !isReady(pack), try seedEmbedded(pack) {
+        // Already installed AND hash-verified against its
+        // manifest: nothing to do, and nothing re-blessed.
+        // Size alone never proves a trio: latest-stable/edge
+        // move under us, so a size-plausible leftover can be
+        // last month's kernel beside today's modloop.
+        if isReady(pack),
+           (try? verifyPack(pack, recordLegacy: false)) == true {
+            progress(1)
+            return false
+        }
+        // Embedded trio first (default pack): also repairs a
+        // ready-but-unverified/corrupt trio with no network.
+        if try seedEmbedded(pack) {
             progress(1)
             return false
         }
         let dir = folder(for: pack)
         try fm.createDirectory(at: dir, withIntermediateDirectories: true)
-        // Up-front space check for everything still missing, so
-        // the user gets one honest error before any bytes move
-        // instead of a half-downloaded pack on a full phone.
-        let missingExpected = Self.files.reduce(Int64(0)) { sum, file in
-            let size = fileSize(dir.appendingPathComponent(file.name))
-            let have = size >= file.minBytes && size <= file.maxBytes
-            return sum + (have ? 0 : file.expectedBytes)
-        }
-        if missingExpected > 0 {
-            try requireSpace(expectedBytes: missingExpected)
-        }
+        sweepSeedTemps(in: dir)
+        // The trio is one atomic unit on the network too.
+        // The old loop skipped size-plausible files and
+        // re-downloaded only the missing piece from today's
+        // channel, then writeManifest hashed whatever mix
+        // landed and blessed it: new kernel + old modloop
+        // boots to dead modules and looks like a QEMU crash.
+        // Alpine publishes no per-file .sha256 in netboot/,
+        // so consistency comes from fetching all three in
+        // one session, pinned to one mirror (mirrors sync
+        // at different times), staged beside the live trio,
+        // swapped with backups, manifest written last from
+        // the staged hashes. A failed/killed download never
+        // touches the live files.
+        try requireSpace(expectedBytes: Self.files.reduce(Int64(0)) {
+            $0 + $1.expectedBytes
+        })
         let weights = [0.28, 0.25, 0.47]
         var done = 0.0
-        var downloadedAny = false
-        for (index, file) in Self.files.enumerated() {
-            let dest = dir.appendingPathComponent(file.name)
-            let existing = fileSize(dest)
-            if existing >= file.minBytes && existing <= file.maxBytes {
-                // Already have this file (resume across packs/runs):
-                // do not re-download 35 MB for one missing piece.
-                done += weights[index]
+        let tag = UUID().uuidString
+        var staged: [(tmp: URL, dest: URL, name: String)] = []
+        var entries: [Manifest.Entry] = []
+        var pinHost: String? = nil
+        do {
+            for (index, file) in Self.files.enumerated() {
+                try requireSpace(expectedBytes: file.expectedBytes)
+                let tmp = dir.appendingPathComponent(
+                    ".\(file.name).dl-\(tag)")
+                let base = done
+                let weight = weights[index]
+                pinHost = try await downloadWithFallback(
+                    pack: pack, file: file.name,
+                    minBytes: file.minBytes,
+                    maxBytes: file.maxBytes,
+                    pinHost: pinHost, to: tmp) {
+                    progress(base + $0 * weight)
+                }
+                staged.append((tmp,
+                               dir.appendingPathComponent(file.name),
+                               file.name))
+                entries.append(Manifest.Entry(
+                    name: file.name, bytes: fileSize(tmp),
+                    sha256: try sha256(of: tmp)))
+                done += weight
                 progress(done)
-                continue
             }
-            // Re-check per file: space may have been eaten by
-            // the guest disk/snapshots since the up-front check.
-            try requireSpace(expectedBytes: file.expectedBytes)
-            let base = done
-            let weight = weights[index]
-            try await downloadWithFallback(pack: pack, file: file.name,
-                                           minBytes: file.minBytes,
-                                           maxBytes: file.maxBytes,
-                                           to: dest) {
-                progress(base + $0 * weight)
-            }
-            let landed = fileSize(dest)
-            guard landed >= file.minBytes else {
-                try? fm.removeItem(at: dest)
-                throw ImageStoreError.tooSmall(file.name)
-            }
-            guard landed <= file.maxBytes else {
-                try? fm.removeItem(at: dest)
-                throw ImageStoreError.tooLarge(
-                    file.name, limitMB: Int(file.maxBytes / 1_000_000))
-            }
-            downloadedAny = true
-            done += weight
-            progress(done)
+        } catch {
+            for s in staged { try? fm.removeItem(at: s.tmp) }
+            throw error
         }
-        try writeManifest(pack)
+        try swapStagedTrio(pack, staged: staged, entries: entries,
+                           backupMarker: ".dl-old-\(tag)")
         progress(1)
-        return downloadedAny
+        return true
+    }
+
+    /// Swap a staged trio over the live files with backups
+    /// and rollback, then write the manifest last from the
+    /// staged entries (never re-hashed from whatever
+    /// landed): a kill mid-swap leaves a mix the pre-boot
+    /// verify catches, not a blessed one. Shared by the
+    /// embedded seed and the network download.
+    private func swapStagedTrio(
+        _ pack: ImagePack,
+        staged: [(tmp: URL, dest: URL, name: String)],
+        entries: [Manifest.Entry],
+        backupMarker: String
+    ) throws {
+        let dir = folder(for: pack)
+        var backups: [(backup: URL, dest: URL)] = []
+        var placed: [URL] = []
+        do {
+            for s in staged where fm.fileExists(atPath: s.dest.path) {
+                let backup = dir.appendingPathComponent(
+                    ".\(s.name)\(backupMarker)")
+                try fm.moveItem(at: s.dest, to: backup)
+                backups.append((backup, s.dest))
+            }
+            for s in staged {
+                try fm.moveItem(at: s.tmp, to: s.dest)
+                placed.append(s.dest)
+            }
+        } catch {
+            for dest in placed { try? fm.removeItem(at: dest) }
+            for b in backups where !fm.fileExists(atPath: b.dest.path) {
+                try? fm.moveItem(at: b.backup, to: b.dest)
+            }
+            for s in staged { try? fm.removeItem(at: s.tmp) }
+            throw error
+        }
+        for b in backups { try? fm.removeItem(at: b.backup) }
+        try writeManifest(pack, entries: entries)
     }
 
     /// Seed the default pack from the trio baked into the IPA
@@ -371,40 +423,19 @@ actor ImageStore {
             for s in staged { try? fm.removeItem(at: s.tmp) }
             throw error
         }
-        // Swap with backups: a failure mid-swap restores
-        // the previous trio whole instead of leaving a
-        // hole where the kernel was. A kill mid-swap can
-        // still mix versions, but the manifest below is
-        // written last from the embedded hashes (never
-        // re-hashed from whatever landed), so the
-        // pre-boot verify catches the mix and reseeds.
-        var backups: [(backup: URL, dest: URL)] = []
-        var placed: [URL] = []
-        do {
-            for s in staged where fm.fileExists(atPath: s.dest.path) {
-                let backup = dir.appendingPathComponent(
-                    ".\(s.name).seed-old-\(tag)")
-                try fm.moveItem(at: s.dest, to: backup)
-                backups.append((backup, s.dest))
-            }
-            for s in staged {
-                try fm.moveItem(at: s.tmp, to: s.dest)
-                placed.append(s.dest)
-            }
-        } catch {
-            for dest in placed { try? fm.removeItem(at: dest) }
-            for b in backups where !fm.fileExists(atPath: b.dest.path) {
-                try? fm.moveItem(at: b.backup, to: b.dest)
-            }
-            for s in staged { try? fm.removeItem(at: s.tmp) }
-            throw error
-        }
-        for b in backups { try? fm.removeItem(at: b.backup) }
-        try writeManifest(pack, entries: sources.map {
+        // Swap with backups (swapStagedTrio): a failure
+        // mid-swap restores the previous trio whole instead
+        // of leaving a hole where the kernel was. A kill
+        // mid-swap can still mix versions, but the manifest
+        // is written last from the embedded hashes (never
+        // re-hashed from whatever landed), so the pre-boot
+        // verify catches the mix and reseeds.
+        try swapStagedTrio(pack, staged: staged,
+                           entries: sources.map {
             Manifest.Entry(name: $0.entry.name,
                            bytes: $0.entry.bytes,
                            sha256: $0.entry.sha256)
-        })
+        }, backupMarker: ".seed-old-\(tag)")
         Stability.journalNow(
             "embedded alpine seeded from bundle bytes=\(total) no network, no VPN toggle")
         return isReady(pack)
@@ -421,7 +452,8 @@ actor ImageStore {
         let names = (try? fm.contentsOfDirectory(
             atPath: dir.path)) ?? []
         for name in names
-        where name.hasPrefix(".") && name.contains(".seed-") {
+        where name.hasPrefix(".")
+            && (name.contains(".seed-") || name.contains(".dl-")) {
             try? fm.removeItem(
                 at: dir.appendingPathComponent(name))
         }
@@ -442,7 +474,16 @@ actor ImageStore {
     /// at download time. No manifest (legacy install): record one
     /// from the current files and report unverified-but-recorded.
     func verifyActivePack() throws -> Bool {
-        let pack = activePack
+        try verifyPack(activePack, recordLegacy: true)
+    }
+
+    /// recordLegacy: a manifest-less legacy install gets
+    /// one recorded from current files (pre-boot/UI path).
+    /// The download path passes false: there, an unverified
+    /// trio must be re-fetched whole, never blessed by
+    /// hashing whatever mix is on disk.
+    private func verifyPack(_ pack: ImagePack,
+                            recordLegacy: Bool) throws -> Bool {
         guard isReady(pack) else { throw ImageStoreError.notInstalled }
         let manifestURL = folder(for: pack)
             .appendingPathComponent("image-manifest.json")
@@ -453,7 +494,7 @@ actor ImageStore {
               let manifest = try? JSONDecoder().decode(Manifest.self,
                                                        from: data),
               manifest.packID == pack.id else {
-            try writeManifest(pack)
+            if recordLegacy { try writeManifest(pack) }
             return false
         }
         // An empty/subset manifest must not verify as "OK".
@@ -568,11 +609,17 @@ actor ImageStore {
 
     // MARK: - Download with mirror fallback
 
+    /// Returns the host that served the file so the next
+    /// file of the trio pins to the same mirror: mirrors
+    /// sync at different times, and kernel from mirror A
+    /// plus modloop from mirror B can be two releases.
+    /// The pin is a preference, not a lock — if the pinned
+    /// mirror dies mid-trio the rest still fall back.
     private func downloadWithFallback(
         pack: ImagePack, file: String, minBytes: Int64,
-        maxBytes: Int64, to dest: URL,
+        maxBytes: Int64, pinHost: String?, to dest: URL,
         progress: @escaping @Sendable (Double) -> Void
-    ) async throws {
+    ) async throws -> String? {
         let path = "\(pack.channel)/releases/aarch64/netboot/\(file)"
         var urls = Self.mirrors.map { "\($0)/\(path)" }
         // Own repository mirror (parent uploads the trio to the
@@ -582,7 +629,9 @@ actor ImageStore {
             "https://github.com/YoriiPy/alpine-vm-ios/releases/download/alpine-images/\(pack.channel)-\(file)")
         // 🧠 LocalAI ranks mirrors by learned success/speed on
         // this network; unknown mirrors keep curated order.
-        let urlList = LocalAI.rankMirrors(urls.compactMap(URL.init(string:)))
+        let ranked = LocalAI.rankMirrors(urls.compactMap(URL.init(string:)))
+        let urlList = ranked.filter { $0.host == pinHost }
+            + ranked.filter { $0.host != pinHost }
         var lastError: Error = ImageStoreError.notInstalled
         // Three rounds over all mirrors with backoff: LocalDevVPN
         // (needed for StikDebug JIT) breaks plain downloads for
@@ -614,7 +663,7 @@ actor ImageStore {
                     LocalAI.recordMirror(
                         host: url.host ?? "", success: true,
                         seconds: Date().timeIntervalSince(started))
-                    return
+                    return url.host
                 } catch {
                     LocalAI.recordMirror(
                         host: url.host ?? "", success: false,

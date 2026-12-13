@@ -37,49 +37,76 @@ GH_MIRROR="https://github.com/YoriiPy/alpine-vm-ios/releases/download/alpine-ima
 
 size_of() { wc -c < "$1" | tr -d ' '; }
 
+# Трио — одна атомарная единица: если хоть один файл отсутствует
+# или бит по размеру, качаем ВСЕ ТРИ заново, с ОДНОГО зеркала,
+# в staging-папку, и только потом двигаем на место. Старый
+# вариант докачивал недостающий файл с сегодняшнего канала к
+# старым двум (или брал файлы с разных зеркал с разным временем
+# синка), а манифест ниже хэшировал получившуюся смесь и
+# благословлял её: новое ядро + старый modloop = мёртвые модули
+# в госте, выглядит как краш QEMU. Per-file .sha256 в netboot/
+# Alpine не публикует, поэтому консистентность — только
+# «все три одним заходом с одного зеркала».
+all_ok=1
 for entry in "${FILES[@]}"; do
   name="${entry%%:*}"; rest="${entry#*:}"
   min="${rest%%:*}"; max="${rest##*:}"
   out="$DEST/embedded-$name"
   if [ -f "$out" ]; then
     size=$(size_of "$out")
-    if [ "$size" -ge "$min" ] && [ "$size" -le "$max" ]; then
-      echo "Embedded Alpine: $name уже есть ($size байт), пропуск"
-      continue
+    if [ "$size" -lt "$min" ] || [ "$size" -gt "$max" ]; then
+      echo "Embedded Alpine: $name битый размер $size, перекачиваю всё трио"
+      all_ok=0
     fi
-    echo "Embedded Alpine: $name битый размер $size, перекачиваю"
-    rm -f "$out"
+  else
+    all_ok=0
   fi
+done
+
+if [ "$all_ok" = 1 ]; then
+  echo "Embedded Alpine: трио уже на месте, пропуск"
+else
+  stage=$(mktemp -d "$DEST/.embedded-stage.XXXXXX")
+  trap 'rm -rf "$stage"' EXIT
   ok=0
-  for mirror in "${MIRRORS[@]}"; do
-    url="$mirror/$CHANNEL/releases/aarch64/netboot/$name"
-    echo "Embedded Alpine: $url"
-    if curl -fL --retry 2 --connect-timeout 20 -o "$out.tmp" "$url"; then
-      size=$(size_of "$out.tmp")
-      if [ "$size" -ge "$min" ] && [ "$size" -le "$max" ]; then
-        mv "$out.tmp" "$out"; ok=1; break
+  # Собственное зеркало GitHub Releases — последним источником:
+  # трио туда залито одним набором, GitHub доступен там, где
+  # Alpine-домены режутся.
+  for mirror in "${MIRRORS[@]}" "github"; do
+    rm -f "$stage"/*
+    good=1
+    for entry in "${FILES[@]}"; do
+      name="${entry%%:*}"; rest="${entry#*:}"
+      min="${rest%%:*}"; max="${rest##*:}"
+      if [ "$mirror" = "github" ]; then
+        url="$GH_MIRROR/$CHANNEL-$name"
+      else
+        url="$mirror/$CHANNEL/releases/aarch64/netboot/$name"
       fi
-      echo "  размер $size вне [$min,$max], следующее зеркало"
-    fi
-    rm -f "$out.tmp"
+      echo "Embedded Alpine: $url"
+      if ! curl -fL --retry 2 --connect-timeout 20 -o "$stage/$name" "$url"; then
+        good=0; break
+      fi
+      size=$(size_of "$stage/$name")
+      if [ "$size" -lt "$min" ] || [ "$size" -gt "$max" ]; then
+        echo "  размер $size вне [$min,$max], следующее зеркало целиком"
+        good=0; break
+      fi
+    done
+    if [ "$good" = 1 ]; then ok=1; break; fi
   done
   if [ "$ok" != 1 ]; then
-    url="$GH_MIRROR/$CHANNEL-$name"
-    echo "Embedded Alpine: $url"
-    if curl -fL --retry 2 --connect-timeout 20 -o "$out.tmp" "$url"; then
-      size=$(size_of "$out.tmp")
-      if [ "$size" -ge "$min" ] && [ "$size" -le "$max" ]; then
-        mv "$out.tmp" "$out"; ok=1
-      fi
-    fi
-    rm -f "$out.tmp"
-  fi
-  if [ "$ok" != 1 ]; then
-    echo "ERROR: не скачался embedded $name ни с одного зеркала; IPA без встроенного Alpine не шипим" >&2
+    echo "ERROR: трио целиком не скачалось ни с одного зеркала; IPA без встроенного Alpine не шипим" >&2
     exit 1
   fi
-  echo "Embedded Alpine: $name готов ($(size_of "$out") байт)"
-done
+  for entry in "${FILES[@]}"; do
+    name="${entry%%:*}"
+    mv "$stage/$name" "$DEST/embedded-$name"
+    echo "Embedded Alpine: $name готов ($(size_of "$DEST/embedded-$name") байт)"
+  done
+  rm -rf "$stage"
+  trap - EXIT
+fi
 
 # Манифест с SHA-256: ImageStore сверяет сид с ним до копирования,
 # битый бандл уходит в обычную сетевую загрузку, а не в qemu_init.

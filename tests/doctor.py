@@ -890,6 +890,24 @@ def contract_results(texts):
         and "writeManifest(pack, entries:" in store
         and "sweepSeedTemps" in store,
         "seed staged+verified, backup rollback, manifest from embedded")
+    # 13a2 trio download atomic (1.5.58): network path must
+    # not skip size-plausible leftovers and top up one file
+    # from today's channel (latest-stable/edge move; Alpine
+    # publishes no per-file .sha256 in netboot/), then bless
+    # the mix by re-hashing. Whole trio staged, pinned to
+    # one mirror, swapped with backups, manifest last from
+    # staged entries; unverified legacy trio is re-fetched,
+    # never blessed (recordLegacy: false on download path).
+    # CI fetch script: same rule, one mirror for whole trio.
+    fetch = texts.get("scripts/fetch-embedded-alpine.sh", "")
+    add("trio-download-atomic",
+        "verifyPack(pack, recordLegacy: false)" in store
+        and ".dl-old-" in store
+        and "pinHost: pinHost" in store
+        and "swapStagedTrio" in store
+        and ".embedded-stage." in fetch
+        and "следующее зеркало целиком" in fetch,
+        "trio staged whole, mirror-pinned, manifest from staged")
     add("trio-verify-before-boot",
         "image sha mismatch before boot" in vm
         and "qemuInitCrashCount >= 3" not in vm
@@ -1445,6 +1463,21 @@ def mutant_results(texts):
          ".seed-old-",
          ".seed-bak-",
          "trio-seed-atomic"),
+        ("download blesses unverified legacy trio again",
+         "LinovaVM/Services/ImageStore.swift",
+         "verifyPack(pack, recordLegacy: false)",
+         "verifyPack(pack, recordLegacy: true)",
+         "trio-download-atomic"),
+        ("download swap without backups again",
+         "LinovaVM/Services/ImageStore.swift",
+         ".dl-old-",
+         ".dl-bak-",
+         "trio-download-atomic"),
+        ("download mirror pin dropped again",
+         "LinovaVM/Services/ImageStore.swift",
+         "pinHost: pinHost",
+         "pinHost: nil",
+         "trio-download-atomic"),
         ("trio verify only after crashes again",
          "LinovaVM/Services/VMController.swift",
          "image sha mismatch before boot",
