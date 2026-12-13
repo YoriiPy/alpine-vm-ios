@@ -1075,7 +1075,9 @@ def contract_results(texts):
         and "noteFirstSetupOutput" in vm
         and "guard firstSetupRunning else { return }" in vm
         and "pendingFirstSetup || firstSetupRunning" in vm
-        and 'tail.contains("SETUP_DONE")' in vm,
+        and 'tail.contains("SETUP_DONE")' in vm
+        and "waitingFirstFrame = false\n                self?.firstSetupRunning" not in vm
+        and "if !ok { xfceSetupListening = false }" in vm,
         "setup markers echo-proof + watched only in flight + double-run refused")
     # VNC input into a QMP-paused guest is queued by QEMU and
     # replayed on resume (taps/password/gamepad over a frozen
@@ -1093,6 +1095,22 @@ def contract_results(texts):
         and "vnc.setInputGate(open: guestAcceptsCommands)" in vm
         and vm.count("didSet { syncInputGate() }") >= 6,
         "vnc input refused while paused/shutting down, held input released on gate close")
+    # First XFCE install used to be fire-and-forget: the boot
+    # scanner returns at the login milestone, so SETUP_DONE
+    # never had a listener and the desktop frame was not
+    # distinguished from the earlier console frame.
+    add("xfce-setup-frame-listener",
+        "noteXFCESetupOutput(text)" in vm
+        and "xfceSetupListening = true" in vm
+        and '== "SETUP_DONE"' in vm
+        and "armNextPresentedFrame" in vm
+        and "armNextPresentedFrame" in vnc_src
+        and "nextPresentedHandler" in vnc_src
+        and "cancelNextPresentedFrame" in vnc_src
+        and '"everProvenFirstFrame"' in vm
+        and "vnc.requestFullRefresh()" in vm
+        and "xfce desktop first frame confirmed" in vm,
+        "SETUP_DONE heard after login; next real pixels confirm the XFCE frame")
     return out
 
 def mutant_results(texts):
@@ -1324,6 +1342,16 @@ def mutant_results(texts):
          "private var manualPaused = false {\n        didSet { syncInputGate() }\n    }",
          "private var manualPaused = false",
          "vnc-input-gate-pause"),
+        ("first frame kills setup watcher again",
+         "LinovaVM/Services/VMController.swift",
+         "self?.waitingFirstFrame = false",
+         "self?.waitingFirstFrame = false\n                self?.firstSetupRunning = false",
+         "first-setup-markers"),
+        ("xfce setup listener deaf again",
+         "LinovaVM/Services/VMController.swift",
+         "noteXFCESetupOutput(text)",
+         "noteXFCESetupOutput(\"\")",
+         "xfce-setup-frame-listener"),
         ("ghost discard unguarded again",
          "LinovaVM/Services/VMController.swift",
          "func ghostDiscard() {\n        guard !diskBusy else { return }",
@@ -1484,6 +1512,15 @@ USER_ACTIONS = [
     ("sshPort из JSON collides с VNC", "unreal",
      "LinovaVM/Models/VMConfig.swift", "5900...5999",
      "sanitize разводит порты"),
+    ("pinch с NaN масштабом", "unreal",
+     "LinovaVM/Views/DisplayView.swift", "scale.isFinite",
+     "NaN не попадает в zoom и Int()"),
+    ("удаление медиа вне Media/Inbox", "unreal",
+     "LinovaVM/Views/MediaLibraryView.swift", "isInsideLibrary",
+     "removeItem только внутри библиотеки"),
+    ("имя медиа с переводом строки", "unreal",
+     "LinovaVM/Views/MediaLibraryView.swift", "safeMediaName",
+     "управляющие символы вырезаны из имени"),
 ]
 
 def simulate_user_actions(root: Path):

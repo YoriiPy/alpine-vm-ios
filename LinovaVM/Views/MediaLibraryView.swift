@@ -215,6 +215,30 @@ final class MediaStore: ObservableObject {
         }
     }
 
+    /// Drop control characters and path tricks. lastPathComponent
+    /// is usually clean; a crafted name with a newline is not.
+    nonisolated static func safeMediaName(_ raw: String) -> String {
+        let base = (raw as NSString).lastPathComponent
+        let cleaned = base.unicodeScalars.filter { scalar in
+            scalar.value >= 32 && scalar.value != 127
+                && scalar != "/" && scalar != "\\"
+        }
+        var name = String(String.UnicodeScalarView(cleaned))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if name == "." || name == ".." { name = "" }
+        if name.isEmpty { name = "import" }
+        if name.count > 180 { name = String(name.prefix(180)) }
+        return name
+    }
+
+    nonisolated static func isInsideLibrary(_ url: URL, roots: [URL]) -> Bool {
+        let path = url.standardizedFileURL.path
+        return roots.contains { root in
+            let base = root.standardizedFileURL.path
+            return path == base || path.hasPrefix(base + "/")
+        }
+    }
+
     func importFile(from src: URL) {
         // Copy off the main actor: a multi-GB video import used
         // to freeze the whole UI until copyItem returned.
@@ -225,14 +249,20 @@ final class MediaStore: ObservableObject {
             defer { if scoped { src.stopAccessingSecurityScopedResource() } }
             try? fm.createDirectory(at: folder,
                                     withIntermediateDirectories: true)
-            var dest = folder.appendingPathComponent(src.lastPathComponent)
+            let safe = Self.safeMediaName(src.lastPathComponent)
+            var dest = folder.appendingPathComponent(safe)
             var n = 1
-            while fm.fileExists(atPath: dest.path) {
-                let base = src.deletingPathExtension().lastPathComponent
-                let ext = src.pathExtension
+            let base = (safe as NSString).deletingPathExtension
+            let ext = (safe as NSString).pathExtension
+            while fm.fileExists(atPath: dest.path), n < 500 {
                 dest = folder.appendingPathComponent(
                     ext.isEmpty ? "\(base) \(n)" : "\(base) \(n).\(ext)")
                 n += 1
+            }
+            if fm.fileExists(atPath: dest.path) {
+                let stamp = UUID().uuidString
+                dest = folder.appendingPathComponent(
+                    ext.isEmpty ? stamp : "\(stamp).\(ext)")
             }
             // Refuse imports that fill the disk under the guest
             // disk/snapshots; copy via a temp file so a failed
@@ -259,6 +289,10 @@ final class MediaStore: ObservableObject {
     }
 
     func delete(_ item: Item) {
+        // Items come from our scan, but a stale row must not
+        // delete an arbitrary URL if the model is ever wrong.
+        guard Self.isInsideLibrary(item.url, roots: [mediaFolder, inboxFolder])
+        else { return }
         try? FileManager.default.removeItem(at: item.url)
         positions[item.url.path] = nil
         speeds[item.url.path] = nil

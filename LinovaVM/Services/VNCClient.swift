@@ -25,6 +25,10 @@ final class VNCClient: ObservableObject {
     /// (boot-progress milestone; onFrameReady belongs to Metal).
     var onFirstFrame: (() -> Void)?
     private var firstFramePending = true
+    /// One-shot: the next publish that actually has pixels.
+    /// The XFCE install listener arms this after SETUP_DONE,
+    /// because the boot frame has usually already been consumed.
+    private var nextPresentedHandler: (() -> Void)?
     /// Guest framebuffer size, for gesture mapping/screenshot.
     private(set) var guestWidth = 0
     private(set) var guestHeight = 0
@@ -334,6 +338,21 @@ final class VNCClient: ObservableObject {
                             UInt8((h >> 8) & 0xff),
                             UInt8(h & 0xff)]
         send(&msg)
+    }
+
+    /// Fire `handler` on the next presented pixel update.
+    /// Replaces any previous one-shot. Not cleared by
+    /// reconnect: the desktop frame may arrive on the new link.
+    func armNextPresentedFrame(_ handler: @escaping () -> Void) {
+        publishLock.lock()
+        nextPresentedHandler = handler
+        publishLock.unlock()
+    }
+
+    func cancelNextPresentedFrame() {
+        publishLock.lock()
+        nextPresentedHandler = nil
+        publishLock.unlock()
     }
 
     /// Human phase / last failure for the boot screen and
@@ -1029,11 +1048,14 @@ final class VNCClient: ObservableObject {
         frameVersion &+= 1
         let first = firstFramePending && presented
         if presented { firstFramePending = false }
+        let desktop = presented ? nextPresentedHandler : nil
+        if presented { nextPresentedHandler = nil }
         publishLock.unlock()
         if first {
             Stability.journal("vnc first frame received")
             onFirstFrame?()
         }
+        desktop?()
         onFrameReady?()
     }
 

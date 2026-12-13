@@ -42,6 +42,12 @@ final class VMController: ObservableObject {
     @Published var firstSetupRunning = false
     private var firstSetupStartedAt: Date?
     private var firstSetupTail = ""
+    /// Serial listener for the one-tap XFCE install. Login
+    /// scanning stops at the login milestone, which used to
+    /// drop SETUP_DONE on the floor.
+    private var xfceSetupListening = false
+    private var xfceSetupTail = ""
+    private var awaitingXFCEFrame = false
     private var bootMilestoneTotal = 7
     private var bootConsoleTail = ""
     @Published var lastError: String = ""
@@ -461,10 +467,14 @@ final class VMController: ObservableObject {
                         "first vnc frame after \(waited)s")
                 }
                 self?.waitingFirstFrame = false
-                self?.firstSetupRunning = false
-                self?.pendingFirstSetup = false
+                // Setup lifecycle is owned by its serial
+                // markers / exit / error: a (re)connect frame
+                // during apk must not kill the marker watcher
+                // or a queued first setup.
                 self?.firstFrameTimedOut = false
                 self?.firstFrameDeadline = nil
+                UserDefaults.standard.set(
+                    true, forKey: "everProvenFirstFrame")
                 self?.markBootMilestone("screen",
                     "Первый кадр экрана (VNC) получен")
             }
@@ -611,6 +621,9 @@ final class VMController: ObservableObject {
                 self.shuttingDown = false
                 self.firstSetupRunning = false
                 self.pendingFirstSetup = false
+                self.xfceSetupListening = false
+                self.awaitingXFCEFrame = false
+                self.vnc.cancelNextPresentedFrame()
                 self.clearPauseOwners()
                 self.vnc.disconnect()
                 self.usage.sessionStopped()
@@ -1551,6 +1564,8 @@ final class VMController: ObservableObject {
                 self?.firstSetupRunning = false
                 return
             }
+            self.xfceSetupListening = true
+            self.xfceSetupTail = ""
             for line in SetupScript.lines { self.send(line) }
             if jit { self.send(SetupScript.warmupLine) }
         }
@@ -1568,6 +1583,7 @@ final class VMController: ObservableObject {
         let tail = firstSetupTail
         func finish(_ ok: Bool, _ status: String) {
             firstSetupRunning = false
+            if !ok { xfceSetupListening = false }
             let secs = Int(Date().timeIntervalSince(
                 firstSetupStartedAt ?? Date()))
             Stability.journal(
@@ -2842,6 +2858,10 @@ final class VMController: ObservableObject {
     private func resetBootProgress() {
         bootMilestones = []
         bootConsoleTail = ""
+        xfceSetupListening = false
+        xfceSetupTail = ""
+        awaitingXFCEFrame = false
+        vnc.cancelNextPresentedFrame()
         // image, engine, kernel, OpenRC, login = 5; DHCP and
         // first VNC frame only when those subsystems are on.
         bootMilestoneTotal = 5
@@ -2895,6 +2915,7 @@ final class VMController: ObservableObject {
     /// warnings also travel via onOutput, so kernel is only
     /// marked by guest markers, never by any output.
     private func noteGuestBootOutput(_ text: String) {
+        noteXFCESetupOutput(text)
         guard state == .booting || state == .running,
               !bootMilestones.contains("login") else { return }
         // Only the last ~1 KB can contain a marker split
@@ -2933,6 +2954,50 @@ final class VMController: ObservableObject {
                 _ = runFirstSetup()
             }
         }
+    }
+
+    /// Hears SETUP_DONE after login, when the boot scanner
+    /// has already stopped. The typed command line contains
+    /// the marker as a suffix; only a line that is exactly
+    /// SETUP_DONE (the echo of the command) counts.
+    private func noteXFCESetupOutput(_ text: String) {
+        guard xfceSetupListening,
+              state == .booting || state == .running else { return }
+        let tailBytes = Array(text.utf8.suffix(1024))
+        xfceSetupTail = String(
+            (xfceSetupTail + String(decoding: tailBytes,
+                                    as: UTF8.self)).suffix(2048))
+        let blob = xfceSetupTail + text
+        let ready = blob.split(whereSeparator: \.isNewline).contains {
+            $0.trimmingCharacters(in: .whitespaces) == "SETUP_DONE"
+        }
+        guard ready else { return }
+        xfceSetupListening = false
+        xfceSetupTail = ""
+        Stability.journal("xfce setup listener: SETUP_DONE")
+        guard config.enableGraphics else {
+            append("[XFCE установлена. Графика выключена, кадр не подтверждаю.]\n")
+            return
+        }
+        awaitingXFCEFrame = true
+        append("[XFCE установлена. Жду первый кадр рабочего стола.]\n")
+        vnc.armNextPresentedFrame { [weak self] in
+            Task { @MainActor in
+                self?.confirmXFCEDesktopFrame()
+            }
+        }
+        vnc.requestFullRefresh()
+    }
+
+    /// Next real VNC pixels after SETUP_DONE. The boot frame
+    /// (often the console) is not this one.
+    private func confirmXFCEDesktopFrame() {
+        guard awaitingXFCEFrame else { return }
+        awaitingXFCEFrame = false
+        UserDefaults.standard.set(true, forKey: "everProvenFirstFrame")
+        UserDefaults.standard.synchronize()
+        Stability.journal("xfce desktop first frame confirmed")
+        append("[Первый кадр XFCE на этом iPhone подтверждён.]\n")
     }
 
     /// Snapshot metadata comes from saved JSON: a fileName like
