@@ -69,6 +69,21 @@ final class VNCClient: ObservableObject {
     /// the old 5 s tick (stuck at 42%). Spaced reconnects
     /// (1.5.42) plus this in-flight guard close both sides.
     private var attemptInFlight = false
+    /// Frame-stall clock for the VMController watchdog
+    /// (guarded by fdLock): linkUp from handshake-ok until
+    /// disconnect/finish, lastUpdateAt on every
+    /// FramebufferUpdate. QEMU's VNC surface-switch race
+    /// (virtio-gpu SET_SCANOUT -> vnc_abort_display_jobs,
+    /// present since QEMU 4.0, fixed upstream only for
+    /// 11.2) can leave a *connected* client frozen
+    /// forever: dirty bits dropped, or job_update never
+    /// cleared so even forced updates are refused. The
+    /// watchdog used to reconnect only when disconnected,
+    /// so that freeze was invisible to it — boot reached
+    /// the kernel, no frame ever came, nothing acted.
+    private var linkUp = false
+    private var linkUpAt = Date.distantPast
+    private var lastUpdateAt: Date?
     private var attemptStartedAt = Date.distantPast
     private var attemptStage = ""
     private var attemptFailure = ""
@@ -170,6 +185,8 @@ final class VNCClient: ObservableObject {
         fdLock.lock()
         generation += 1
         attemptInFlight = false
+        linkUp = false
+        lastUpdateAt = nil
         let old = fd
         fd = -1
         fdLock.unlock()
@@ -215,6 +232,42 @@ final class VNCClient: ObservableObject {
         return attemptInFlight
             && Date().timeIntervalSince(attemptStartedAt)
                 < Self.attemptBudget
+    }
+
+    /// Seconds since the link came up / last
+    /// FramebufferUpdate, nil when not connected. Before
+    /// the first frame this is the freeze detector: a
+    /// healthy QEMU answers the initial non-incremental
+    /// request promptly, a surface-switch-frozen one
+    /// never answers at all.
+    var frameStallSeconds: TimeInterval? {
+        fdLock.lock()
+        defer { fdLock.unlock() }
+        guard linkUp else { return nil }
+        return Date().timeIntervalSince(
+            max(linkUpAt, lastUpdateAt ?? linkUpAt))
+    }
+
+    /// Non-incremental update request on the live link:
+    /// cures the lost-dirty-bits variant of the QEMU
+    /// surface-switch race without a reconnect. The
+    /// stuck-job_update variant refuses even this — the
+    /// watchdog escalates to a reconnect next interval.
+    /// Sent via the input path (sendQueue + sendLock), so
+    /// it can never interleave bytes with input or with
+    /// the message loop's own update requests.
+    func requestFullRefresh() {
+        lock.lock()
+        let w = width
+        let h = height
+        lock.unlock()
+        guard w > 0, h > 0 else { return }
+        var msg: [UInt8] = [3, 0, 0, 0, 0, 0,
+                            UInt8((w >> 8) & 0xff),
+                            UInt8(w & 0xff),
+                            UInt8((h >> 8) & 0xff),
+                            UInt8(h & 0xff)]
+        send(&msg)
     }
 
     /// Human phase / last failure for the boot screen and
@@ -481,6 +534,9 @@ final class VNCClient: ObservableObject {
         if generation == gen {
             attemptInFlight = false
             attemptStage = "связь с экраном установлена"
+            linkUp = true
+            linkUpAt = Date()
+            lastUpdateAt = nil
         }
         fdLock.unlock()
         Stability.journal(
@@ -502,6 +558,8 @@ final class VNCClient: ObservableObject {
         if wasCurrent {
             generation += 1
             attemptInFlight = false
+            linkUp = false
+            lastUpdateAt = nil
             if fd == socketFD { fd = -1 }
         }
         fdLock.unlock()
@@ -614,6 +672,11 @@ final class VNCClient: ObservableObject {
             guard recvSmall(socketFD, 1) else { return }
             switch smallBuf[0] {
             case 0: // FramebufferUpdate
+                // Any update (even 0 rects) proves the server
+                // side is not surface-switch frozen.
+                fdLock.lock()
+                lastUpdateAt = Date()
+                fdLock.unlock()
                 // Transfer sample starts at the header: idle time
                 // waiting for the guest to dirty a rect is not
                 // transfer time and must not inflate the EMA.

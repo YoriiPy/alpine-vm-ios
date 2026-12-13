@@ -246,6 +246,13 @@ final class VMController: ObservableObject {
     private var lastSerialAt: Date?
     private var lastVNCConnectAt = Date.distantPast
     private var lastVNCWaitLogAt = Date.distantPast
+    /// Connected-but-frozen first frame (QEMU VNC
+    /// surface-switch race): stage 0 = next action is a
+    /// non-incremental refresh, 1 = reconnect. The old
+    /// watchdog only acted when disconnected, so a live
+    /// link with no frame ever was waited on forever.
+    private var frameStallStage = 0
+    private var lastFrameStallActionAt = Date.distantPast
 
     /// Seconds to wait for the first VNC frame before
     /// surfacing «кадр не пришёл» (never before killing
@@ -388,6 +395,8 @@ final class VMController: ObservableObject {
                 // 60 lifetime drops (LC background returns)
                 // must not kill reconnect forever.
                 self?.vncReconnects = 0
+                self?.frameStallStage = 0
+                self?.lastFrameStallActionAt = .distantPast
                 if self?.waitingFirstFrame == true {
                     let waited = Int(Date().timeIntervalSince(
                         self?.bootStartedAt ?? Date()))
@@ -1157,6 +1166,8 @@ final class VMController: ObservableObject {
     private func startVNCWatchdog() {
         vncWatchdog?.invalidate()
         vncReconnects = 0
+        frameStallStage = 0
+        lastFrameStallActionAt = .distantPast
         vncWatchdog = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self, self.state == .running,
@@ -1208,6 +1219,45 @@ final class VMController: ObservableObject {
                             + "stage=\(self.bootStageText)")
                     }
                 }
+                let spacing: TimeInterval =
+                    self.firstFrameBudgetSeconds > 180 ? 30 : 15
+                // Connected but frozen: handshake done, no
+                // FramebufferUpdate for a full spacing
+                // interval while the first frame is still
+                // pending. Ladder, one rung per interval:
+                // non-incremental refresh (lost dirty bits),
+                // then a forced reconnect (stuck job_update
+                // refuses even forced updates; a fresh link
+                // requests the whole screen). Only while
+                // waiting for the first frame — a static
+                // desktop legitimately sends nothing.
+                if self.waitingFirstFrame, self.vnc.connected,
+                   let stall = self.vnc.frameStallSeconds,
+                   stall >= spacing,
+                   now.timeIntervalSince(
+                       self.lastFrameStallActionAt) >= spacing {
+                    self.lastFrameStallActionAt = now
+                    if self.frameStallStage == 0 {
+                        self.frameStallStage = 1
+                        Stability.journal(
+                            "vnc connected but no frame "
+                            + "\(Int(stall))s: full refresh")
+                        self.vnc.requestFullRefresh()
+                    } else {
+                        self.frameStallStage = 0
+                        self.lastVNCConnectAt = now
+                        self.vncReconnects += 1
+                        Stability.journal(
+                            "vnc connected but no frame "
+                            + "\(Int(stall))s after refresh: "
+                            + "forced reconnect "
+                            + "\(self.vncReconnects)")
+                        self.vnc.connect(
+                            port: self.engine.selectedVNCPort
+                                ?? self.config.vncPort)
+                    }
+                    return
+                }
                 guard !self.vnc.connected,
                       self.waitingFirstFrame
                         || self.vncReconnects < 60 else { return }
@@ -1215,8 +1265,6 @@ final class VMController: ObservableObject {
                 // reconnects alone still restart a handshake
                 // that needs >15/30 s on a busy TCI guest.
                 if self.vnc.isAttemptInFlight { return }
-                let spacing: TimeInterval =
-                    self.firstFrameBudgetSeconds > 180 ? 30 : 15
                 guard now.timeIntervalSince(
                     self.lastVNCConnectAt) >= spacing
                 else { return }

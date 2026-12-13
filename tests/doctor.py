@@ -629,6 +629,25 @@ def contract_results(texts):
         and "enabled: vm.guestStoppedForDisk" in palette
         and "vm.state != .stopped" not in settings,
         "restore/ghost/reset/snapshot open from .error once QEMU thread finished, UI agrees")
+    # Connected-but-frozen first frame: QEMU VNC
+    # surface-switch race leaves a live link with no
+    # FramebufferUpdate ever; watchdog acted only when
+    # disconnected, so it waited forever. Ladder while
+    # waitingFirstFrame: stall >= spacing -> full
+    # refresh, next interval -> forced reconnect.
+    add("vnc-frame-stall-ladder",
+        "var frameStallSeconds" in vnc_src
+        and "func requestFullRefresh" in vnc_src
+        and "lastUpdateAt = Date()" in vnc_src
+        and "linkUp = true" in vnc_src
+        and vnc_src.count("linkUp = false") >= 2
+        and "self.waitingFirstFrame, self.vnc.connected" in vm
+        and "let stall = self.vnc.frameStallSeconds" in vm
+        and "stall >= spacing," in vm
+        and "self.vnc.requestFullRefresh()" in vm
+        and "forced reconnect" in vm
+        and "frameStallStage = 0" in vm,
+        "connected-but-frozen VNC: refresh then forced reconnect, first frame only")
     add("compat-memory-observer-once",
         "guard memoryPressureSource == nil" in vm
         and "memoryPaused" in vm,
@@ -1093,6 +1112,16 @@ def mutant_results(texts):
          "(state == .stopped || state == .error) && !engine.running",
          "(state == .stopped || state == .error)",
          "disk-doors-error-state"),
+        ("frame stall ladder disarmed",
+         "LinovaVM/Services/VMController.swift",
+         "stall >= spacing",
+         "stall >= spacing * 1000",
+         "vnc-frame-stall-ladder"),
+        ("frame stall clock never starts",
+         "LinovaVM/Services/VNCClient.swift",
+         "linkUp = true",
+         "linkUp = false",
+         "vnc-frame-stall-ladder"),
         ("ghost discard unguarded again",
          "LinovaVM/Services/VMController.swift",
          "func ghostDiscard() {\n        guard !diskBusy else { return }",
