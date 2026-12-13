@@ -698,6 +698,25 @@ def contract_results(texts):
         and "func send(_ text: String) -> Bool" in eng
         and "let sent = engine.send" in vm,
         "serial/QMP reconnect with backoff + caps deadline; EOF requeues intent; send honest")
+    # QMP ack tracking (1.5.62): commands had no id, so a
+    # lost/errored stop left the guest running under a
+    # paused UI and a lost cont left it paused forever
+    # under a running UI; query-status was sent once and
+    # ignored, a half-open link looked ready forever;
+    # forceStop with QMP down dropped quit and killed the
+    # supervisor that could have delivered it.
+    add("qmp-ack-tracking",
+        "qmpInFlight" in eng
+        and "qmpDesiredPaused" in eng
+        and "func reconcileQMPState" in eng
+        and "func qmpWatchdog" in eng
+        and "qmp status timeout, reconnecting" in eng
+        and "qmp ack " in eng
+        and "forceStop with QMP down, quit queued" in eng
+        and "qmp quit unconfirmed after 10s" in eng
+        and 'command: "balloon"' in eng
+        and "qmpKnownStatus" in eng,
+        "QMP ids+ack retry, desired/known reconcile, status watchdog, quit survives link-down")
     # Connected-but-frozen first frame: QEMU VNC
     # surface-switch race leaves a live link with no
     # FramebufferUpdate ever; watchdog acted only when
@@ -1641,6 +1660,21 @@ def mutant_results(texts):
          "func serialSupervisor",
          "func serialSupRemoved",
          "control-link-supervisor"),
+        ("qmp reconcile removed again",
+         "LinovaVM/Services/Engine.swift",
+         "func reconcileQMPState",
+         "func reconcileQMPRemoved",
+         "qmp-ack-tracking"),
+        ("qmp quit dropped when link down again",
+         "LinovaVM/Services/Engine.swift",
+         "forceStop with QMP down, quit queued",
+         "forceStop with QMP down, quit dropped",
+         "qmp-ack-tracking"),
+        ("qmp status watchdog removed again",
+         "LinovaVM/Services/Engine.swift",
+         "qmp status timeout, reconnecting",
+         "qmp status timeout, ignoring",
+         "qmp-ack-tracking"),
     ]
     for name, rel, old, new, contract in mutants:
         mutated = dict(texts)

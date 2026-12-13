@@ -67,7 +67,39 @@ final class Engine {
     private(set) var launchedMemoryMB: Int?
     private let qmpLock = NSLock()
     private var qmpReady = false
-    private var pendingQMP: [String] = []
+    /// One queued QMP intent. Tracked commands carry an id
+    /// so their return/error can be matched (below).
+    private struct QMPIntent {
+        let text: String
+        let id: String?
+        let command: String?
+    }
+    private var pendingQMP: [QMPIntent] = []
+    /// QMP ack tracking. Commands used to be fire-and-
+    /// forget with no id: a lost/errored "stop" left the
+    /// guest running while the controller believed it
+    /// paused (tunnel dead, JIT guest cooking, input gate
+    /// shut), a lost "cont" left it paused forever under
+    /// a "running" UI with no frame, and query-status was
+    /// sent once after caps with its answer ignored — a
+    /// half-open QMP link looked ready forever. Now every
+    /// command gets an id, stop/cont/quit/powerdown acks
+    /// are journaled, unacked stop/cont retry then force
+    /// a reconnect, query-status repeats every 15 s (5 s
+    /// answer deadline, else reconnect), and the known
+    /// guest state is reconciled against the desired one
+    /// (desiredPaused): status paused + nobody wants pause
+    /// -> cont; status running + pause wanted -> stop.
+    private var qmpSeq = 0
+    private var qmpInFlight:
+        [String: (command: String, wire: String,
+                  sentAt: Date, retries: Int)] = [:]
+    private var qmpDesiredPaused = false
+    private var qmpKnownStatus: String?
+    private var qmpShuttingDown = false
+    private var qmpStatusSentAt: Date?
+    private var qmpLastReconcileAt = Date.distantPast
+    private var qmpQuitDeadline: Date?
     /// QMP writes get their OWN queue: they used to share
     /// sendQueue with serial, so a guest that stopped
     /// reading its console filled the serial socket buffer,
@@ -102,6 +134,14 @@ final class Engine {
         qmpLock.lock()
         qmpReady = false
         pendingQMP.removeAll()
+        qmpInFlight.removeAll()
+        qmpDesiredPaused = false
+        qmpKnownStatus = nil
+        qmpShuttingDown = false
+        qmpStatusSentAt = nil
+        qmpQuitDeadline = nil
+        qmpLastStatusAt = .distantPast
+        qmpLastReconcileAt = .distantPast
         qmpLock.unlock()
     }
 
@@ -126,7 +166,15 @@ final class Engine {
     private func qmpQuitPending() -> Bool {
         qmpLock.lock()
         defer { qmpLock.unlock() }
-        return pendingQMP.contains { $0.contains("\"quit\"") }
+        // Queued quit (caps not acked) or quit written but
+        // unconfirmed: supervisor keeps draining until the
+        // guest exits (EOF) or the quit deadline passes —
+        // a wedged handshake used to drain forever.
+        if let deadline = qmpQuitDeadline, Date() > deadline {
+            return false
+        }
+        return qmpQuitDeadline != nil
+            || pendingQMP.contains { $0.command == "quit" }
     }
 
     private func claimLinkGeneration() -> Int {
@@ -772,6 +820,9 @@ final class Engine {
         // a root login shell: poweroff there is the graceful
         // path today; QGA guest-shutdown replaces it once
         // qemu-guest-agent is in the guest (SetupScript).
+        qmpLock.lock()
+        qmpShuttingDown = true
+        qmpLock.unlock()
         send("poweroff\n")
         qmpCommand("system_powerdown")
     }
@@ -780,7 +831,8 @@ final class Engine {
     /// memory pressure (floor guards tmpfs-root Alpine).
     func balloon(targetMB: Int) {
         let bytes = max(256, targetMB) * 1024 * 1024
-        qmpSend("{\"execute\":\"balloon\",\"arguments\":{\"value\":\(bytes)}}\n")
+        qmpSend("{\"execute\":\"balloon\",\"arguments\":{\"value\":\(bytes)}}\n",
+                command: "balloon")
     }
 
     private(set) static var lastProbeErrno: Int32 = 0
@@ -821,6 +873,27 @@ final class Engine {
 
     /// Hard quit via QMP (no guest cooperation).
     func forceStop() {
+        // QMP link down (mid-reconnect, qmpFD=-1) while the
+        // guest lives: quit used to go nowhere, supervisors
+        // were stopped first so no reconnect could deliver
+        // it, pending intent was wiped — guest lived
+        // forever under shuttingDown, repeat taps no-ops,
+        // exit only by killing the app. Queue quit and
+        // keep supervisors alive: the reconnect handshake
+        // flushes it; deadline branch gives up honestly.
+        qmpLock.lock()
+        let linkDown = qmpFD < 0
+        qmpLock.unlock()
+        if linkDown, running {
+            qmpLock.lock()
+            qmpShuttingDown = true
+            qmpQuitDeadline = Date().addingTimeInterval(10)
+            qmpLock.unlock()
+            Stability.journal(
+                "forceStop with QMP down, quit queued for reconnect")
+            qmpCommand("quit")
+            return
+        }
         // Supervisors must not reconnect the links we are
         // about to shutdown; queued quit intent below is
         // flushed by the CURRENT handshake, not a new one.
@@ -837,24 +910,45 @@ final class Engine {
         // priority intent and do NOT shutdown the QMP
         // socket — the caps flush delivers it.
         qmpLock.lock()
+        qmpShuttingDown = true
         let ready = qmpReady
         let qfd = qmpFD
         qmpLock.unlock()
         var qmpShutdown = true
         if ready, qfd >= 0 {
-            let bytes = Array("{\"execute\":\"quit\"}\n".utf8)
+            let wire = "{\"execute\":\"quit\",\"id\":\"quit\"}\n"
+            let bytes = Array(wire.utf8)
+            var sentTotal = 0
             bytes.withUnsafeBufferPointer { buf in
-                var sent = 0
-                while sent < buf.count {
-                    let n = send(qfd, buf.baseAddress! + sent,
-                                 buf.count - sent,
+                while sentTotal < buf.count {
+                    let n = send(qfd, buf.baseAddress! + sentTotal,
+                                 buf.count - sentTotal,
                                  Int32(MSG_DONTWAIT))
                     if n < 0, errno == EINTR { continue }
                     if n <= 0 { break }
-                    sent += n
+                    sentTotal += n
                 }
             }
+            if sentTotal < bytes.count {
+                // Partial/failed sync write (full QMP buffer
+                // = wedged QEMU): shutting the socket down
+                // here used to lose quit for good. Keep the
+                // link open, write quit on the QMP queue so
+                // it lands when the buffer drains, and let
+                // the supervisor drain until EOF or the
+                // 10 s quit deadline.
+                Stability.journal(
+                    "qmp quit sync write \(sentTotal)/\(bytes.count), queued")
+                qmpLock.lock()
+                qmpQuitDeadline = Date().addingTimeInterval(10)
+                qmpLock.unlock()
+                qmpSendNow(wire, fd: qfd)
+                qmpShutdown = false
+            }
         } else if qfd >= 0 {
+            qmpLock.lock()
+            qmpQuitDeadline = Date().addingTimeInterval(10)
+            qmpLock.unlock()
             qmpCommand("quit")
             qmpShutdown = false
         }
@@ -872,12 +966,24 @@ final class Engine {
         if qmpShutdown, qmpFD >= 0 { shutdown(qmpFD, Int32(SHUT_RDWR)); qmpFD = -1 }
     }
 
-    func pause() { qmpCommand("stop") }
+    func pause() {
+        qmpLock.lock()
+        qmpDesiredPaused = true
+        let duplicate = qmpInFlight.values.contains {
+            $0.command == "stop"
+        } || pendingQMP.contains { $0.command == "stop" }
+        qmpLock.unlock()
+        if !duplicate { qmpCommand("stop") }
+    }
     func resume() {
         qmpLock.lock()
-        pendingQMP.removeAll { $0.contains("\"stop\"") }
+        qmpDesiredPaused = false
+        pendingQMP.removeAll { $0.command == "stop" }
+        let duplicate = qmpInFlight.values.contains {
+            $0.command == "cont"
+        } || pendingQMP.contains { $0.command == "cont" }
         qmpLock.unlock()
-        qmpCommand("cont")
+        if !duplicate { qmpCommand("cont") }
     }
 
     /// COMBO #14: QMP cpu-throttle — vCPUs periodically sleep
@@ -888,7 +994,8 @@ final class Engine {
     /// step of the ladder still applies. 0 turns it off.
     func cpuThrottle(percent: Int) {
         let p = min(99, max(0, percent))
-        qmpSend("{\"execute\":\"cpu-throttle\",\"arguments\":{\"percentage\":\(p)}}\n")
+        qmpSend("{\"execute\":\"cpu-throttle\",\"arguments\":{\"percentage\":\(p)}}\n",
+                command: "cpu-throttle")
     }
 
     @discardableResult
@@ -1463,13 +1570,24 @@ final class Engine {
             while linksAlive(gen) || qmpQuitPending() {
                 qmpLock.lock()
                 let ready = qmpReady
+                let quitDeadline = qmpQuitDeadline
                 qmpLock.unlock()
+                if let quitDeadline, Date() > quitDeadline {
+                    Stability.journal(
+                        "qmp quit unconfirmed after 10s, giving up link")
+                    qmpLock.lock()
+                    qmpQuitDeadline = nil
+                    qmpLock.unlock()
+                    stopControlLinks()
+                    break
+                }
                 if !ready, !qmpQuitPending(),
                    Date() > capsDeadline {
                     Stability.journal(
                         "qmp caps ack timeout, reconnecting")
                     break
                 }
+                if ready { qmpWatchdog(fd: fd) }
                 var pfd = pollfd(fd: fd,
                                  events: Int16(POLLIN),
                                  revents: 0)
@@ -1496,6 +1614,16 @@ final class Engine {
                 qmpFD = -1
                 qmpReady = false
             }
+            // In-flight commands may or may not have run;
+            // desired state survives and is re-asserted by
+            // status reconcile after the next handshake.
+            // EOF with a quit outstanding = guest exited.
+            qmpInFlight.removeAll()
+            qmpStatusSentAt = nil
+            qmpKnownStatus = nil
+            if qmpQuitDeadline != nil, !linksAlive(gen) {
+                qmpQuitDeadline = nil
+            }
             qmpLock.unlock()
             shutdown(fd, Int32(SHUT_RDWR))
             if linksAlive(gen) {
@@ -1513,42 +1641,221 @@ final class Engine {
                 with: data) as? [String: Any] else { return }
         if let event = obj["event"] as? String {
             Stability.journal("qmp event \(event)")
+            qmpLock.lock()
+            if event == "STOP" { qmpKnownStatus = "paused" }
+            if event == "RESUME" { qmpKnownStatus = "running" }
+            if event == "SHUTDOWN" { qmpKnownStatus = "shutdown" }
+            qmpLock.unlock()
+            reconcileQMPState()
             return
         }
         if let error = obj["error"] as? [String: Any] {
+            let id = obj["id"] as? String
+            qmpLock.lock()
+            let failed = id.flatMap { qmpInFlight.removeValue(forKey: $0) }
+            qmpLock.unlock()
             Stability.journal(
-                "qmp error \(error["class"] ?? "?"): \(error["desc"] ?? "?")")
+                "qmp error \(failed?.command ?? id ?? "?") \(error["class"] ?? "?"): \(error["desc"] ?? "?")")
             // A rejected caps handshake never becomes ready;
             // shutdown wakes the supervisor reader, which
             // reconnects and re-handshakes instead of leaving
             // qmpReady=false (and every pause/quit queued)
             // for the whole session.
-            if (obj["id"] as? String) == "caps" {
+            if id == "caps" {
                 shutdown(fd, Int32(SHUT_RDWR))
+                return
+            }
+            // stop/cont rejected: bounded immediate retry,
+            // then the 15 s status reconcile keeps trying
+            // at a sane rate instead of a tight loop.
+            if let failed, let id,
+               failed.command == "stop" || failed.command == "cont",
+               failed.retries < 2 {
+                qmpLock.lock()
+                qmpInFlight[id] = (failed.command, failed.wire,
+                                   Date(), failed.retries + 1)
+                qmpLock.unlock()
+                Stability.journal(
+                    "qmp \(failed.command) retry \(failed.retries + 1)")
+                qmpSendNow(failed.wire, fd: fd)
             }
             return
         }
-        if (obj["id"] as? String) == "caps", obj["return"] != nil {
+        guard obj["return"] != nil else { return }
+        let id = obj["id"] as? String
+        if id == "caps" {
             qmpLock.lock()
             qmpReady = true
+            qmpStatusSentAt = Date()
+            qmpLastStatusAt = Date()
             let pending = pendingQMP
             pendingQMP.removeAll()
+            for intent in pending {
+                if let intentID = intent.id,
+                   let command = intent.command {
+                    qmpInFlight[intentID] =
+                        (command, intent.text, Date(), 0)
+                }
+            }
             qmpLock.unlock()
             Stability.journal("qmp ready")
             qmpSendNow(
                 "{\"execute\":\"query-status\",\"id\":\"status\"}\n",
                 fd: fd)
-            for command in pending { qmpSendNow(command, fd: fd) }
+            for intent in pending { qmpSendNow(intent.text, fd: fd) }
+            return
+        }
+        if id == "status" {
+            let ret = obj["return"] as? [String: Any]
+            qmpLock.lock()
+            qmpStatusSentAt = nil
+            qmpLastStatusAt = Date()
+            if let status = ret?["status"] as? String {
+                qmpKnownStatus = status
+            } else if let running = ret?["running"] as? Bool {
+                qmpKnownStatus = running ? "running" : "paused"
+            }
+            let known = qmpKnownStatus
+            qmpLock.unlock()
+            Stability.journal("qmp status \(known ?? "?")")
+            reconcileQMPState()
+            return
+        }
+        if id == "quit" {
+            qmpLock.lock()
+            qmpQuitDeadline = nil
+            qmpLock.unlock()
+            Stability.journal("qmp ack quit")
+            return
+        }
+        if let id {
+            qmpLock.lock()
+            let acked = qmpInFlight.removeValue(forKey: id)
+            qmpLock.unlock()
+            if let acked,
+               ["stop", "cont", "system_powerdown"]
+                   .contains(acked.command) {
+                Stability.journal("qmp ack \(acked.command)")
+            }
         }
     }
 
-    private func qmpCommand(_ command: String) {
-        qmpSend("{\"execute\":\"\(command)\"}\n")
+    /// Desired vs known guest state. A lost stop leaves a
+    /// running guest nobody wants running; a lost cont (or
+    /// a born-paused guest) leaves a paused guest under a
+    /// running UI. Re-assert at most every 10 s, never
+    /// while the same command is in flight/queued, never
+    /// during shutdown (poweroff transits paused-looking
+    /// states; only exact "paused" heals to cont).
+    private func reconcileQMPState() {
+        qmpLock.lock()
+        var action: String?
+        if qmpReady, !qmpShuttingDown, qmpQuitDeadline == nil,
+           Date().timeIntervalSince(qmpLastReconcileAt) >= 10 {
+            let busy = Set(qmpInFlight.values.map { $0.command })
+                .union(pendingQMP.compactMap { $0.command })
+            if qmpDesiredPaused, qmpKnownStatus == "running",
+               !busy.contains("stop") {
+                action = "stop"
+            } else if !qmpDesiredPaused,
+                      qmpKnownStatus == "paused",
+                      !busy.contains("cont") {
+                action = "cont"
+            }
+            if action != nil { qmpLastReconcileAt = Date() }
+        }
+        qmpLock.unlock()
+        if let action {
+            Stability.journal("qmp reconcile -> \(action)")
+            qmpCommand(action)
+        }
     }
 
-    private func qmpSend(_ text: String) {
+    /// Runs on the supervisor thread each poll tick.
+    /// Periodic query-status proves the link is alive (a
+    /// half-open socket used to look ready forever);
+    /// unacked stop/cont retry twice, then the link is
+    /// presumed wedged and reconnected — desired state
+    /// is re-asserted after the handshake.
+    private func qmpWatchdog(fd: Int32) {
+        let now = Date()
+        var resends: [String] = []
+        var reconnect = false
+        var askStatus = false
+        qmpLock.lock()
+        if let sentAt = qmpStatusSentAt,
+           now.timeIntervalSince(sentAt) > 5 {
+            Stability.journal("qmp status timeout, reconnecting")
+            qmpStatusSentAt = nil
+            reconnect = true
+        } else if qmpStatusSentAt == nil {
+            askStatus = true  // requestQMPStatus gates 15 s
+        }
+        for (id, flight) in Array(qmpInFlight)
+        where now.timeIntervalSince(flight.sentAt) > 4 {
+            if flight.command == "stop" || flight.command == "cont" {
+                if flight.retries < 2 {
+                    qmpInFlight[id] = (flight.command, flight.wire,
+                                       now, flight.retries + 1)
+                    resends.append(flight.wire)
+                    Stability.journal(
+                        "qmp \(flight.command) ack timeout, retry \(flight.retries + 1)")
+                } else {
+                    Stability.journal(
+                        "qmp \(flight.command) unconfirmed, reconnecting")
+                    qmpInFlight.removeValue(forKey: id)
+                    reconnect = true
+                }
+            } else {
+                // balloon/throttle/powerdown: drop silently,
+                // next ladder step re-sends what it needs.
+                qmpInFlight.removeValue(forKey: id)
+            }
+        }
+        qmpLock.unlock()
+        for wire in resends { qmpSendNow(wire, fd: fd) }
+        if reconnect {
+            shutdown(fd, Int32(SHUT_RDWR))
+            return
+        }
+        if askStatus { requestQMPStatus(fd: fd) }
+    }
+
+    private var qmpLastStatusAt = Date.distantPast
+    private func requestQMPStatus(fd: Int32) {
+        qmpLock.lock()
+        guard qmpReady, qmpStatusSentAt == nil,
+              Date().timeIntervalSince(qmpLastStatusAt) >= 15
+        else {
+            qmpLock.unlock()
+            return
+        }
+        qmpLastStatusAt = Date()
+        qmpStatusSentAt = Date()
+        qmpLock.unlock()
+        qmpSendNow(
+            "{\"execute\":\"query-status\",\"id\":\"status\"}\n",
+            fd: fd)
+    }
+
+    private func qmpCommand(_ command: String) {
+        qmpSend("{\"execute\":\"\(command)\"}\n", command: command)
+    }
+
+    private func qmpSend(_ text: String, command: String? = nil) {
         guard !text.isEmpty else { return }
         qmpLock.lock()
+        // Every command carries an id: anonymous return/
+        // error used to be unmatchable, so a rejected
+        // stop/cont looked exactly like success.
+        var wire = text
+        var id: String?
+        if let command, wire.hasSuffix("}\n") {
+            qmpSeq += 1
+            id = "c\(qmpSeq)-\(command)"
+            wire = String(wire.dropLast(2))
+                + ",\"id\":\"\(id!)\"}\n"
+        }
         let ready = qmpReady
         let fd = qmpFD
         if !ready {
@@ -1559,24 +1866,26 @@ final class Engine {
             // queue full of throttle/balloon updates used
             // to silently eat the quit. Evict the oldest
             // non-priority entry instead.
-            let priority = text.contains("\"quit\"")
-                || text.contains("\"stop\"")
+            let priority = command == "quit" || command == "stop"
             if pendingQMP.count >= 16, priority,
                let i = pendingQMP.firstIndex(where: {
-                   !$0.contains("\"quit\"")
-                       && !$0.contains("\"stop\"")
+                   $0.command != "quit" && $0.command != "stop"
                }) {
                 pendingQMP.remove(at: i)
             }
             if pendingQMP.count < 16 || priority {
-                pendingQMP.append(text)
+                pendingQMP.append(
+                    QMPIntent(text: wire, id: id, command: command))
             }
             qmpLock.unlock()
             return
         }
+        if let id, let command {
+            qmpInFlight[id] = (command, wire, Date(), 0)
+        }
         qmpLock.unlock()
         guard fd >= 0 else { return }
-        qmpSendNow(text, fd: fd)
+        qmpSendNow(wire, fd: fd)
     }
 
     private func qmpSendNow(_ text: String, fd: Int32) {
@@ -1591,7 +1900,13 @@ final class Engine {
                     let n = write(fd, buf.baseAddress! + sent,
                                   buf.count - sent)
                     if n < 0, errno == EINTR { continue }
-                    if n <= 0 { return }
+                    if n <= 0 {
+                        // Ack watchdog retries/reconnects;
+                        // journal so the loss is visible.
+                        Stability.journal(
+                            "qmp write failed errno=\(errno)")
+                        return
+                    }
                     sent += n
                 }
             }
