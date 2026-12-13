@@ -48,6 +48,20 @@ final class VMController: ObservableObject {
     private var xfceSetupListening = false
     private var xfceSetupTail = ""
     private var awaitingXFCEFrame = false
+
+    /// Single owner of first-setup lifecycle teardown. Clean
+    /// exit used to skip it (only onError/reset cleared):
+    /// firstSetupRunning stayed true for the process life
+    /// (second tap forever "already running"), and the armed
+    /// XFCE-frame one-shot survived into shutdown repaints.
+    private func clearFirstSetupLifecycle() {
+        firstSetupRunning = false
+        pendingFirstSetup = false
+        xfceSetupListening = false
+        xfceSetupTail = ""
+        awaitingXFCEFrame = false
+        vnc.cancelNextPresentedFrame()
+    }
     private var bootMilestoneTotal = 7
     private var bootConsoleTail = ""
     @Published var lastError: String = ""
@@ -584,9 +598,11 @@ final class VMController: ObservableObject {
                 self?.firstFrameDeadline = nil
                 if self?.engineFailed == true {
                     self?.shuttingDown = false
+                    self?.clearFirstSetupLifecycle()
                     self?.state = .error
                     return
                 }
+                self?.clearFirstSetupLifecycle()
                 self?.vncWatchdog?.invalidate()
                 self?.resetThermalLadder()
                 self?.shuttingDown = false
@@ -619,11 +635,7 @@ final class VMController: ObservableObject {
                 self.vncWatchdog?.invalidate()
                 self.resetThermalLadder()
                 self.shuttingDown = false
-                self.firstSetupRunning = false
-                self.pendingFirstSetup = false
-                self.xfceSetupListening = false
-                self.awaitingXFCEFrame = false
-                self.vnc.cancelNextPresentedFrame()
+                self.clearFirstSetupLifecycle()
                 self.clearPauseOwners()
                 self.vnc.disconnect()
                 self.usage.sessionStopped()
@@ -1596,6 +1608,9 @@ final class VMController: ObservableObject {
                 "Первая установка готова: XFCE и LightDM запущены, вход gasan / alpine")
             markBootMilestone("setup",
                 "Первая установка XFCE завершена")
+        } else if tail.contains("SETUP_FAILED_SESSION") {
+            finish(false,
+                "LightDM запущен, но сессия XFCE не поднялась за минуту — смотри консоль и повтори первую установку")
         } else if tail.contains("SETUP_FAILED_LIGHTDM") {
             finish(false,
                 "Первая установка дошла до конца, но LightDM не поднялся — смотри консоль и повтори первую установку")
@@ -2858,10 +2873,7 @@ final class VMController: ObservableObject {
     private func resetBootProgress() {
         bootMilestones = []
         bootConsoleTail = ""
-        xfceSetupListening = false
-        xfceSetupTail = ""
-        awaitingXFCEFrame = false
-        vnc.cancelNextPresentedFrame()
+        clearFirstSetupLifecycle()
         // image, engine, kernel, OpenRC, login = 5; DHCP and
         // first VNC frame only when those subsystems are on.
         bootMilestoneTotal = 5
@@ -2961,7 +2973,10 @@ final class VMController: ObservableObject {
     /// the marker as a suffix; only a line that is exactly
     /// SETUP_DONE (the echo of the command) counts.
     private func noteXFCESetupOutput(_ text: String) {
-        guard xfceSetupListening,
+        // !shuttingDown: a marker landing in the poweroff
+        // window must not arm the frame proof — the shutdown
+        // repaint is not the desktop.
+        guard xfceSetupListening, !shuttingDown,
               state == .booting || state == .running else { return }
         let tailBytes = Array(text.utf8.suffix(1024))
         xfceSetupTail = String(
@@ -2992,7 +3007,7 @@ final class VMController: ObservableObject {
     /// Next real VNC pixels after SETUP_DONE. The boot frame
     /// (often the console) is not this one.
     private func confirmXFCEDesktopFrame() {
-        guard awaitingXFCEFrame else { return }
+        guard awaitingXFCEFrame, !shuttingDown else { return }
         awaitingXFCEFrame = false
         UserDefaults.standard.set(true, forKey: "everProvenFirstFrame")
         UserDefaults.standard.synchronize()

@@ -120,7 +120,16 @@ enum SetupScript {
         "grep -q '^ttyAMA0' /etc/inittab || echo 'ttyAMA0::respawn:/bin/login -f root' >> /etc/inittab",
         "mountpoint -q /media/vda1 && LBU_BACKUPDIR=/media/vda1 lbu commit -d || { echo 'ОШИБКА: lbu commit пропущен, /media/vda1 не смонтирован'; echo LBU\"\"_FAILED; }",
         "echo '=== Setup done. Starting LightDM now; after reboot it starts by itself. Login: gasan / alpine ==='",
-        "modprobe evdev 2>/dev/null; rc-service udev start 2>/dev/null; rc-service udev-trigger start 2>/dev/null; rc-service zram-init start; rc-service dbus start; rc-service elogind start; rc-service sshd start; rc-service lightdm start; sleep 2; pidof lightdm >/dev/null && echo SETUP\"\"_DONE || echo SETUP\"\"_FAILED_LIGHTDM",
+        // SETUP_DONE must mean the XFCE session is actually
+        // up, not just LightDM's pid: the host arms the
+        // desktop-frame proof on this marker and immediately
+        // requests a full VNC refresh, so a marker printed
+        // while Xorg/autologin are still starting "proves"
+        // the fbcon console as the XFCE desktop. Poll for
+        // xfwm4 (session WM = scanout switched, desktop
+        // painting) up to ~60 s for slow TCI; LightDM alive
+        // without a session is its own honest marker.
+        "modprobe evdev 2>/dev/null; rc-service udev start 2>/dev/null; rc-service udev-trigger start 2>/dev/null; rc-service zram-init start; rc-service dbus start; rc-service elogind start; rc-service sshd start; rc-service lightdm start; i=0; while [ $i -lt 30 ]; do pidof xfwm4 >/dev/null && break; sleep 2; i=$((i+1)); done; if pidof xfwm4 >/dev/null; then echo SETUP\"\"_DONE; elif pidof lightdm >/dev/null; then echo SETUP\"\"_FAILED_SESSION; else echo SETUP\"\"_FAILED_LIGHTDM; fi",
     ]
 }
 

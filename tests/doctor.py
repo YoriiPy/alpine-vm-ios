@@ -1072,6 +1072,11 @@ def contract_results(texts):
         and 'APK' + chr(92) + '"' + chr(92) + '"_UPDATE_FAILED' in setup
         and "echo SETUP_DONE" not in setup
         and "pidof lightdm" in setup
+        and "pidof xfwm4" in setup
+        and 'SETUP' + chr(92) + '"' + chr(92) + '"_FAILED_SESSION' in setup
+        and 'tail.contains("SETUP_FAILED_SESSION")' in vm
+        and "func clearFirstSetupLifecycle()" in vm
+        and vm.count("clearFirstSetupLifecycle()") >= 4
         and "noteFirstSetupOutput" in vm
         and "guard firstSetupRunning else { return }" in vm
         and "pendingFirstSetup || firstSetupRunning" in vm
@@ -1109,6 +1114,8 @@ def contract_results(texts):
         and "cancelNextPresentedFrame" in vnc_src
         and '"everProvenFirstFrame"' in vm
         and "vnc.requestFullRefresh()" in vm
+        and "guard xfceSetupListening, !shuttingDown" in vm
+        and "guard awaitingXFCEFrame, !shuttingDown" in vm
         and "xfce desktop first frame confirmed" in vm,
         "SETUP_DONE heard after login; next real pixels confirm the XFCE frame")
     return out
@@ -1351,6 +1358,21 @@ def mutant_results(texts):
          "LinovaVM/Services/VMController.swift",
          "noteXFCESetupOutput(text)",
          "noteXFCESetupOutput(\"\")",
+         "xfce-setup-frame-listener"),
+        ("setup done on lightdm pid again",
+         "LinovaVM/Services/SetupScript.swift",
+         "pidof xfwm4",
+         "pidof lightdm",
+         "first-setup-markers"),
+        ("clean exit keeps setup lifecycle again",
+         "LinovaVM/Services/VMController.swift",
+         "self?.clearFirstSetupLifecycle()",
+         "self?.firstSetupRunning = true",
+         "first-setup-markers"),
+        ("xfce proof during shutdown again",
+         "LinovaVM/Services/VMController.swift",
+         "guard awaitingXFCEFrame, !shuttingDown else { return }",
+         "guard awaitingXFCEFrame else { return }",
          "xfce-setup-frame-listener"),
         ("ghost discard unguarded again",
          "LinovaVM/Services/VMController.swift",
