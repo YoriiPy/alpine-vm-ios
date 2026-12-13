@@ -58,7 +58,7 @@ def extract_truth():
     t["typetext_cap"] = int(m.group(1).replace("_", "")) if m else None
     t["console_cap"] = 32_000 if "32_000" in ctl else None
     t["gate_10_7"] = "10.7." in jit
-    t["resume_guard"] = "engineMode == .jit, !JITManager.isReadyNow" in ctl
+    t["resume_guard"] = ("jitResumeGateOpen" in ctl and "guard engineMode == .jit" in ctl and "snap.attached && snap.stable" in ctl)
     t["pause_15"] = bool(re.search(r"15", ctl)) and "waitingJIT" in cfg
     dec = read("LinovaVM/Services/LaunchDecider.swift")
     t["launch_decider"] = ("wait-breaker-pause" in dec
