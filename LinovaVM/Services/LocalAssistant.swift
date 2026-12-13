@@ -42,6 +42,10 @@ enum LocalAssistant {
         var bootStageText: String = ""
         var lastCrashTitle: String = ""
         var recentLaunchSummary: String = ""
+        // Screen link (VNC): Linux can run fine while the
+        // app has no picture. Phase = last handshake step.
+        var vncConnected: Bool = true
+        var vncPhase: String = ""
     }
 
     enum Action: Equatable {
@@ -516,6 +520,20 @@ enum LocalAssistant {
     /// percent and serial milestones only.
     private static func screenText(_ c: Context) -> String {
         switch c.state {
+        case .running where !c.vncConnected:
+            // Guest may be alive (serial) while the display
+            // link is down: say which, don't promise a
+            // desktop that cannot be shown.
+            return "Linux запущен, но связи с экраном "
+                + "(VNC) нет"
+                + (c.vncPhase.isEmpty
+                   ? "." : ": \(c.vncPhase).")
+                + " Это не зависание гостя: приложение "
+                + "само переподключается и не рвёт попытку, "
+                + "пока она идёт. Если так больше минуты — "
+                + "скажи «пошаговый гайд» или «скопируй "
+                + "диагностику», в отчёте будет шаг, на "
+                + "котором встало."
         case .running where c.bootPercent >= 100:
             return "По этапам загрузки рабочий стол XFCE уже должен быть на экране. Картинку нейросетью я не смотрю: состояние знаю по serial и процентам загрузки, а не по пикселям."
         case .booting, .downloading, .running:
@@ -692,6 +710,12 @@ enum LocalAssistant {
                                      cap: Int) -> Int {
         let x = Array(a), y = Array(b)
         if abs(x.count - y.count) > cap { return cap + 1 }
+        // Empty side: 1...0 is a Swift range trap (a
+        // stretched/stripped token can normalise to "").
+        if x.isEmpty || y.isEmpty {
+            let d = max(x.count, y.count)
+            return d > cap ? cap + 1 : d
+        }
         var prev = Array(0...y.count)
         for i in 1...x.count {
             var cur = [i] + Array(repeating: 0, count: y.count)

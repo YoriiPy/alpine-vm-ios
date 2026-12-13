@@ -38,6 +38,7 @@ jobs:
           python3 tests/quality_tests.py .
           g++ -std=c++17 -O1 -I LinovaVM/Core tests/core_tests.cpp LinovaVM/Core/core.cpp -o /tmp/core_tests && /tmp/core_tests
           g++ -std=c++17 -I LinovaVM/Core tests/kernel_tests.cpp LinovaVM/Core/kernel.cpp -o /tmp/kernel_tests && /tmp/kernel_tests
+          g++ -std=c++17 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -I LinovaVM/Core tests/core_fuzz.cpp LinovaVM/Core/core.cpp -o /tmp/core_fuzz && /tmp/core_fuzz
 
       - name: Select newest Xcode
         run: |

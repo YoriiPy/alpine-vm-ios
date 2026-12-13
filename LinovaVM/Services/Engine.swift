@@ -1242,6 +1242,11 @@ final class Engine {
                 // trailing scalar (<=3 bytes). Binary guest
                 // output used to grow pending without bound
                 // and re-decode it O(n^2).
+                // Empty batch (final emit after the serial
+                // socket closed, i.e. guest shutdown): 1...0
+                // is a Swift range trap that killed the app
+                // on stop. (Claude fixed-44821750.)
+                guard !pending.isEmpty else { return }
                 var keep = 0
                 for back in 1...min(3, pending.count) {
                     let b = pending[pending.count - back]

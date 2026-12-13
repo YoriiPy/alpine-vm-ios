@@ -98,6 +98,15 @@ enum ShopiErrorReport {
         lines.append("")
         lines.append("Текущая LinovaVM \(version) (\(build)) · \(UIDevice.current.model) · iOS \(UIDevice.current.systemVersion)")
         lines.append("Отчёт собран: \(ISO8601DateFormatter().string(from: Date()))")
+        // Display link: "stuck at 42%, waiting for first
+        // frame" is a VNC problem, not a crash — the
+        // marker alone cannot show it, so the last
+        // handshake step travels with the report.
+        if let vncPhase = UserDefaults.standard.string(
+               forKey: "lastVNCPhase"), !vncPhase.isEmpty {
+            lines.append(
+                "Экран (VNC), последний шаг: \(vncPhase)")
+        }
         if let stage, let app = CrashDoctor.parse(stage)["app"] {
             lines.append("Маркер вылета от версии: \(app)")
         }

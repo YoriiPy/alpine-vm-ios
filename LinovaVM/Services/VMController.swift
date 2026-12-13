@@ -1243,6 +1243,13 @@ final class VMController: ObservableObject {
                             ? "Linux грузится"
                             : "консоль молчит \(serialAge) с"
                         let phase = self.vnc.attemptSummary
+                        // Persist for the Shopi report: a
+                        // stuck-at-42% hang is a VNC step,
+                        // not a crash marker.
+                        if !phase.isEmpty {
+                            UserDefaults.standard.set(
+                                phase, forKey: "lastVNCPhase")
+                        }
                         self.bootStatus = "Жду первый кадр "
                             + "экрана… \(elapsed) с · "
                             + serialNote

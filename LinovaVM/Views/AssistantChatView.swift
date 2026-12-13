@@ -235,7 +235,9 @@ struct AssistantChatView: View {
             bootStageText: vm.bootStageText,
             lastCrashTitle: CrashDoctor.lastTopTitle(),
             recentLaunchSummary:
-                CrashDoctor.recentLaunchSummary())
+                CrashDoctor.recentLaunchSummary(),
+            vncConnected: vm.vnc.connected,
+            vncPhase: vm.vnc.attemptSummary)
     }
 
     private func send(_ raw: String) {

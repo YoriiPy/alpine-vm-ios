@@ -685,6 +685,29 @@ def contract_results(texts):
         and "QEMU: " in vm
         and "fatal.prefix(180)" in vm,
         "JIT retry before proven boot is minimal/cortex; stderr fatal on screen")
+    # Claude fixed-44821750: Swift range traps + VNC phase
+    # in assistant/report + core fuzz in CI.
+    disp = strip_comments(texts.get(
+        "LinovaVM/Views/DisplayView.swift", ""))
+    asst = strip_comments(texts.get(
+        "LinovaVM/Services/LocalAssistant.swift", ""))
+    chat = strip_comments(texts.get(
+        "LinovaVM/Views/AssistantChatView.swift", ""))
+    shopi = strip_comments(texts.get(
+        "LinovaVM/Services/ShopiErrorReport.swift", ""))
+    workflow = texts.get(
+        ".github/workflows/build-ipa.yml", "")
+    add("swift-range-traps-vnc-phase",
+        "guard !pending.isEmpty else { return }" in eng
+        and "let deleted = max(0," in disp
+        and "if x.isEmpty || y.isEmpty" in asst
+        and "case .running where !c.vncConnected" in asst
+        and "vncConnected: vm.vnc.connected" in chat
+        and '"lastVNCPhase"' in vm
+        and '"lastVNCPhase"' in shopi
+        and "core_fuzz.cpp" in workflow
+        and "fsanitize=address,undefined" in workflow,
+        "empty-range traps guarded; VNC phase reaches assistant and Shopi report; core fuzz sanitized in CI")
     add("compat-memory-observer-once",
         "guard memoryPressureSource == nil" in vm
         and "memoryPaused" in vm,
@@ -1179,6 +1202,16 @@ def mutant_results(texts):
          "fatal.prefix(180)",
          "fatal.prefix(0)",
          "jit-retry-minimal-first-boot"),
+        ("serial empty-range trap back",
+         "LinovaVM/Services/Engine.swift",
+         "guard !pending.isEmpty else { return }",
+         "guard true else { return }",
+         "swift-range-traps-vnc-phase"),
+        ("backspace negative range back",
+         "LinovaVM/Views/DisplayView.swift",
+         "let deleted = max(0,",
+         "let deleted = (",
+         "swift-range-traps-vnc-phase"),
         ("ghost discard unguarded again",
          "LinovaVM/Services/VMController.swift",
          "func ghostDiscard() {\n        guard !diskBusy else { return }",

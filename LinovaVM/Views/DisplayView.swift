@@ -494,9 +494,13 @@ struct DisplayView: View {
             // deletion that removes it along with typed text
             // must not over-delete. Only a lone backspace on
             // the sentinel alone counts as one BackSpace.
-            let deleted = prefix > 0 ? oldChars.count - prefix
+            // max(0, …): an empty old text gave -1 and
+            // 0..<-1 is a Swift range trap on the first
+            // typed character. (Claude fixed-44821750.)
+            let deleted = max(0, prefix > 0
+                ? oldChars.count - prefix
                 : (oldChars.count == 1 && typed.isEmpty
-                   ? 1 : oldChars.count - 1)
+                   ? 1 : oldChars.count - 1))
             for _ in 0..<deleted {
                 vnc.key(0xff08, down: true)   // BackSpace
                 vnc.key(0xff08, down: false)
