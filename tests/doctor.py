@@ -708,6 +708,26 @@ def contract_results(texts):
         and "core_fuzz.cpp" in workflow
         and "fsanitize=address,undefined" in workflow,
         "empty-range traps guarded; VNC phase reaches assistant and Shopi report; core fuzz sanitized in CI")
+    # First frame = real pixels only: a DesktopSize-only
+    # update (virtio-gpu SET_SCANOUT, the surface switch
+    # itself) or a 0-rect update used to clear
+    # waitingFirstFrame and disarm the stall ladder
+    # forever on a frozen black screen. Delayed coalesce
+    # and async send are bound to the session generation
+    # (stale publish eating firstFramePending, stale
+    # key-down replayed into a reused fd).
+    add("vnc-first-frame-pixels",
+        "var presentedPixels = false" in vnc_src
+        and vnc_src.count("presentedPixels = true") >= 2
+        and "presentedPixels: presentedPixels" in vnc_src
+        and "let first = firstFramePending && presented" in vnc_src
+        and "if presented { firstFramePending = false }" in vnc_src
+        and "frameDirtyPresentedPixels" in vnc_src
+        and "guard isCurrent(gen) else" in vnc_src
+        and "let stillCurrent = self.generation == gen" in vnc_src
+        and "self.fd == socketFD" in vnc_src
+        and "update without pixels" in vnc_src,
+        "first frame only on real pixels; publish/send bound to session generation")
     add("compat-memory-observer-once",
         "guard memoryPressureSource == nil" in vm
         and "memoryPaused" in vm,
@@ -1212,6 +1232,16 @@ def mutant_results(texts):
          "let deleted = max(0,",
          "let deleted = (",
          "swift-range-traps-vnc-phase"),
+        ("first frame on DesktopSize-only update again",
+         "LinovaVM/Services/VNCClient.swift",
+         "let first = firstFramePending && presented",
+         "let first = firstFramePending",
+         "vnc-first-frame-pixels"),
+        ("stale async send into reused fd again",
+         "LinovaVM/Services/VNCClient.swift",
+         "let stillCurrent = self.generation == gen",
+         "let stillCurrent = true || self.generation == gen",
+         "vnc-first-frame-pixels"),
         ("ghost discard unguarded again",
          "LinovaVM/Services/VMController.swift",
          "func ghostDiscard() {\n        guard !diskBusy else { return }",

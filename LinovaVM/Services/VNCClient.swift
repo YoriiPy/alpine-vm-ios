@@ -98,6 +98,21 @@ final class VNCClient: ObservableObject {
     private var scratch: [UInt8] = []  // reused rect receive buffer
     private var lastPublish = Date.distantPast
     private var frameDirty = false
+    /// Coalesced updates accumulate whether any of them
+    /// carried real pixels: a DesktopSize-only update
+    /// (virtio-gpu SET_SCANOUT) followed by a pixel update
+    /// inside one publish interval must still count as
+    /// the first frame, and the reverse order must not
+    /// lose it either. Guarded by publishLock.
+    private var frameDirtyPresentedPixels = false
+    /// A delayed coalesce closure is outstanding. Tracked
+    /// separately from frameDirty: if minPublishInterval
+    /// grows between scheduling and firing (FPS cap /
+    /// idle saver / JIT loss), the fired closure re-enters
+    /// the coalesce branch with frameDirty already true
+    /// and must reschedule, or the frame strands on a
+    /// static desktop until the next guest update.
+    private var coalesceScheduled = false
     /// Union of rects changed since the last texture upload
     /// (BOOST: dirty-rect upload). A cursor move or a typed
     /// character dirties a few KB, not the whole 3.7 MB frame;
@@ -192,6 +207,7 @@ final class VNCClient: ObservableObject {
         fdLock.unlock()
         publishLock.lock()
         frameDirty = false
+        frameDirtyPresentedPixels = false
         publishLock.unlock()
         // shutdown only: the owning run thread wakes from read()
         // and closes its own socket. Closing here would let the
@@ -546,7 +562,7 @@ final class VNCClient: ObservableObject {
             if self?.isCurrent(gen) == true { self?.connected = true }
         }
         requestUpdate(socketFD, incremental: false)
-        messageLoop(socketFD)
+        messageLoop(socketFD, generation: gen)
         finish(socketFD, generation: gen)
     }
 
@@ -667,22 +683,27 @@ final class VNCClient: ObservableObject {
         send(&msg, to: socketFD)
     }
 
-    private func messageLoop(_ socketFD: Int32) {
+    private func messageLoop(_ socketFD: Int32,
+                             generation gen: Int) {
         while true {
             guard recvSmall(socketFD, 1) else { return }
             switch smallBuf[0] {
             case 0: // FramebufferUpdate
-                // Any update (even 0 rects) proves the server
-                // side is not surface-switch frozen.
-                fdLock.lock()
-                lastUpdateAt = Date()
-                fdLock.unlock()
+                // Only an update carrying real pixels proves
+                // the screen is alive. A 0-rect update or a
+                // DesktopSize-only update (the virtio-gpu
+                // SET_SCANOUT surface switch itself) used to
+                // count as the first frame: waitingFirstFrame
+                // cleared, the watchdog stall ladder disarmed
+                // forever, and a frozen black screen was
+                // never refreshed or reconnected.
                 // Transfer sample starts at the header: idle time
                 // waiting for the guest to dirty a rect is not
                 // transfer time and must not inflate the EMA.
                 let recvStartNs = core_now_ns()
                 guard recvSmall(socketFD, 3) else { return }
                 let rects = Int(smallBuf[1]) << 8 | Int(smallBuf[2])
+                var presentedPixels = false
                 for _ in 0..<rects {
                     guard recvSmall(socketFD, 12) else { return }
                     let x = Int(smallBuf[0]) << 8 | Int(smallBuf[1])
@@ -720,6 +741,9 @@ final class VNCClient: ObservableObject {
                         let sx = Int(smallBuf[0]) << 8 | Int(smallBuf[1])
                         let sy = Int(smallBuf[2]) << 8 | Int(smallBuf[3])
                         copyRect(sx: sx, sy: sy, dx: x, dy: y, w: w, h: h)
+                        if w > 0, h > 0, x < width, y < height {
+                            presentedPixels = true
+                        }
                         continue
                     }
                     guard encoding == 0 else { return }  // Raw
@@ -745,12 +769,23 @@ final class VNCClient: ObservableObject {
                     }
                     guard recvInto(socketFD, &scratch, count: needed) else { return }
                     blit(scratch, x: x, y: y, w: w, h: h)
+                    presentedPixels = true
                 }
                 let arrivalNs = core_now_ns()
                 core_pacer_observe(&pacer,
                                    arrivalNs &- recvStartNs,
                                    arrivalNs)
-                publishFrame()
+                if presentedPixels {
+                    fdLock.lock()
+                    lastUpdateAt = Date()
+                    fdLock.unlock()
+                } else if rects > 0 {
+                    Stability.journal(
+                        "vnc update without pixels rects=\(rects)"
+                        + " (DesktopSize/off-screen; not a frame)")
+                }
+                publishFrame(generation: gen,
+                             presentedPixels: presentedPixels)
                 // Predictive pacing: if the guest outruns the
                 // presentation cap, hold the request so the next
                 // frame lands on the publish slot (core caps the
@@ -856,7 +891,8 @@ final class VNCClient: ObservableObject {
         }
     }
 
-    private func publishFrame() {
+    private func publishFrame(generation gen: Int,
+                              presentedPixels: Bool) {
         // Frame pacing, RetroArch-style: present at most at the
         // cap, but wait only the *remainder* of the interval so
         // coalescing never adds a full frame of input latency.
@@ -865,33 +901,54 @@ final class VNCClient: ObservableObject {
         // message-loop thread and the delayed-coalesce queue, so
         // the pacing state is locked; the callback fires outside.
         publishLock.lock()
+        // A delayed coalesce from a dead session must not
+        // consume the new session's firstFramePending or
+        // publish its (empty) framebuffer as a frame.
+        // firstFramePending is reset under publishLock in
+        // connect(), after disconnect() bumps generation,
+        // so this check cannot race the reset.
+        guard isCurrent(gen) else {
+            publishLock.unlock()
+            return
+        }
         let now = Date()
         let elapsed = now.timeIntervalSince(lastPublish)
         if elapsed < minPublishInterval {
-            if !frameDirty {
-                frameDirty = true
+            frameDirtyPresentedPixels =
+                frameDirtyPresentedPixels || presentedPixels
+            frameDirty = true
+            if !coalesceScheduled {
+                coalesceScheduled = true
                 let wait = minPublishInterval - elapsed
                 DispatchQueue.global(qos: .userInteractive)
                     .asyncAfter(deadline: .now() + wait) { [weak self] in
                         guard let self else { return }
                         self.publishLock.lock()
                         let dirty = self.frameDirty
+                        self.coalesceScheduled = false
                         self.publishLock.unlock()
-                        if dirty { self.publishFrame() }
+                        if dirty {
+                            self.publishFrame(
+                                generation: gen,
+                                presentedPixels: false)
+                        }
                     }
             }
             publishLock.unlock()
             return
         }
+        let presented = presentedPixels
+            || frameDirtyPresentedPixels
         lastPublish = now
         frameDirty = false
+        frameDirtyPresentedPixels = false
         let nowNs = core_now_ns()
         lastPublishNs = nowNs
         core_fps_push(&fpsMeter, nowNs)
         measuredFPS = core_fps_value(&fpsMeter, nowNs)
         frameVersion &+= 1
-        let first = firstFramePending
-        firstFramePending = false
+        let first = firstFramePending && presented
+        if presented { firstFramePending = false }
         publishLock.unlock()
         if first {
             Stability.journal("vnc first frame received")
@@ -1025,11 +1082,24 @@ final class VNCClient: ObservableObject {
     private func send(_ bytes: inout [UInt8]) {
         fdLock.lock()
         let socketFD = fd
+        let gen = generation
         fdLock.unlock()
         guard socketFD >= 0 else { return }
         var copy = bytes
         sendQueue.async { [weak self] in
-            self?.send(&copy, to: socketFD)
+            guard let self else { return }
+            // The queue can lag past a disconnect/reconnect:
+            // the old fd number may already belong to the
+            // new session, and a stale key-down replayed
+            // into it sticks a modifier. Drop unless this
+            // exact session still owns the socket. (Check
+            // then write: holding fdLock across a blocking
+            // write would freeze disconnect/watchdog.)
+            self.fdLock.lock()
+            let stillCurrent = self.generation == gen
+                && self.fd == socketFD
+            self.fdLock.unlock()
+            if stillCurrent { self.send(&copy, to: socketFD) }
         }
     }
 
