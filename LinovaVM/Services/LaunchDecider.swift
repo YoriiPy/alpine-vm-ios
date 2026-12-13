@@ -286,12 +286,18 @@ enum ResourcePlanner {
         // straight to the minimal shape, RAM floored at
         // 512 MB so the guest is not starved below the
         // working set that reached the kernel in 1.5.40.
-        let jitRetryMinimal = mode == .jit
-            && JITManager.qemuInitCrashCount >= 1
-            && !UserDefaults.standard.bool(
+        // 1.5.49 audit: minimal shape from the FIRST launch
+        // before proven boot (wide cpu=max/USB/rng form died
+        // in qemu_init on video while minimal passed), TCI
+        // retry after a crash likewise; ladder capped at 3
+        // before proven boot — level 4 has no network/display
+        // and can never prove a login, a trap.
+        let jitRetryMinimal = !UserDefaults.standard.bool(
                 forKey: "everProvenBoot")
+            && (mode == .jit
+                || JITManager.qemuInitCrashCount >= 1)
         if jitRetryMinimal {
-            ladderLevel = max(ladderLevel, 3)
+            ladderLevel = min(3, max(ladderLevel, 3))
         }
         if ladderLevel > 0 {
             plan = Stability.crashLadderConfig(
@@ -299,7 +305,7 @@ enum ResourcePlanner {
             if jitRetryMinimal {
                 plan.config.memoryMB = max(
                     plan.config.memoryMB, 512)
-                notes.append("[JIT-повтор до первого доказанного запуска: минимальные устройства, cortex-a72, tb-size 8 МБ, RAM 512 МБ]")
+                notes.append("[Первый запуск до доказанного логина: минимальные устройства, cortex-a72, tb-size 8 МБ, RAM 512 МБ]")
             }
             notes.append("[Лестница восстановления после вылета qemu_init: ступень \(ladderLevel)/4, звук выкл]")
         }

@@ -677,7 +677,9 @@ def contract_results(texts):
         and 'mode == .jit' in launch
         and "qemuInitCrashCount >= 1" in launch
         and '"everProvenBoot"' in launch
-        and "ladderLevel = max(ladderLevel, 3)" in launch
+        and "ladderLevel = min(3, max(ladderLevel, 3))" in launch
+        and "lastQemuCrashMinimal" in doctor_src
+        and "final gate tunnel wait done" in eng
         and "plan.config.memoryMB = max(" in launch
         and "level >= 3 ? 8 : (level >= 1 ? 16 : 32)" in eng
         and "qemuStderrTail" in doctor_src
@@ -1214,8 +1216,8 @@ def mutant_results(texts):
          "command-doors-pause"),
         ("jit retry widened again",
          "LinovaVM/Services/LaunchDecider.swift",
-         "ladderLevel = max(ladderLevel, 3)",
-         "ladderLevel = max(ladderLevel, 1)",
+         "ladderLevel = min(3, max(ladderLevel, 3))",
+         "ladderLevel = min(3, max(ladderLevel, 1))",
          "jit-retry-minimal-first-boot"),
         ("stderr fatal hidden again",
          "LinovaVM/Services/VMController.swift",

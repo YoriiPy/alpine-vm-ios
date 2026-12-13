@@ -78,7 +78,7 @@ enum JITManager {
     /// state from the same walk.
     static var tunnelAgeLocked: Double {
         tunnelLock.lock(); defer { tunnelLock.unlock() }
-        guard tunnelIdentity.contains("|" + LaunchConstants.tunnelPrefix), tunnelSince > 0
+        guard tunnelIdentity.contains(LaunchConstants.tunnelPrefix), tunnelSince > 0
         else { return 0 }
         return Double(DispatchTime.now().uptimeNanoseconds
             &- tunnelSince) / 1_000_000_000
@@ -113,6 +113,7 @@ enum JITManager {
         }
         defer { freeifaddrs(head) }
         var sawUtun = false
+        var localIPs: [String] = []
         var cur: UnsafeMutablePointer<ifaddrs>? = first
         while let ifa = cur {
             cur = ifa.pointee.ifa_next
@@ -130,7 +131,17 @@ enum JITManager {
             inet_ntop(AF_INET, &sin.sin_addr, &buf,
                       socklen_t(buf.count))
             let ip = String(cString: buf)
-            if ip.hasPrefix(LaunchConstants.tunnelPrefix) { return noteTunnel(ip, identity: "\(name)|\(ip)") }
+            if ip.hasPrefix(LaunchConstants.tunnelPrefix) {
+                localIPs.append(ip)
+            }
+        }
+        if !localIPs.isEmpty {
+            // Identity = sorted IP set, not utun name/order:
+            // LocalDevVPN + a second 10.7.* loopback must not
+            // reset tunnel age by enumeration order.
+            let sorted = Array(Set(localIPs)).sorted()
+            return noteTunnel(sorted[0],
+                              identity: sorted.joined(separator: ","))
         }
         return noteTunnel(sawUtun ? "other-utun" : "none")
     }

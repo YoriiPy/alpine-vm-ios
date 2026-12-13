@@ -482,7 +482,7 @@ final class Engine {
             let appBuild = JITManager.guestInfo?["CFBundleVersion"] as? String ?? "?"
             let availMB = Int(os_proc_available_memory() / 1024 / 1024)
             let ios = ProcessInfo.processInfo.operatingSystemVersion
-            let stage = "qemu_init engine=\(JITManager.engineKind) mode=\(mode.rawValue) pTraced=\(JITManager.isDebuggerAttachedNow) csDebugged=\(JITManager.isDebuggerAttached) tunnel=\(JITManager.tunnelState) attempt=\(JITManager.qemuInitCrashCount + 1) liveContainer=\(JITManager.isLiveContainer) accel=\(Self.accelArg(config, mode: mode)) sound=\(config.soundEnabled) gpu=\(config.graphicsMode.machineCode) cores=\(config.effectiveCores) ramMB=\(config.memoryMB) ladder=\(Stability.crashLadderLevel(crashCount: JITManager.qemuInitCrashCount)) cpu=\(config.cpuModelOverride ?? "max") minimal=\(config.minimalDevices) availMB=\(availMB) tunnelAge=\(Int(JITManager.tunnelAgeSeconds)) ios=\(ios.majorVersion).\(ios.minorVersion) app=\(appVer).\(appBuild) engBuild=\(JITManager.engineBuild)"
+            let stage = "qemu_init engine=\(JITManager.engineKind) mode=\(mode.rawValue) pTraced=\(JITManager.isDebuggerAttachedNow) csDebugged=\(JITManager.isDebuggerAttached) tunnel=\(JITManager.tunnelState) attempt=\(JITManager.qemuInitCrashCount + 1) liveContainer=\(JITManager.isLiveContainer) accel=\(Self.accelArg(config, mode: mode)) sound=\(config.soundEnabled) gpu=\(config.graphicsMode.machineCode) cores=\(config.effectiveCores) ramMB=\(config.memoryMB) ladder=\(config.minimalDevices ? (!config.enableGraphics && !config.enableNetwork ? 4 : 3) : Stability.crashLadderLevel(crashCount: JITManager.qemuInitCrashCount)) cpu=\(config.cpuModelOverride ?? "max") minimal=\(config.minimalDevices) availMB=\(availMB) tunnelAge=\(Int(JITManager.tunnelAgeSeconds)) ios=\(ios.majorVersion).\(ios.minorVersion) app=\(appVer).\(appBuild) engBuild=\(JITManager.engineBuild)"
             UserDefaults.standard.set(stage, forKey: "vmLaunchStage")
             UserDefaults.standard.set(stage, forKey: "lastLaunchStage")
             UserDefaults.standard.set(mode.rawValue, forKey: "lastLaunchMode")
@@ -509,6 +509,27 @@ final class Engine {
             // a crash (CrashDoctor-found hole, closed).
             // TCI generates no executable code: no debugger,
             // no tunnel, no gate — it just runs, slowly.
+            // Fresh-but-live tunnel: wait out stabilization
+            // here (<=4 s) instead of silently downgrading
+            // the whole launch to TCI. Observation gaps can
+            // reset tunnel age while debugserver is fine.
+            if mode == .jit, #available(iOS 26.0, *),
+               JITManager.isDebuggerAttachedNow,
+               JITManager.hasLiveTunnel,
+               JITManager.tunnelAgeSeconds
+                   < LaunchConstants.tunnelStabilizationSeconds {
+                let waitDeadline = Date().addingTimeInterval(4)
+                while Date() < waitDeadline,
+                      JITManager.isDebuggerAttachedNow,
+                      JITManager.hasLiveTunnel,
+                      JITManager.tunnelAgeSeconds
+                          < LaunchConstants
+                              .tunnelStabilizationSeconds {
+                    Thread.sleep(forTimeInterval: 0.2)
+                }
+                Stability.journalNow(
+                    "final gate tunnel wait done age=\(String(format: "%.1f", JITManager.tunnelAgeSeconds))s")
+            }
             let tunnelDead = !JITManager.hasLiveTunnel
             // Freshness re-check at the last moment: tunnel
             // swapped back <2.5 s ago (same threshold as readyStable) = debugserver may not
@@ -583,6 +604,13 @@ final class Engine {
                 // outcome — no double count either way.
                 CrashDoctor.recordLaunchOutcome(stage: stage,
                                                 success: true)
+                // qemu_init proved JIT works: clear breaker
+                // keys now, ladder stays until login.
+                for k in ["lastQemuCrashMode", "lastQemuCrashAt",
+                          "lastQemuCrashSignature",
+                          "lastQemuCrashMinimal"] {
+                    UserDefaults.standard.removeObject(forKey: k)
+                }
                 UserDefaults.standard.set("running", forKey: "vmLaunchStage")
                 // Crash count resets on guest login
                 // (VMController milestone), not here: jetsam

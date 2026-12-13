@@ -906,6 +906,8 @@ enum CrashDoctor {
                                   forKey: "lastQemuCrashAt")
         UserDefaults.standard.set(signature(stage),
                                   forKey: "lastQemuCrashSignature")
+        UserDefaults.standard.set(f["minimal"] == "true",
+                                  forKey: "lastQemuCrashMinimal")
         if let app = f["app"] {
             UserDefaults.standard.set(app,
                                       forKey: "lastQemuCrashApp")
@@ -924,6 +926,8 @@ enum CrashDoctor {
                                       forKey: "lastQemuCrashAt")
             UserDefaults.standard.set(signature(stage),
                                       forKey: "lastQemuCrashSignature")
+            UserDefaults.standard.set(f["minimal"] == "true",
+                                      forKey: "lastQemuCrashMinimal")
             if let app = f["app"] {
                 UserDefaults.standard.set(app,
                                           forKey: "lastQemuCrashApp")
@@ -957,6 +961,15 @@ enum CrashDoctor {
               UserDefaults.standard.string(
                 forKey: "lastQemuCrashMode") == "jit"
         else { return nil }
+        // Breaker guards repeating the SAME shape. A crash
+        // on the wide form must not pause the first minimal
+        // retry — that shape is the proven-passing experiment.
+        if !UserDefaults.standard.bool(
+                forKey: "everProvenBoot"),
+           !UserDefaults.standard.bool(
+                forKey: "lastQemuCrashMinimal") {
+            return nil
+        }
         let at = UserDefaults.standard.double(
             forKey: "lastQemuCrashAt")
         let age = now.timeIntervalSince1970 - at
