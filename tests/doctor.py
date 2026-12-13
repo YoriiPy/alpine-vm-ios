@@ -432,7 +432,7 @@ def contract_results(texts):
         "extract accel split-wx=off, tb cap, balloon/QGA not in TCI, instance QGA, stable MAC/blk ids, CI device checklist")
     add("audit-1.5.40-gates",
         "tunnelLastSeen" in texts.get("LinovaVM/Services/JITManager.swift", "")
-        and 'return "extract"' in texts.get("LinovaVM/Services/JITManager.swift", "")
+        and 'return "twin"' in texts.get("LinovaVM/Services/JITManager.swift", "")
         and "wait-tunnel-fresh" in texts.get("LinovaVM/Services/LaunchDecider.swift", "")
         and "could not open socket" in cd
         and '"could not open",' not in cd
@@ -651,6 +651,53 @@ def contract_results(texts):
         and "try? fm.removeItem(at: tmp)" in atomic
         and "await sweepDiskTemps()" in vm,
         "ghost backup/rollback + restore clone atomically, failure keeps dst and disarms stale backup")
+    # Lost stamp + twin present was classified "extract",
+    # and every extract shortcut then ran the linked JIT
+    # binary as TCI (split-wx=off, no debugger, gate
+    # bypassed). Now "twin": TCI only through the twin,
+    # linked image for .tci only in true extract with no
+    # twin, stamp searched in the twin's bases too.
+    jit_src = strip_comments(texts.get(
+        "LinovaVM/Services/JITManager.swift", ""))
+    launch = strip_comments(texts.get(
+        "LinovaVM/Services/LaunchDecider.swift", ""))
+    add("twin-not-extract",
+        'return "twin"' in jit_src
+        and 'return "extract"' not in jit_src
+        and "stampBases" in jit_src
+        and 'engineKind == "twin"' in jit_src
+        and "JITManager.tciEngineURL == nil" in eng
+        and 'JITManager.engineKind == "twin"' in eng,
+        "lost stamp = twin kind; TCI always via twin when present, never linked JIT as TCI")
+    # Minimal shape before proven login had no exit: no USB
+    # input, no rng/trust_cpu — kernel-without-login repeated
+    # identically forever. Two such launches earn one wide
+    # attempt; counter resets on wide start and on login.
+    add("minimal-wide-escape",
+        "kernelNoLoginCount" in launch
+        and "kernelNoLogin >= 2" in launch
+        and "wideAttempt" in launch
+        and "kernelNoLoginCount" in vm
+        and "wide attempt started" in vm
+        and "config.minimalDevices" in eng
+        and "random.trust_cpu=on" in eng,
+        "2x kernel-no-login earns one wide attempt; minimal guest trusts CPU RNG")
+    # Serial/QMP first connect was the only attempt: failed
+    # connect, unacked caps, or mid-session EOF = zombie
+    # guest, pause/quit queued or written to a dead fd,
+    # forceStop no-op. Supervisors reconnect with backoff,
+    # caps ack deadline, EOF resets qmpReady, send() honest.
+    add("control-link-supervisor",
+        "func qmpSupervisor" in eng
+        and "func serialSupervisor" in eng
+        and "caps ack timeout" in eng
+        and "qmp link lost, reconnecting" in eng
+        and "serial link lost, reconnecting" in eng
+        and "stopControlLinks()" in eng
+        and "qmpQuitPending()" in eng
+        and "func send(_ text: String) -> Bool" in eng
+        and "let sent = engine.send" in vm,
+        "serial/QMP reconnect with backoff + caps deadline; EOF requeues intent; send honest")
     # Connected-but-frozen first frame: QEMU VNC
     # surface-switch race leaves a live link with no
     # FramebufferUpdate ever; watchdog acted only when
@@ -833,7 +880,7 @@ def contract_results(texts):
     mv = re.search(r'MARKETING_VERSION: "([^"]+)"', proj)
     add("version-changelog", mv and mv.group(1) in changelog,
         f"MARKETING_VERSION={mv.group(1) if mv else 'UNKNOWN'}")
-    allowed = {"dual", "source", "extract", "gpu", "unknown"}
+    allowed = {"dual", "source", "extract", "gpu", "unknown", "twin"}
     kinds = set(re.findall(r'engineKind == "(\w+)"', eng + vm + jit))
     add("engine-kind-domain", kinds <= allowed,
         f"kinds={sorted(kinds)}")
@@ -1569,6 +1616,31 @@ def mutant_results(texts):
          "image sha mismatch before boot",
          "image sha mismatch after crashes",
          "trio-verify-before-boot"),
+        ("twin classified extract again",
+         "LinovaVM/Services/JITManager.swift",
+         'return "twin"',
+         'return "extract"',
+         "twin-not-extract"),
+        ("tci linked image despite twin again",
+         "LinovaVM/Services/Engine.swift",
+         "JITManager.tciEngineURL == nil",
+         "true",
+         "twin-not-extract"),
+        ("minimal trap without wide escape again",
+         "LinovaVM/Services/LaunchDecider.swift",
+         "kernelNoLogin >= 2",
+         "kernelNoLogin >= 999",
+         "minimal-wide-escape"),
+        ("qmp supervisor removed again",
+         "LinovaVM/Services/Engine.swift",
+         "func qmpSupervisor",
+         "func qmpSupRemoved",
+         "control-link-supervisor"),
+        ("serial supervisor removed again",
+         "LinovaVM/Services/Engine.swift",
+         "func serialSupervisor",
+         "func serialSupRemoved",
+         "control-link-supervisor"),
     ]
     for name, rel, old, new, contract in mutants:
         mutated = dict(texts)

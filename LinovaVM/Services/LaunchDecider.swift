@@ -292,12 +292,32 @@ enum ResourcePlanner {
         // retry after a crash likewise; ladder capped at 3
         // before proven boot — level 4 has no network/display
         // and can never prove a login, a trap.
-        let jitRetryMinimal = !UserDefaults.standard.bool(
+        // Exit from the minimal trap: minimal shape has no
+        // USB input and (until 1.5.61) no entropy source, so
+        // a guest that reaches the kernel but never login:
+        // repeated the identical minimal launch forever —
+        // login is the only exit and minimal itself could be
+        // what blocks it. Two kernel-without-login launches
+        // earn ONE wide attempt (crash ladder still applies
+        // and caps at 3 pre-proven); the counter resets when
+        // that wide launch actually starts (VMController),
+        // so the cycle is 2 minimal -> 1 wide, never a
+        // wide-only loop. Reset button clears it too.
+        let kernelNoLogin = UserDefaults.standard.integer(
+            forKey: "kernelNoLoginCount")
+        let wideAttempt = !UserDefaults.standard.bool(
+                forKey: "everProvenBoot")
+            && kernelNoLogin >= 2
+        let jitRetryMinimal = !wideAttempt
+            && !UserDefaults.standard.bool(
                 forKey: "everProvenBoot")
             && (mode == .jit
                 || JITManager.qemuInitCrashCount >= 1)
         if jitRetryMinimal {
             ladderLevel = min(3, max(ladderLevel, 3))
+        }
+        if wideAttempt {
+            notes.append("[Минимальная форма дважды дошла до ядра без логина: пробую полный набор устройств один раз]")
         }
         if ladderLevel > 0 {
             plan = Stability.crashLadderConfig(

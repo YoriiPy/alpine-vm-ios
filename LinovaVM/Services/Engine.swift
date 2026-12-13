@@ -74,6 +74,19 @@ final class Engine {
     /// wedged write() forever, and pause/resume/quit queued
     /// behind it — control died exactly when the guest hung.
     private let qmpQueue = DispatchQueue(label: "engine.qmp")
+    /// Control-link supervisor state (serial + QMP). First
+    /// connect used to be the only attempt: a failed connect,
+    /// a caps handshake that never acked, or an EOF mid-
+    /// session left a zombie guest — qmpReady stuck false
+    /// (or stuck true on a dead fd), pause/quit queued or
+    /// written into the void, forceStop a no-op, exit only
+    /// by killing the app. Supervisors reconnect with
+    /// backoff while the guest runs; generation + wanted
+    /// flag stop them on forceStop/exit so our own shutdown
+    /// never resurrects a link.
+    private let linkLock = NSLock()
+    private var linkGeneration = 0
+    private var linksWanted = false
 
     /// A new launch attempt must never inherit QMP intent
     /// from the previous one. The queue was never cleared:
@@ -90,6 +103,38 @@ final class Engine {
         qmpReady = false
         pendingQMP.removeAll()
         qmpLock.unlock()
+    }
+
+    private func linksAlive(_ gen: Int) -> Bool {
+        linkLock.lock()
+        defer { linkLock.unlock() }
+        return linksWanted && gen == linkGeneration && running
+    }
+
+    private func stopControlLinks() {
+        linkLock.lock()
+        linksWanted = false
+        linkGeneration += 1
+        linkLock.unlock()
+    }
+
+    /// forceStop with caps not yet acked queues quit and
+    /// deliberately does not shutdown QMP: the current
+    /// handshake flush must still happen even though
+    /// stopControlLinks already ran. Supervisor drains
+    /// while a quit is pending, then exits on EOF.
+    private func qmpQuitPending() -> Bool {
+        qmpLock.lock()
+        defer { qmpLock.unlock() }
+        return pendingQMP.contains { $0.contains("\"quit\"") }
+    }
+
+    private func claimLinkGeneration() -> Int {
+        linkLock.lock()
+        linksWanted = true
+        let gen = linkGeneration
+        linkLock.unlock()
+        return gen
     }
 
     struct Paths {
@@ -165,7 +210,15 @@ final class Engine {
         // the TCI interpreter. .tci in a dual build always
         // dlopens the interpreter twin; any failure is a clean
         // on-screen error, never a qemu_init crash.
-        if mode == .jit || JITManager.engineKind == "extract" {
+        // Linked image for TCI ONLY in a true extract build
+        // with no twin: if a twin exists it is the proven
+        // interpreter and always wins for .tci, whatever the
+        // stamp says — a lost stamp ("twin") or a mixed
+        // bundle must never run the linked JIT binary with
+        // interpreter accel and no debugger.
+        if mode == .jit
+            || (JITManager.engineKind == "extract"
+                && JITManager.tciEngineURL == nil) {
             // Journal which image qemu_init really lives in:
             // a death report must name the binary, not guess.
             var info = Dl_info()
@@ -693,6 +746,7 @@ final class Engine {
                 UserDefaults.standard.synchronize()
                 self?.onError?("QEMU не запустился (код \(rc)).")
             }
+            self?.stopControlLinks()
             self?.guestAudio.stop()
             cArgs.forEach { free($0) }
             cEnv.forEach { free($0) }
@@ -767,6 +821,10 @@ final class Engine {
 
     /// Hard quit via QMP (no guest cooperation).
     func forceStop() {
+        // Supervisors must not reconnect the links we are
+        // about to shutdown; queued quit intent below is
+        // flushed by the CURRENT handshake, not a new one.
+        stopControlLinks()
         // Quit must reach QEMU BEFORE the shutdown below.
         // qmpCommand writes async on a queue; shutdown()
         // raced it and almost always won, so quit never
@@ -833,15 +891,16 @@ final class Engine {
         qmpSend("{\"execute\":\"cpu-throttle\",\"arguments\":{\"percentage\":\(p)}}\n")
     }
 
-    func send(_ text: String) {
+    @discardableResult
+    func send(_ text: String) -> Bool {
         let fd = socketFD
-        guard fd >= 0, !text.isEmpty else { return }
+        guard fd >= 0, !text.isEmpty else { return false }
         let bytes = Array(text.utf8)
         sendLock.lock()
         // Cap queued bytes: a wedged guest must not grow memory.
         guard sendPendingBytes + bytes.count <= 4_194_304 else {
             sendLock.unlock()
-            return
+            return false
         }
         sendPendingBytes += bytes.count
         sendLock.unlock()
@@ -863,6 +922,7 @@ final class Engine {
             self?.sendPendingBytes -= bytes.count
             self?.sendLock.unlock()
         }
+        return true
     }
 
     /// MTTCG only pays with >1 vCPU and real JIT. One core,
@@ -929,7 +989,8 @@ final class Engine {
         // caller defaults mode=.jit: split-wx=on is its
         // error_fatal. Cap tb here too (512 MB code cache
         // is jetsam bait, never proven on device).
-        if JITManager.engineKind == "extract" {
+        if JITManager.engineKind == "extract"
+            || JITManager.engineKind == "twin" {
             let tb = min(max(config.effectiveTBSizeMB, 8), 32)
             let thread = config.effectiveCores > 1 ? "multi" : "single"
             return "tcg,thread=\(thread),tb-size=\(tb),split-wx=off"
@@ -1157,7 +1218,11 @@ final class Engine {
             "init_on_alloc=0",
             "init_on_free=0",
         ]
-        if mode == .tci {
+        if mode == .tci || config.minimalDevices {
+            // Minimal shape drops virtio-rng; without
+            // trust_cpu a cortex-a72 guest can stall on
+            // entropy before login: — and login is the only
+            // exit from the minimal shape. Same for TCI.
             // Interpreter-only guest cuts: THP compaction and
             // entropy waits are pure interpreted overhead in a
             // 1 GB diskless VM; trust the emulated CPU RNG and
@@ -1348,32 +1413,76 @@ final class Engine {
     // MARK: - QMP
 
     private func connectQMP(path: String) {
-        guard let fd = connectUnixSocket(path: path) else {
-            Stability.journal("qmp connect failed")
-            onOutput?("\n[QMP нет]\n")
-            return
-        }
-        qmpFD = fd
-        // QMP handshake: greeting -> qmp_capabilities -> ack,
-        // only then other commands. Pipelining pending
-        // stop/cont/throttle before the ack could get them
-        // rejected silently (fire-and-forget era). Reader
-        // parses line JSON: ack flips qmpReady and flushes
-        // the queue; events/errors go to the journal so
-        // SHUTDOWN/BLOCK_IO_ERROR/GUEST_PANICKED and failed
-        // cpu-throttle/balloon are visible, not drained.
-        qmpSendNow("{\"execute\":\"qmp_capabilities\",\"id\":\"caps\"}\n",
-                   fd: fd)
+        let gen = claimLinkGeneration()
         let t = Thread { [weak self] in
+            self?.qmpSupervisor(path: path, gen: gen)
+        }
+        t.name = "qmp-supervisor"
+        t.start()
+    }
+
+    /// Reconnect loop: connect -> caps handshake (3 s ack
+    /// deadline) -> read until EOF -> journal, qmpReady=false
+    /// (intent queue takes over again), backoff 0.2->2 s,
+    /// repeat while the guest runs. A caps error or a silent
+    /// handshake reconnects instead of wedging qmpReady=false
+    /// forever; an EOF resets ready so pause/quit queue for
+    /// the next handshake instead of writing into a dead fd.
+    private func qmpSupervisor(path: String, gen: Int) {
+        var delay = 0.2
+        var announced = false
+        while linksAlive(gen) {
+            guard let fd = connectUnixSocket(path: path,
+                                             attempts: 1) else {
+                if !announced {
+                    announced = true
+                    Stability.journal(
+                        "qmp connect failed errno=\(errno), retrying")
+                    onOutput?("\n[QMP нет, переподключаюсь]\n")
+                }
+                Thread.sleep(forTimeInterval: delay)
+                delay = min(delay * 2, 2.0)
+                continue
+            }
+            delay = 0.2
+            announced = false
+            qmpLock.lock()
+            qmpFD = fd
+            qmpReady = false
+            qmpLock.unlock()
+            // Handshake: greeting -> qmp_capabilities -> ack,
+            // only then other commands (pending flush in
+            // handleQMPLine). Pipelining before the ack could
+            // get commands rejected silently.
+            qmpSendNow(
+                "{\"execute\":\"qmp_capabilities\",\"id\":\"caps\"}\n",
+                fd: fd)
+            let capsDeadline = Date().addingTimeInterval(3)
             var buf = [UInt8](repeating: 0, count: 4096)
             var line: [UInt8] = []
-            while true {
+            while linksAlive(gen) || qmpQuitPending() {
+                qmpLock.lock()
+                let ready = qmpReady
+                qmpLock.unlock()
+                if !ready, !qmpQuitPending(),
+                   Date() > capsDeadline {
+                    Stability.journal(
+                        "qmp caps ack timeout, reconnecting")
+                    break
+                }
+                var pfd = pollfd(fd: fd,
+                                 events: Int16(POLLIN),
+                                 revents: 0)
+                let pr = poll(&pfd, 1, 500)
+                if pr == 0 { continue }
+                if pr < 0, errno == EINTR { continue }
+                if pr < 0 { break }
                 let n = read(fd, &buf, buf.count)
                 if n < 0, errno == EINTR { continue }
                 if n <= 0 { break }
                 for byte in buf[0..<n] {
                     if byte == 0x0A {
-                        self?.handleQMPLine(
+                        handleQMPLine(
                             String(decoding: line, as: UTF8.self),
                             fd: fd)
                         line.removeAll(keepingCapacity: true)
@@ -1382,9 +1491,19 @@ final class Engine {
                     }
                 }
             }
+            qmpLock.lock()
+            if qmpFD == fd {
+                qmpFD = -1
+                qmpReady = false
+            }
+            qmpLock.unlock()
+            shutdown(fd, Int32(SHUT_RDWR))
+            if linksAlive(gen) {
+                Stability.journal("qmp link lost, reconnecting")
+                Thread.sleep(forTimeInterval: delay)
+                delay = min(delay * 2, 2.0)
+            }
         }
-        t.name = "qmp-reader"
-        t.start()
     }
 
     private func handleQMPLine(_ line: String, fd: Int32) {
@@ -1399,6 +1518,14 @@ final class Engine {
         if let error = obj["error"] as? [String: Any] {
             Stability.journal(
                 "qmp error \(error["class"] ?? "?"): \(error["desc"] ?? "?")")
+            // A rejected caps handshake never becomes ready;
+            // shutdown wakes the supervisor reader, which
+            // reconnects and re-handshakes instead of leaving
+            // qmpReady=false (and every pause/quit queued)
+            // for the whole session.
+            if (obj["id"] as? String) == "caps" {
+                shutdown(fd, Int32(SHUT_RDWR))
+            }
             return
         }
         if (obj["id"] as? String) == "caps", obj["return"] != nil {
@@ -1474,16 +1601,54 @@ final class Engine {
     // MARK: - Serial socket
 
     private func connectSerial(path: String) {
-        guard let fd = connectUnixSocket(path: path) else {
-            Stability.journal("serial connect failed")
-            onOutput?("\n[Консоли нет]\n")
-            return
+        let gen = claimLinkGeneration()
+        let t = Thread { [weak self] in
+            self?.serialSupervisor(path: path, gen: gen)
         }
-        socketFD = fd
-        startReader(fd: fd)
+        t.name = "serial-supervisor"
+        t.start()
     }
 
-    private func connectUnixSocket(path: String) -> Int32? {
+    /// Same contract as QMP: a failed first connect or a
+    /// mid-session EOF used to kill the console forever —
+    /// no boot milestones, no login, no first setup, and
+    /// send() silently dropping into fd=-1 while callers
+    /// reported success. Reconnect with backoff while the
+    /// guest runs; socketFD=-1 between links so send()
+    /// honestly returns false.
+    private func serialSupervisor(path: String, gen: Int) {
+        var delay = 0.2
+        var announced = false
+        while linksAlive(gen) {
+            guard let fd = connectUnixSocket(path: path,
+                                             attempts: 1) else {
+                if !announced {
+                    announced = true
+                    Stability.journal(
+                        "serial connect failed errno=\(errno), retrying")
+                    onOutput?("\n[Консоли нет, переподключаюсь]\n")
+                }
+                Thread.sleep(forTimeInterval: delay)
+                delay = min(delay * 2, 2.0)
+                continue
+            }
+            delay = 0.2
+            announced = false
+            socketFD = fd
+            runSerialReader(fd: fd)
+            if socketFD == fd { socketFD = -1 }
+            shutdown(fd, Int32(SHUT_RDWR))
+            if linksAlive(gen) {
+                Stability.journal(
+                    "serial link lost, reconnecting")
+                Thread.sleep(forTimeInterval: delay)
+                delay = min(delay * 2, 2.0)
+            }
+        }
+    }
+
+    private func connectUnixSocket(path: String,
+                                   attempts: Int = 50) -> Int32? {
         // sun_path is ~104 bytes: a longer path would silently
         // truncate and connect to the wrong socket (or none).
         guard path.utf8.count < 104 else {
@@ -1491,7 +1656,7 @@ final class Engine {
             return nil
         }
         // QEMU creates the listening sockets during init; retry briefly.
-        for _ in 0..<50 {
+        for _ in 0..<max(1, attempts) {
             let fd = socket(AF_UNIX, SOCK_STREAM, 0)
             guard fd >= 0 else { return nil }
             var addr = sockaddr_un()
@@ -1517,8 +1682,12 @@ final class Engine {
         return nil
     }
 
-    private func startReader(fd: Int32) {
-        let t = Thread { [weak self] in
+    /// Synchronous reader: runs on the serial supervisor
+    /// thread and returns on EOF so the supervisor can
+    /// reconnect. (Was a fire-and-forget thread: EOF was
+    /// final.) Batching/UTF-8 carry below unchanged.
+    private func runSerialReader(fd: Int32) {
+        do {
             var buf = [UInt8](repeating: 0, count: 32768)
             // A multi-byte UTF-8 scalar split across reads used
             // to make String(bytes:) fail and drop the whole
@@ -1560,7 +1729,7 @@ final class Engine {
                 }
                 let cut = pending.count - keep
                 guard cut > 0 else { return }
-                self?.onOutput?(String(
+                onOutput?(String(
                         decoding: pending[0..<cut], as: UTF8.self))
                 pending.removeFirst(cut)
             }
@@ -1588,8 +1757,5 @@ final class Engine {
             }
             emit()
         }
-        t.name = "serial-reader"
-        readThread = t
-        t.start()
     }
 }

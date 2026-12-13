@@ -1152,6 +1152,20 @@ final class VMController: ObservableObject {
                 append("[Движок сам ушёл в \(launched.mode.label): JIT не живой на входе.]\n")
             }
             shuttingDown = false
+            // Wide attempt granted by the planner (2x kernel
+            // without login) is now really running: reset
+            // the counter so the next launches return to
+            // minimal-first instead of wide forever.
+            if !UserDefaults.standard.bool(
+                    forKey: "everProvenBoot"),
+               planned.ladderLevel < 3,
+               UserDefaults.standard.integer(
+                    forKey: "kernelNoLoginCount") >= 2 {
+                UserDefaults.standard.set(
+                    0, forKey: "kernelNoLoginCount")
+                Stability.journal(
+                    "wide attempt started: kernelNoLogin reset")
+            }
             markBootMilestone("engine", "Движок QEMU запущен")
             Stability.journal("guest started mode=\(engineMode.rawValue) profile=\(config.profile.rawValue) gpu=\(plan.config.graphicsMode.rawValue) safe=\(config.safeMode)")
             state = .running
@@ -1720,10 +1734,14 @@ final class VMController: ObservableObject {
             }
             return false
         }
+        let sent = engine.send(line + "\n")
+        guard sent else {
+            append("[Консоль гостя недоступна, команда не отправлена]\n")
+            return false
+        }
         usage.recordCommand()
         noteInput()
         append(line + "\n")
-        engine.send(line + "\n")
         return true
     }
 
@@ -2336,8 +2354,7 @@ final class VMController: ObservableObject {
             }
             return false
         }
-        engine.send("\u{03}")
-        return true
+        return engine.send("\u{03}")
     }
 
     /// INVENTION "rescue button": one tap does the right safety
@@ -2397,7 +2414,10 @@ final class VMController: ObservableObject {
         noteInput()
         append("[передача файла в гость: \(lines.count) строк]\n")
         for line in lines {
-            engine.send(line + "\n")
+            guard engine.send(line + "\n") else {
+                append("[Консоль гостя недоступна, передача прервана]\n")
+                return false
+            }
         }
         return true
     }
@@ -2954,6 +2974,22 @@ final class VMController: ObservableObject {
               bootMilestoneTotal > 0,
               bootMilestones.insert(id).inserted else { return }
         if id == "kernel" {
+            // Kernel reached, login not yet: count it (once
+            // per launch — milestone insert guard above).
+            // Two of these earn one wide-device attempt;
+            // login resets the counter below.
+            // Only minimal launches count: a wide attempt
+            // reaching kernel must not earn the next wide
+            // after a single minimal (cycle stays
+            // 2 minimal -> 1 wide).
+            if !UserDefaults.standard.bool(
+                    forKey: "everProvenBoot"),
+               launchedConfig?.minimalDevices == true {
+                UserDefaults.standard.set(
+                    UserDefaults.standard.integer(
+                        forKey: "kernelNoLoginCount") + 1,
+                    forKey: "kernelNoLoginCount")
+            }
             // Engine+kernel proved: a later process death is
             // not a qemu_init crash (recovery must not arm
             // the ladder), and an already-deep ladder is
@@ -2979,6 +3015,8 @@ final class VMController: ObservableObject {
                                       forKey: "lastLaunchProven")
             UserDefaults.standard.set(true,
                                       forKey: "everProvenBoot")
+            UserDefaults.standard.set(
+                0, forKey: "kernelNoLoginCount")
             jitLostAutoRetried = false
         }
         let done: Int = min(bootMilestones.count, bootMilestoneTotal)

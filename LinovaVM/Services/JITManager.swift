@@ -224,7 +224,8 @@ enum JITManager {
     }()
 
     static var hasTCIEngine: Bool {
-        engineKind == "extract" || tciEngineURL != nil
+        engineKind == "extract" || engineKind == "twin"
+            || tciEngineURL != nil
     }
 
     /// Only the LocalDevVPN tunnel counts: a 10.7.* utun.
@@ -319,7 +320,20 @@ enum JITManager {
         // then host bundle, then fact-of-bundle: a TCI twin on
         // disk + a linked JIT engine means dual even if the
         // stamp file is unreachable in this LC mode.
-        for base in [guestBundleURL, Bundle.main.bundleURL] {
+        var stampBases = [guestBundleURL,
+                          Bundle.main.bundleURL]
+        // Same extra bases the twin search uses: in some
+        // LiveContainer modes the twin is found through
+        // Frameworks/ while the stamp at the bundle root
+        // is not — that asymmetry misclassified a dual
+        // IPA as extract (see fallback below).
+        if let u = Bundle.main.privateFrameworksURL {
+            stampBases.append(u.deletingLastPathComponent())
+        }
+        if let exe = Bundle.main.executableURL {
+            stampBases.append(exe.deletingLastPathComponent())
+        }
+        for base in stampBases {
             let url = base.appendingPathComponent("engine-kind.txt")
             if let text = try? String(contentsOf: url,
                                        encoding: .utf8) {
@@ -330,7 +344,15 @@ enum JITManager {
         }
         // Twin alone proves TCI, not JIT: no stamp = fail
         // closed to TCI-only, never split-wx=on interpreter.
-        if tciEngineURL != nil { return "extract" }
+        // But it must NOT be called "extract": extract means
+        // the LINKED framework is the interpreter, so every
+        // extract shortcut (resolveEngine linked image,
+        // isReadyNow always-true, final-gate bypass) would
+        // run a dual build's linked JIT binary as TCI with
+        // split-wx=off and no debugger. "twin" = stamp lost,
+        // interpreter twin present: TCI through the twin
+        // only, JIT never promised, status says so plainly.
+        if tciEngineURL != nil { return "twin" }
         return "unknown"
     }()
 
@@ -358,7 +380,8 @@ enum JITManager {
     /// login can never clear itself except reinstall.
     static func resetCrashState() {
         let d = UserDefaults.standard
-        for k in ["qemuInitCrashCount", "lastQemuCrashMode",
+        for k in ["qemuInitCrashCount", "kernelNoLoginCount",
+                  "lastQemuCrashMode",
                   "lastQemuCrashAt", "lastQemuCrashSignature",
                   "lastQemuCrashApp", "crashMarkerHistory"] {
             d.removeObject(forKey: k)
@@ -472,6 +495,9 @@ enum JITManager {
     static var statusText: String {
         if engineKind == "extract" {
             return "Только TCI, без JIT."
+        }
+        if engineKind == "twin" {
+            return "Штамп движка не найден: только TCI-близнец, без JIT."
         }
         if !hasJITEngine {
             return "Движок не определён."
