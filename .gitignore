@@ -6,3 +6,5 @@ Payload/
 LinovaVM.xcodeproj/
 sim/
 LinovaVM/Resources/embedded-*
+__pycache__/
+*.pyc

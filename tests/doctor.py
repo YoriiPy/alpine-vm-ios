@@ -195,7 +195,8 @@ def load_texts(root):
         "LinovaVM/Services/ShopiErrorReport.swift",
         "LinovaVM/Models/VMConfig.swift",
         "LinovaVM/Views/SettingsView.swift",
-        "project.yml", "CHANGELOG.md", "scripts/build-engine.sh",
+        "project.yml", "CHANGELOG.md", ".gitignore",
+        "scripts/build-engine.sh",
         "scripts/ci-build-ipa.sh",
         "scripts/fetch-embedded-alpine.sh",
         ".github/workflows/build-ipa.yml",
@@ -852,6 +853,18 @@ def contract_results(texts):
         and "needsConfirmation: true" in la
         and "sample.isFinite" in localai,
         "AI layer has no network calls; destructive confirms; NaN guarded")
+    # Repo hygiene (2026-12-13 divergence): origin carried an
+    # older alternate 1.5.40 tree whose only non-superseded
+    # change was deleting a tracked doctor .pyc. Bytecode must
+    # stay ignored or every doctor run dirties the tree and
+    # re-creates a merge conflict class.
+    gitignore = texts.get(".gitignore", "")
+    add("repo-hygiene",
+        "__pycache__/" in gitignore
+        and "*.pyc" in gitignore
+        and "*.ipa" in gitignore
+        and "LinovaVM/Resources/embedded-*" in gitignore,
+        "bytecode/ipa/embedded trio ignored; doctor runs keep tree clean")
     return out
 
 def mutant_results(texts):
@@ -984,6 +997,9 @@ def mutant_results(texts):
         ("gh recursive sign removed",
          ".github/workflows/build-ipa.yml",
          "Mach-O", "MachX", "ci-packaging-parity"),
+        ("pycache ignore removed",
+         ".gitignore",
+         "__pycache__/", "pycache-gone/", "repo-hygiene"),
     ]
     for name, rel, old, new, contract in mutants:
         mutated = dict(texts)
