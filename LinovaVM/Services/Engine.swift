@@ -93,6 +93,7 @@ final class Engine {
         case noFreePort(String)
         case jitNotLive
         case tciLoadFailed(String)
+        case qemuDataFailed(String)
         var errorDescription: String? {
             switch self {
             case .alreadyRan:
@@ -109,6 +110,8 @@ final class Engine {
                 return "Нет JIT и нет TCI."
             case .tciLoadFailed(let why):
                 return "TCI не загрузился: \(why)."
+            case .qemuDataFailed(let why):
+                return "Данные QEMU: \(why)."
             }
         }
     }
@@ -444,6 +447,14 @@ final class Engine {
             if !guestAudio.start(fifoPath: paths.audioFIFO.path) {
                 config.soundEnabled = false
             }
+        }
+        if config.enableGraphics {
+            // QEMU VNC defaults to keymap en-us and fatals in
+            // qemu_init when its compiled datadir has no
+            // keymaps/en-us (1.5.50 device video, attempt 2).
+            // Materialise our own data dir and pass -L below;
+            // failure is clean/retryable before hasRun.
+            try Self.ensureQemuKeymap(paths: paths)
         }
         launchedMemoryMB = config.memoryMB
         let args = Self.arguments(config: config, paths: paths,
@@ -864,6 +875,163 @@ final class Engine {
         path.replacingOccurrences(of: ",", with: ",,")
     }
 
+
+    static func qemuDataDir(paths: Paths) -> URL {
+        paths.disk.deletingLastPathComponent()
+            .appendingPathComponent("qemu-data", isDirectory: true)
+    }
+
+    /// Self-contained VNC keymap. No include chain: the
+    /// include chain is exactly the missing-datadir class
+    /// that killed 1.5.50. Written atomically every launch
+    /// so a truncated/corrupt copy self-heals.
+    static func ensureQemuKeymap(paths: Paths) throws {
+        let dir = qemuDataDir(paths: paths)
+            .appendingPathComponent("keymaps", isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(
+                at: dir, withIntermediateDirectories: true)
+            try Self.enUSKeymap.write(
+                to: dir.appendingPathComponent("en-us"),
+                atomically: true, encoding: .utf8)
+        } catch {
+            throw EngineError.qemuDataFailed(
+                "keymap en-us не записался: \(error.localizedDescription)")
+        }
+        Stability.journalNow("qemu keymap en-us ready dir=\(dir.path)")
+    }
+
+    static let enUSKeymap = """
+    # LinovaVM self-contained en-us for QEMU VNC keysym input
+    map 0x409
+    Escape 0x01 localstate
+    1 0x02
+    exclam 0x02 shift
+    2 0x03
+    at 0x03 shift
+    3 0x04
+    numbersign 0x04 shift
+    4 0x05
+    dollar 0x05 shift
+    5 0x06
+    percent 0x06 shift
+    6 0x07
+    asciicircum 0x07 shift
+    7 0x08
+    ampersand 0x08 shift
+    8 0x09
+    asterisk 0x09 shift
+    9 0x0a
+    parenleft 0x0a shift
+    0 0x0b
+    parenright 0x0b shift
+    minus 0x0c
+    underscore 0x0c shift
+    equal 0x0d
+    plus 0x0d shift
+    BackSpace 0x0e
+    Tab 0x0f localstate
+    ISO_Left_Tab 0x0f shift
+    q 0x10 addupper
+    w 0x11 addupper
+    e 0x12 addupper
+    r 0x13 addupper
+    t 0x14 addupper
+    y 0x15 addupper
+    u 0x16 addupper
+    i 0x17 addupper
+    o 0x18 addupper
+    p 0x19 addupper
+    bracketleft 0x1a
+    braceleft 0x1a shift
+    bracketright 0x1b
+    braceright 0x1b shift
+    Return 0x1c localstate
+    Control_L 0x1d
+    a 0x1e addupper
+    s 0x1f addupper
+    d 0x20 addupper
+    f 0x21 addupper
+    g 0x22 addupper
+    h 0x23 addupper
+    j 0x24 addupper
+    k 0x25 addupper
+    l 0x26 addupper
+    semicolon 0x27
+    colon 0x27 shift
+    apostrophe 0x28
+    quotedbl 0x28 shift
+    grave 0x29
+    asciitilde 0x29 shift
+    Shift_L 0x2a
+    backslash 0x2b
+    bar 0x2b shift
+    z 0x2c addupper
+    x 0x2d addupper
+    c 0x2e addupper
+    v 0x2f addupper
+    b 0x30 addupper
+    n 0x31 addupper
+    m 0x32 addupper
+    comma 0x33
+    less 0x33 shift
+    period 0x34
+    greater 0x34 shift
+    slash 0x35
+    question 0x35 shift
+    Shift_R 0x36
+    KP_Multiply 0x37
+    Alt_L 0x38
+    space 0x39 localstate
+    Caps_Lock 0x3a
+    F1 0x3b localstate
+    F2 0x3c localstate
+    F3 0x3d localstate
+    F4 0x3e localstate
+    F5 0x3f localstate
+    F6 0x40 localstate
+    F7 0x41 localstate
+    F8 0x42 localstate
+    F9 0x43 localstate
+    F10 0x44 localstate
+    Num_Lock 0x45
+    Scroll_Lock 0x46
+    KP_Home 0x47
+    KP_Up 0x48
+    KP_Prior 0x49
+    KP_Subtract 0x4a
+    KP_Left 0x4b
+    KP_Begin 0x4c
+    KP_Right 0x4d
+    KP_Add 0x4e
+    KP_End 0x4f
+    KP_Down 0x50
+    KP_Next 0x51
+    KP_Insert 0x52
+    KP_Delete 0x53
+    F11 0x57 localstate
+    F12 0x58 localstate
+    Control_R 0x9d
+    KP_Divide 0xb5
+    Print 0xb7 localstate
+    Sys_Req 0xb7 localstate
+    Alt_R 0xb8
+    Home 0xc7 localstate
+    Up 0xc8 localstate
+    Prior 0xc9 localstate
+    Left 0xcb localstate
+    Right 0xcd localstate
+    End 0xcf localstate
+    Down 0xd0 localstate
+    Next 0xd1 localstate
+    Insert 0xd2 localstate
+    Delete 0xd3 localstate
+    Super_L 0xdb
+    Super_R 0xdc
+    Menu 0xdd
+    KP_Enter 0x9c localstate
+    """
+
     static func arguments(config rawConfig: VMConfig, paths: Paths,
                           mode: EngineMode = .jit) -> [String] {
         var config = rawConfig
@@ -1081,7 +1249,13 @@ final class Engine {
                       "-device", "usb-kbd",
                       "-device", "usb-tablet"]
             }
-            a += ["-display", "vnc=127.0.0.1:\(config.vncPort - 5900),lossy=off,non-adaptive=on"]
+            // -L points QEMU's data search at our keymaps/
+            // en-us (see ensureQemuKeymap); without it VNC
+            // fatals on the missing compiled-in datadir.
+            // No -k: default en-us is what our keysym client
+            // sends, and -L makes that file exist.
+            a += ["-L", qemuDataDir(paths: paths).path,
+                  "-display", "vnc=127.0.0.1:\(config.vncPort - 5900),lossy=off,non-adaptive=on"]
         } else {
             a += ["-display", "none"]
         }

@@ -1037,11 +1037,32 @@ def contract_results(texts):
         and "*.ipa" in gitignore
         and "LinovaVM/Resources/embedded-*" in gitignore,
         "bytecode/ipa/embedded trio ignored; doctor runs keep tree clean")
+    # 1.5.51 device video: VNC fatal could not read keymap
+    # en-us. No -k in argv; QEMU default needs datadir file
+    # the IPA never shipped. Own qemu-data/keymaps/en-us
+    # materialised pre-qemu_init + -L, self-contained (no
+    # include common chain), clean error before hasRun.
+    add("vnc-keymap-en-us",
+        "ensureQemuKeymap" in eng
+        and "qemu-data" in eng
+        and '"keymaps"' in eng
+        and '"en-us"' in eng
+        and "enUSKeymap" in eng
+        and "include common" not in eng
+        and '"-L", qemuDataDir(paths: paths).path' in eng
+        and '"-k"' not in eng
+        and "qemuDataFailed" in eng
+        and "romfile=" in eng,
+        "VNC keymap en-us materialised + -L, no include chain, no -k, romfile empty")
     return out
 
 def mutant_results(texts):
     """Historical crash mutants must break a contract."""
     mutants = [
+        ("vnc keymap -L removed", "LinovaVM/Services/Engine.swift",
+         '"-L", qemuDataDir(paths: paths).path',
+         '"-L", "/nonexistent"',
+         "vnc-keymap-en-us"),
         ("split-wx removed", "LinovaVM/Services/Engine.swift",
          "split-wx=off", "split-wx=on", "accel-tci"),
         ("RTLD_LAZY", "LinovaVM/Services/Engine.swift",
