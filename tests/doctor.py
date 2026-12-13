@@ -272,7 +272,7 @@ def contract_results(texts):
         and re.search(r"min\(max\(config\.effectiveTBSizeMB, 8\), 32\)", accel),
         "TCI: thread by cores, tb<=32, split-wx=off, stderr capture, balloon/QGA after proven boot")
     add("accel-jit-txm", "thread=single" in accel
-        and "level >= 2 ? 8" in accel,
+        and "level >= 3 ? 8" in accel,
         "JIT TXM: thread=single, ladder tb cap")
 
     # 3 launch order: decider verdict (breaker inside) ->
@@ -668,6 +668,23 @@ def contract_results(texts):
         and "return vm.commandDoorRefusal" in guest
         and assistant.count("vm.commandDoorRefusal") >= 4,
         "commands refuse while paused/shutting down, never queue in chardev")
+    launch = strip_comments(texts.get(
+        "LinovaVM/Services/LaunchDecider.swift", ""))
+    doctor_src = strip_comments(texts.get(
+        "LinovaVM/Services/CrashDoctor.swift", ""))
+    add("jit-retry-minimal-first-boot",
+        "jitRetryMinimal" in launch
+        and 'mode == .jit' in launch
+        and "qemuInitCrashCount >= 1" in launch
+        and '"everProvenBoot"' in launch
+        and "ladderLevel = max(ladderLevel, 3)" in launch
+        and "plan.config.memoryMB = max(" in launch
+        and "level >= 3 ? 8 : (level >= 1 ? 16 : 32)" in eng
+        and "qemuStderrTail" in doctor_src
+        and "data.suffix(4000)" in doctor_src
+        and "QEMU: " in vm
+        and "fatal.prefix(180)" in vm,
+        "JIT retry before proven boot is minimal/cortex; stderr fatal on screen")
     add("compat-memory-observer-once",
         "guard memoryPressureSource == nil" in vm
         and "memoryPaused" in vm,
@@ -1152,6 +1169,16 @@ def mutant_results(texts):
          "guard vm.guestAcceptsCommands else {\n            return vm.commandDoorRefusal\n        }",
          "guard true else {\n            return vm.commandDoorRefusal\n        }",
          "command-doors-pause"),
+        ("jit retry widened again",
+         "LinovaVM/Services/LaunchDecider.swift",
+         "ladderLevel = max(ladderLevel, 3)",
+         "ladderLevel = max(ladderLevel, 1)",
+         "jit-retry-minimal-first-boot"),
+        ("stderr fatal hidden again",
+         "LinovaVM/Services/VMController.swift",
+         "fatal.prefix(180)",
+         "fatal.prefix(0)",
+         "jit-retry-minimal-first-boot"),
         ("ghost discard unguarded again",
          "LinovaVM/Services/VMController.swift",
          "func ghostDiscard() {\n        guard !diskBusy else { return }",

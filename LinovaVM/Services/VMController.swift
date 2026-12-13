@@ -477,11 +477,27 @@ final class VMController: ObservableObject {
                     forKey: "qemuInitCrashCount")
                 UserDefaults.standard.synchronize()
             }
-            let reason = stage.hasPrefix("qemu_init")
+            var reason = stage.hasPrefix("qemu_init")
                 ? JITManager.crashExplanation(stage: stage)
                 : stage.hasPrefix("running")
                 ? "Приложение завершилось после запуска движка."
                 : "Приложение завершилось (\(stage))."
+            // Exact QEMU fatal line on the error screen:
+            // the marker alone (attempt 3, tb8, RAM512)
+            // cannot distinguish argv error_fatal from a
+            // dead legacy.js, and the report button is one
+            // tap the user may not make. One short line,
+            // capped; full tail stays in the report.
+            if stage.hasPrefix("qemu_init"),
+               let tail = CrashDoctor.qemuStderrTail(),
+               let fatal = tail.split(separator: "\n")
+                   .map({ $0.trimmingCharacters(
+                       in: .whitespaces) })
+                   .last(where: { !$0.isEmpty }) {
+                reason += " QEMU: " + String(fatal.prefix(180))
+                Stability.journal(
+                    "qemu stderr fatal: \(fatal)")
+            }
             lastError = reason
             bootStatus = reason
             state = .error

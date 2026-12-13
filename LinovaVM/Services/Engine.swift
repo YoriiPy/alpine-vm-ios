@@ -792,13 +792,13 @@ final class Engine {
         // crash, auto safe mode drops to 16 MB.
         if #available(iOS 26.0, *),
            JITManager.hasJITEngine {
-            // Ladder: 16 MB after the first qemu_init crash,
-            // 8 MB from the second (Stability.crashLadderConfig
+            // Ladder: 16 MB at levels 1-2, 8 MB from level 3
+            // (Stability.crashLadderConfig
             // asks for the same via jitCacheOverrideMB; the cap
             // here is the belt to that braces on the TXM path).
             let level = Stability.crashLadderLevel(
                 crashCount: JITManager.qemuInitCrashCount)
-            let cap = level >= 2 ? 8 : (level == 1 ? 16 : 32)
+            let cap = level >= 3 ? 8 : (level >= 1 ? 16 : 32)
             let tb = min(config.effectiveTBSizeMB, cap)
             return "tcg,thread=single,tb-size=\(tb),split-wx=on"
         }

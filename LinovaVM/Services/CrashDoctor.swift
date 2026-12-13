@@ -331,6 +331,18 @@ enum CrashDoctor {
         return personalGuide(stage: stage)
     }
 
+    /// Tail of QEMU stderr, capped: error_fatal writes the
+    /// exact reason there before dying in qemu_init.
+    static func qemuStderrTail() -> String? {
+        let path = NSHomeDirectory()
+            + "/Documents/qemu-stderr.log"
+        guard let data = try? Data(contentsOf:
+                URL(fileURLWithPath: path)),
+              !data.isEmpty else { return nil }
+        return String(decoding: data.suffix(4000),
+                      as: UTF8.self)
+    }
+
     static func diagnose(stage: String) -> [Hypothesis] {
         // Live diagnosis reads the journal tail + QEMU
         // stderr: error_fatal names the exact device or

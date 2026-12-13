@@ -274,11 +274,33 @@ enum ResourcePlanner {
         // shrinks the next launch whichever engine runs
         // (1.5.18: TCI repeated the identical crash config
         // while the marker claimed ladder=3).
-        let ladderLevel = Stability.crashLadderLevel(
+        var ladderLevel = Stability.crashLadderLevel(
             crashCount: JITManager.qemuInitCrashCount)
+        // Video 1.5.45: JIT attempt 3 died in qemu_init at
+        // ladder 2 (cpu=max, USB/rng present, tb8/RAM512),
+        // while the next launch at ladder 3 (cortex-a72,
+        // minimal devices) passed qemu_init and reached the
+        // VNC wait. Do not spend attempts 2-3 re-proving the
+        // wider device set before the first proven boot:
+        // a JIT retry after one qemu_init crash jumps
+        // straight to the minimal shape, RAM floored at
+        // 512 MB so the guest is not starved below the
+        // working set that reached the kernel in 1.5.40.
+        let jitRetryMinimal = mode == .jit
+            && JITManager.qemuInitCrashCount >= 1
+            && !UserDefaults.standard.bool(
+                forKey: "everProvenBoot")
+        if jitRetryMinimal {
+            ladderLevel = max(ladderLevel, 3)
+        }
         if ladderLevel > 0 {
             plan = Stability.crashLadderConfig(
                 plan.config, level: ladderLevel)
+            if jitRetryMinimal {
+                plan.config.memoryMB = max(
+                    plan.config.memoryMB, 512)
+                notes.append("[JIT-повтор до первого доказанного запуска: минимальные устройства, cortex-a72, tb-size 8 МБ, RAM 512 МБ]")
+            }
             notes.append("[Лестница восстановления после вылета qemu_init: ступень \(ladderLevel)/4, звук выкл]")
         }
         notes.append("[JIT/тепло: \(plan.reason)]")
