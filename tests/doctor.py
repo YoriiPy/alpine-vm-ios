@@ -1118,6 +1118,29 @@ def contract_results(texts):
         and "guard awaitingXFCEFrame, !shuttingDown" in vm
         and "xfce desktop first frame confirmed" in vm,
         "SETUP_DONE heard after login; next real pixels confirm the XFCE frame")
+    # Engine re-applied the raw crash ladder for TCI and
+    # undid the planner's pre-proven contract: at 4+
+    # crashes TCI went headless (level 4, no display/
+    # network, 256 MB) before any proven login — a trap
+    # no retry could escape, VNC connecting to a dead
+    # port; at level 3 the 512 MB floor was cut to 384.
+    add("tci-ladder-cap-pre-proven",
+        "if !everProvenBoot { level = min(level, 3) }" in eng
+        and "if !everProvenBoot, level == 3 {" in eng
+        and "config.memoryMB = max(config.memoryMB, 512)" in eng
+        and 'forKey: "everProvenBoot")' in eng,
+        "TCI ladder caps at 3 + RAM floor 512 before proven boot, level 4 only after")
+    # Queued first setup was dropped when a pause landed
+    # exactly on the login milestone (pending cleared
+    # before runFirstSetup, door refused, no retry), and
+    # in the 2 s window after send("root"). Queue now
+    # survives and every resume door retries it.
+    add("first-setup-pending-pause",
+        "_ = runFirstSetup()" not in vm
+        and "func retryPendingFirstSetup()" in vm
+        and vm.count("retryPendingFirstSetup()") >= 4
+        and vm.count("pendingFirstSetup = true") >= 4,
+        "pending first setup survives pause at login; retried on every resume door")
     return out
 
 def mutant_results(texts):
@@ -1374,6 +1397,21 @@ def mutant_results(texts):
          "guard awaitingXFCEFrame, !shuttingDown else { return }",
          "guard awaitingXFCEFrame else { return }",
          "xfce-setup-frame-listener"),
+        ("tci ladder cap removed again",
+         "LinovaVM/Services/Engine.swift",
+         "if !everProvenBoot { level = min(level, 3) }",
+         "if !everProvenBoot { level = min(level, 4) }",
+         "tci-ladder-cap-pre-proven"),
+        ("tci ram floor removed again",
+         "LinovaVM/Services/Engine.swift",
+         "config.memoryMB = max(config.memoryMB, 512)",
+         "config.memoryMB = min(config.memoryMB, 384)",
+         "tci-ladder-cap-pre-proven"),
+        ("pending setup dropped on pause again",
+         "LinovaVM/Services/VMController.swift",
+         "func retryPendingFirstSetup()",
+         "func retryPendingFirstSetupDisabled()",
+         "first-setup-pending-pause"),
         ("ghost discard unguarded again",
          "LinovaVM/Services/VMController.swift",
          "func ghostDiscard() {\n        guard !diskBusy else { return }",

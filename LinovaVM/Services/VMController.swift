@@ -756,6 +756,7 @@ final class VMController: ObservableObject {
                 bootStatus = "JIT снова включён — гость продолжил работу."
                 append("\n[JIT включён.]\n")
             }
+            retryPendingFirstSetup()
         }
     }
 
@@ -1476,6 +1477,7 @@ final class VMController: ObservableObject {
             engine.balloon(targetMB: mb)
         }
         append("\n[Продолжаем]\n")
+        retryPendingFirstSetup()
     }
 
     /// Honest restart outcome: QEMU runs once per process,
@@ -1573,7 +1575,22 @@ final class VMController: ObservableObject {
         Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 2_000_000_000)
             guard let self, self.guestAcceptsCommands else {
-                self?.firstSetupRunning = false
+                // Pause landed in the 2 s window after
+                // send("root"): dropping the lines here left
+                // bootStatus claiming setup was running while
+                // nothing was sent. Requeue instead — retry
+                // on resume re-sends root (harmless in a
+                // logged-in shell) and the script. Shutdown/
+                // exit does not requeue: lifecycle teardown
+                // owns that path.
+                if let self, self.state == .running,
+                   !self.shuttingDown {
+                    self.firstSetupRunning = false
+                    self.pendingFirstSetup = true
+                    self.bootStatus =
+                        "Первая установка XFCE ждёт продолжения Linux…"
+                    self.append("\n[Первая установка XFCE: пауза, запущу сама после продолжения.]\n")
+                }
                 return
             }
             self.xfceSetupListening = true
@@ -1582,6 +1599,26 @@ final class VMController: ObservableObject {
             if jit { self.send(SetupScript.warmupLine) }
         }
         return true
+    }
+
+    /// Queued first setup must survive a pause that lands
+    /// exactly on the login milestone: the boot scanner
+    /// cleared pendingFirstSetup before calling
+    /// runFirstSetup(), the command door refused on pause,
+    /// and nothing ever retried — the promised automatic
+    /// install silently never happened. Every resume door
+    /// (manual, stable tunnel, foreground) calls this; it
+    /// no-ops until login is proven and the guest accepts
+    /// commands, and requeues if the door still refuses.
+    private func retryPendingFirstSetup() {
+        guard pendingFirstSetup,
+              bootMilestones.contains("login"),
+              guestAcceptsCommands else { return }
+        pendingFirstSetup = false
+        if !runFirstSetup(), state == .running,
+           !shuttingDown {
+            pendingFirstSetup = true
+        }
     }
 
     /// Serial markers from SetupScript, watched only while
@@ -2164,6 +2201,7 @@ final class VMController: ObservableObject {
                     applyGovernor()
                 }
             }
+            retryPendingFirstSetup()
             // VNC may have died frozen: nudge reconnect now,
             // not at the watchdog's next 5 s tick.
             if state == .running, config.enableGraphics,
@@ -2962,8 +3000,16 @@ final class VMController: ObservableObject {
             markBootMilestone("login",
                 "Alpine готова ко входу, XFCE запускается")
             if pendingFirstSetup {
+                // Do not drop the queue on a pause refusal:
+                // a tunnel death / backgrounding can land
+                // between the guest printing login: and this
+                // chunk being processed. retryPendingFirstSetup
+                // on the resume doors launches it then.
                 pendingFirstSetup = false
-                _ = runFirstSetup()
+                if !runFirstSetup(), state == .running,
+                   !shuttingDown {
+                    pendingFirstSetup = true
+                }
             }
         }
     }

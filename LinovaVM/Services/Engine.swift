@@ -292,11 +292,29 @@ final class Engine {
             // 5/6/7). After any qemu_init crash the ladder
             // applies to TCI exactly as to JIT: sound off,
             // 1 core, shrunk RAM/tb, minimal devices at 3.
-            let level = Stability.crashLadderLevel(
+            // Same pre-proven contract as ResourcePlanner:
+            // before the first proven login the ladder caps
+            // at 3 and RAM floors at 512 MB. Re-applying the
+            // raw level here undid both — at 4+ crashes TCI
+            // went headless (level 4: no display/network,
+            // 256 MB) while the controller still waited for
+            // a VNC frame and connected to a port nobody
+            // listens on; login could never be proven, so
+            // every TCI retry fell into the same trap. At
+            // level 3 the raw re-apply also cut the 512 MB
+            // floor back to 384 MB. Level 4 stays available
+            // only after a proven boot.
+            let everProvenBoot = UserDefaults.standard.bool(
+                forKey: "everProvenBoot")
+            var level = Stability.crashLadderLevel(
                 crashCount: JITManager.qemuInitCrashCount)
+            if !everProvenBoot { level = min(level, 3) }
             if level > 0 {
                 config = Stability.crashLadderConfig(
                     config, level: level).config
+                if !everProvenBoot, level == 3 {
+                    config.memoryMB = max(config.memoryMB, 512)
+                }
                 Stability.journalNow(
                     "tci crash ladder level \(level): sound off, shrunk plan")
             } else {
