@@ -212,8 +212,8 @@ struct FunProgressBar: View {
 }
 
 /// Simple-mode action tile: icon over a plain word, tinted
-/// glass, one tap. The main screen shows four of these and
-/// nothing technical; everything else lives under the hood.
+/// glass, one tap. The main screen lays these in a wrapping
+/// grid; everything technical lives under the hood.
 struct ActionTile: View {
     let title: String
     let icon: String
@@ -234,7 +234,7 @@ struct ActionTile: View {
                     .foregroundStyle(.primary)
                     .lineLimit(1)
             }
-            .frame(maxWidth: .infinity)
+            .frame(maxWidth: .infinity, minHeight: 44)
             .padding(.vertical, 10)
             .liquidGlassTinted(color, cornerRadius: 18)
             .neonBorder(cornerRadius: 18, active: false)

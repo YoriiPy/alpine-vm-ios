@@ -229,11 +229,17 @@ struct DisplayView: View {
                 if vnc.connected {
                     PhoneGestures(
                         onPinch: { scale, _, state in
+                            // Why: a broken pinch can deliver NaN/inf.
+                            // min/max do not sanitize NaN, and Int(NaN)
+                            // in guestPoint traps the process.
+                            guard scale.isFinite, scale > 0 else { return }
                             if state == .began {
-                                zoom.baseScale = zoom.scale
+                                zoom.baseScale = zoom.scale.isFinite ? zoom.scale : 1
                                 zoom.baseOffset = zoom.offset
                             }
-                            zoom.scale = min(max(zoom.baseScale * scale, 1), 3.5)
+                            let next = zoom.baseScale * scale
+                            guard next.isFinite else { return }
+                            zoom.scale = min(max(next, 1), 3.5)
                             if zoom.scale <= 1.01 { zoom.offset = .zero }
                         },
                         onTwoFingerPan: { translation, location, state in
@@ -887,6 +893,15 @@ struct DisplayView: View {
         }
     }
 
+    /// Saturating conversion: Int(NaN) and Int(1e20) both trap.
+    private func finiteGuest(_ value: CGFloat, limit: Int) -> Int {
+        guard value.isFinite else { return 0 }
+        let cap = max(limit, 0)
+        if value <= 0 { return 0 }
+        if value >= CGFloat(cap) { return cap }
+        return Int(value)
+    }
+
     /// Maps a touch point to guest pixels. Aspect-fit normally;
     /// aspect-fill in fullscreen (matching MetalDisplayView), so
     /// touches land where the cropped/filled image actually is.
@@ -897,18 +912,20 @@ struct DisplayView: View {
         let gw = CGFloat(max(vnc.guestWidth, 1)), gh = CGFloat(max(vnc.guestHeight, 1))
         let scale = fullscreen ? max(size.width / gw, size.height / gh)
                                : min(size.width / gw, size.height / gh)
+        guard scale.isFinite, scale > 0 else { return (0, 0) }
         let drawnW = gw * scale, drawnH = gh * scale
         let originX = (size.width - drawnW) / 2
         let originY = (size.height - drawnH) / 2
         // Undo pinch zoom (scaleEffect about centre + offset)
         // so taps land on the pixel actually under the finger.
+        // zoom.scale is clamped, but a stale NaN must not reach Int().
+        let z = (zoom.scale.isFinite && zoom.scale > 0) ? zoom.scale : 1
         let cx = size.width / 2, cy = size.height / 2
-        let ux = cx + (point.x - cx - zoom.offset.width) / zoom.scale
-        let uy = cy + (point.y - cy - zoom.offset.height) / zoom.scale
-        let x = Int((ux - originX) / scale)
-        let y = Int((uy - originY) / scale)
-        return (min(max(x, 0), max(vnc.guestWidth - 1, 0)),
-                min(max(y, 0), max(vnc.guestHeight - 1, 0)))
+        let ux = cx + (point.x - cx - zoom.offset.width) / z
+        let uy = cy + (point.y - cy - zoom.offset.height) / z
+        let x = finiteGuest((ux - originX) / scale, limit: max(vnc.guestWidth - 1, 0))
+        let y = finiteGuest((uy - originY) / scale, limit: max(vnc.guestHeight - 1, 0))
+        return (x, y)
     }
 }
 
@@ -923,8 +940,8 @@ private struct KeyButton: Identifiable {
         .init(label: "Ctrl+C", keysym: 0x03),
         .init(label: "←", keysym: 0xff51),
         .init(label: "↑", keysym: 0xff52),
-        .init(label: "↓", keysym: 0xff54),
         .init(label: "→", keysym: 0xff53),
+        .init(label: "↓", keysym: 0xff54),
         .init(label: "Home", keysym: 0xff50),
         .init(label: "End", keysym: 0xff57),
         .init(label: "PgUp", keysym: 0xff55),

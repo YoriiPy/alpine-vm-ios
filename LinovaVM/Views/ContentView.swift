@@ -133,8 +133,8 @@ VStack(spacing: 0) {
     }
 
     // MARK: - Simple screen (default): plain words, one
-    // main button, four tiles. No JIT/TCI/CPU/RAM, no
-    // terminal, no shell commands — all under the hood.
+    // main button, a wrapping tile grid. No JIT/TCI/CPU/RAM,
+    // no terminal, no shell commands — all under the hood.
 
     /// Error status with the human reason, not a bare
     /// "Ошибка": first line of lastError, capped with an
@@ -176,7 +176,49 @@ VStack(spacing: 0) {
     private var fastMode: Bool {
         vm.engineMode == .jit || vm.jitLive
     }
+    private var tunnelPill: some View {
+        StatusPill(text: vm.tunnelLive.hasPrefix(LaunchConstants.tunnelPrefix)
+                       ? "VPN"
+                       : (vm.tunnelLive == "other-utun"
+                          ? "Чужой VPN" : "Нет VPN"),
+                   color: vm.tunnelLive.hasPrefix(LaunchConstants.tunnelPrefix)
+                       ? .green
+                       : (vm.tunnelLive == "other-utun"
+                          ? .orange : .red))
+    }
+
+    @ViewBuilder private var speedPill: some View {
+        if vm.state == .running || vm.state == .waitingJIT
+            || vm.state == .booting {
+            StatusPill(text: fastMode ? "Быстро" : "Медленно",
+                       color: fastMode ? .green : .orange)
+        }
+    }
+
     private var simpleStatusBar: some View {
+        // ViewThatFits: on a 320 pt phone the status line plus
+        // two fixed-size pills used to clip. Wide phones keep
+        // one row; narrow ones drop the pills under the text.
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 10) {
+                simpleStatusCluster
+                Spacer(minLength: 4)
+                tunnelPill
+                speedPill
+            }
+            VStack(alignment: .leading, spacing: 8) {
+                simpleStatusCluster
+                HStack(spacing: 8) {
+                    tunnelPill
+                    speedPill
+                }
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+    }
+
+    private var simpleStatusCluster: some View {
         HStack(spacing: 10) {
             // Pulse only while something is in flight: a
             // repeat-forever animation during the whole
@@ -193,26 +235,7 @@ VStack(spacing: 0) {
                 .layoutPriority(1)
                 .truncationMode(.tail)
                 .contentTransition(.numericText())
-            Spacer(minLength: 4)
-            // Pill already draws a coloured dot: no emoji
-            // in text (double dot), short labels that never
-            // truncate to «Local…» / «Быс…» (fixed.zip).
-            StatusPill(text: vm.tunnelLive.hasPrefix(LaunchConstants.tunnelPrefix)
-                           ? "VPN"
-                           : (vm.tunnelLive == "other-utun"
-                              ? "Чужой VPN" : "Нет VPN"),
-                       color: vm.tunnelLive.hasPrefix(LaunchConstants.tunnelPrefix)
-                           ? .green
-                           : (vm.tunnelLive == "other-utun"
-                              ? .orange : .red))
-            if vm.state == .running || vm.state == .waitingJIT
-                || vm.state == .booting {
-                StatusPill(text: fastMode ? "Быстро" : "Медленно",
-                           color: fastMode ? .green : .orange)
-            }
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
     }
 
     @ViewBuilder private var simplePrimaryButton: some View {
@@ -254,9 +277,15 @@ VStack(spacing: 0) {
     private var simpleBottomBar: some View {
         VStack(spacing: 12) {
             simplePrimaryButton
-            HStack(spacing: 8) {
-                // Straight into the guest filesystem: browse
-                // Linux folders, drop iPhone files into them.
+            // Five tiles in one HStack clipped labels on
+            // 320–390 pt phones (the fifth, ИИ, was added
+            // after the "four tiles" layout). Three columns
+            // wrap to two rows; each cell stays tappable.
+            LazyVGrid(columns: [
+                GridItem(.flexible(), spacing: 8),
+                GridItem(.flexible(), spacing: 8),
+                GridItem(.flexible(), spacing: 8),
+            ], spacing: 8) {
                 ActionTile(title: "Linux",
                            icon: "folder.fill",
                            color: .green) { showGuestFiles = true }
@@ -293,13 +322,18 @@ VStack(spacing: 0) {
         .tint(.green)
         .fontWeight(.semibold)
         .disabled(vm.state == .running || vm.state == .booting || vm.state == .downloading)
-        if vm.state == .waitingJIT {
+    }
+    if vm.state == .waitingJIT {
+        // Own item: two buttons inside one ToolbarItem stacked
+        // or clipped on a phone toolbar.
+        ToolbarItem(placement: .topBarLeading) {
             Button {
                 Task { await vm.startWithoutJIT() }
             } label: {
-                Label("Без JIT (медленно)", systemImage: "tortoise.fill")
+                Label("Без JIT", systemImage: "tortoise.fill")
             }
             .tint(.orange)
+            .accessibilityLabel("Без JIT, медленно")
         }
     }
     ToolbarItem(placement: .topBarTrailing) {
