@@ -1077,6 +1077,22 @@ def contract_results(texts):
         and "pendingFirstSetup || firstSetupRunning" in vm
         and 'tail.contains("SETUP_DONE")' in vm,
         "setup markers echo-proof + watched only in flight + double-run refused")
+    # VNC input into a QMP-paused guest is queued by QEMU and
+    # replayed on resume (taps/password/gamepad over a frozen
+    # screen); the serial command doors refused, input did not.
+    # Gate in VNCClient, synced from every pause owner via
+    # didSet; closing releases held keys/buttons first.
+    vnc = texts.get("LinovaVM/Services/VNCClient.swift", "")
+    add("vnc-input-gate-pause",
+        "func setInputGate(open: Bool)" in vnc
+        and vnc.count("guard inputGateOpen else") >= 2
+        and "heldKeys.insert(keysym)" in vnc
+        and "releases = Array(heldKeys)" in vnc
+        and "releasePointer = heldPointerButtons != 0" in vnc
+        and vnc.count("let gateOpen = self.inputGateOpen") >= 2
+        and "vnc.setInputGate(open: guestAcceptsCommands)" in vm
+        and vm.count("didSet { syncInputGate() }") >= 6,
+        "vnc input refused while paused/shutting down, held input released on gate close")
     return out
 
 def mutant_results(texts):
@@ -1298,6 +1314,16 @@ def mutant_results(texts):
          "guard firstSetupRunning else { return }",
          "guard true else { return }",
          "first-setup-markers"),
+        ("vnc input gate check removed",
+         "LinovaVM/Services/VNCClient.swift",
+         "guard inputGateOpen else { inputLock.unlock(); return }\n        if down { heldKeys.insert(keysym) }",
+         "if down { heldKeys.insert(keysym) }",
+         "vnc-input-gate-pause"),
+        ("vnc gate sync didSet removed",
+         "LinovaVM/Services/VMController.swift",
+         "private var manualPaused = false {\n        didSet { syncInputGate() }\n    }",
+         "private var manualPaused = false",
+         "vnc-input-gate-pause"),
         ("ghost discard unguarded again",
          "LinovaVM/Services/VMController.swift",
          "func ghostDiscard() {\n        guard !diskBusy else { return }",

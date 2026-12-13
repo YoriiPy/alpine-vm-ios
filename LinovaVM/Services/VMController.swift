@@ -7,7 +7,9 @@ import Darwin
 final class VMController: ObservableObject {
     /// Shared instance so App Intents / Shortcuts drive the same VM.
     static let shared = VMController()
-    @Published var state: VMState = .stopped
+    @Published var state: VMState = .stopped {
+        didSet { syncInputGate() }
+    }
     /// Console text lives in its own store so serial output does
     /// not redraw the whole screen (display, status bar) — only
     /// the terminal view observes it.
@@ -119,10 +121,14 @@ final class VMController: ObservableObject {
     /// debugger and kill the process, so the guest waits
     /// paused instead. Resumed automatically when the tunnel
     /// and debugger are back.
-    @Published var jitPausedForTunnel = false
+    @Published var jitPausedForTunnel = false {
+        didSet { syncInputGate() }
+    }
     private var jitMonitorTimer: Timer?
     private var jitMonitorTick = 0
-    private var manualPaused = false
+    private var manualPaused = false {
+        didSet { syncInputGate() }
+    }
     @Published var bootStartedAt: Date?
     @Published var config = VMConfig() {
         didSet {
@@ -202,12 +208,16 @@ final class VMController: ObservableObject {
     private var ghostBackupReady = false
     private var startInProgress = false
     private var engineFailed = false
-    private var autoPaused = false
+    private var autoPaused = false {
+        didSet { syncInputGate() }
+    }
     /// Memory-pressure pause is its own reason: sharing
     /// autoPaused with background deadlocked resume
     /// (foreground critical pause had no path to clear,
     /// and poisoned the next background pause).
-    private var memoryPaused = false
+    private var memoryPaused = false {
+        didSet { syncInputGate() }
+    }
     /// Pause owners stack: manual / background-auto /
     /// memory-pressure / JIT-tunnel each hold the guest
     /// independently, and the engine resumes only when no
@@ -240,6 +250,13 @@ final class VMController: ObservableObject {
             && !manualPaused && !autoPaused
             && !memoryPaused && !jitPausedForTunnel
     }
+    /// VNC input follows the same door as serial commands:
+    /// every pause-owner/state/shutdown change re-syncs the
+    /// gate via didSet, so no door can forget. Closing it
+    /// releases held keys/buttons inside VNCClient.
+    private func syncInputGate() {
+        vnc.setInputGate(open: guestAcceptsCommands)
+    }
     var commandDoorRefusal: String {
         if shuttingDown {
             return "Linux выключается — команда не отправлена."
@@ -254,7 +271,9 @@ final class VMController: ObservableObject {
     /// until exit/error, or the guest is paused mid-
     /// poweroff and graceful stop degrades to the 15 s
     /// unclean force-quit. Reset on exit/error/start.
-    private var shuttingDown = false
+    private var shuttingDown = false {
+        didSet { syncInputGate() }
+    }
     private var lastInputAt = Date()
     private var idleTimer: Timer?
     // BOOST dynamic resolution state (Games profile only).

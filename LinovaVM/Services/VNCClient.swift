@@ -144,6 +144,52 @@ final class VNCClient: ObservableObject {
     /// is a droppable move (buttons unchanged) or a click that
     /// must fall back to a direct send.
     private var lastPointerButtons: UInt8 = 0
+    /// Input gate (VMController.guestAcceptsCommands): while the
+    /// guest is QMP-paused (manual/background/memory/tunnel) or
+    /// shutting down, QEMU does not drop VNC input — it queues
+    /// it in the input devices and replays it on resume, out of
+    /// context (taps typed over a frozen screen, a password
+    /// entered during a dead tunnel, gamepad holds). The serial
+    /// command doors already refuse; input now does too.
+    /// Closing the gate first releases every held key/button, so
+    /// a press that began before the pause cannot stick in the
+    /// guest when its physical release lands during the pause.
+    /// inputLock makes check-and-push atomic vs gate closing:
+    /// no down can slip in after the releases were collected.
+    private let inputLock = NSLock()
+    private var inputGateOpen = false
+    private var heldKeys: Set<UInt32> = []
+    private var heldPointerButtons: UInt8 = 0
+    private var lastPointerPos = (x: 0, y: 0)
+
+    func setInputGate(open: Bool) {
+        inputLock.lock()
+        let wasOpen = inputGateOpen
+        inputGateOpen = open
+        var releases: [UInt32] = []
+        var releasePointer = false
+        var pos = lastPointerPos
+        if wasOpen && !open {
+            releases = Array(heldKeys)
+            releasePointer = heldPointerButtons != 0
+            pos = lastPointerPos
+            heldKeys.removeAll()
+            heldPointerButtons = 0
+        }
+        inputLock.unlock()
+        // send() hops to sendQueue FIFO: drains scheduled by
+        // pre-pause pushes run first, releases land after them.
+        for keysym in releases {
+            var msg = [UInt8](repeating: 0, count: 8)
+            _ = msg.withUnsafeMutableBufferPointer {
+                core_key_msg($0.baseAddress, keysym, 0)
+            }
+            send(&msg)
+        }
+        if releasePointer {
+            sendPointerDirect(x: pos.x, y: pos.y, buttons: 0)
+        }
+    }
     /// Drain scratch, touched only on sendQueue (1024 events x
     /// 8-byte key message worst case).
     private var inputDrainBuf = [UInt8](repeating: 0, count: 8192)
@@ -205,6 +251,10 @@ final class VNCClient: ObservableObject {
         let old = fd
         fd = -1
         fdLock.unlock()
+        inputLock.lock()
+        heldKeys.removeAll()
+        heldPointerButtons = 0
+        inputLock.unlock()
         publishLock.lock()
         frameDirty = false
         frameDirtyPresentedPixels = false
@@ -330,8 +380,16 @@ final class VNCClient: ObservableObject {
     // MARK: - Input
 
     func pointer(x: Int, y: Int, buttons: UInt8) {
+        inputLock.lock()
         let droppableMove = buttons == lastPointerButtons
         lastPointerButtons = buttons
+        guard inputGateOpen else { inputLock.unlock(); return }
+        heldPointerButtons = buttons
+        lastPointerPos = (x, y)
+        // Lock held across push/enqueue: a gate close racing
+        // between check and push would collect releases first
+        // and this down would land after its own up — stuck.
+        defer { inputLock.unlock() }
         let ev = CoreInputEvent(type: 1, buttons: buttons,
                                 reserved: 0, x: Int32(x),
                                 y: Int32(y), keysym: 0)
@@ -347,6 +405,11 @@ final class VNCClient: ObservableObject {
     }
 
     func key(_ keysym: UInt32, down: Bool) {
+        inputLock.lock()
+        guard inputGateOpen else { inputLock.unlock(); return }
+        if down { heldKeys.insert(keysym) }
+        else { heldKeys.remove(keysym) }
+        defer { inputLock.unlock() }
         let ev = CoreInputEvent(type: down ? 2 : 3, buttons: 0,
                                 reserved: 0, x: 0, y: 0,
                                 keysym: keysym)
@@ -417,7 +480,10 @@ final class VNCClient: ObservableObject {
     /// froze the UI on a big paste. Construction now runs on
     /// sendQueue, in order with every other send() block.
     func sendClipboard() {
-        guard clipboardEnabled,
+        inputLock.lock()
+        let gateOpen = inputGateOpen
+        inputLock.unlock()
+        guard gateOpen, clipboardEnabled,
               let text = UIPasteboard.general.string else { return }
         fdLock.lock()
         let socketFD = fd
@@ -431,10 +497,15 @@ final class VNCClient: ObservableObject {
                                 UInt8((bytes.count >> 16) & 0xff),
                                 UInt8((bytes.count >> 8) & 0xff),
                                 UInt8(bytes.count & 0xff)] + bytes
+            self.inputLock.lock()
+            let gateOpen = self.inputGateOpen
+            self.inputLock.unlock()
             self.fdLock.lock()
             let stillCurrent = self.fd == socketFD
             self.fdLock.unlock()
-            if stillCurrent { self.send(&msg, to: socketFD) }
+            if gateOpen && stillCurrent {
+                self.send(&msg, to: socketFD)
+            }
         }
     }
 
@@ -445,6 +516,10 @@ final class VNCClient: ObservableObject {
         // 64k closure calls — that work has no business on
         // the caller's (main) thread.
         guard !text.isEmpty else { return }
+        inputLock.lock()
+        let gateOpen = inputGateOpen
+        inputLock.unlock()
+        guard gateOpen else { return }
         fdLock.lock()
         let socketFD = fd
         fdLock.unlock()
@@ -464,10 +539,15 @@ final class VNCClient: ObservableObject {
                 }
             }
             msg.removeLast(msg.count - Int(n))
+            self.inputLock.lock()
+            let gateOpen = self.inputGateOpen
+            self.inputLock.unlock()
             self.fdLock.lock()
             let stillCurrent = self.fd == socketFD
             self.fdLock.unlock()
-            if stillCurrent { self.send(&msg, to: socketFD) }
+            if gateOpen && stillCurrent {
+                self.send(&msg, to: socketFD)
+            }
         }
     }
 
