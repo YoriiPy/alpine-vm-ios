@@ -99,7 +99,12 @@ struct InboxView: View {
             notice = "Файл больше 2 МБ — передай через SCP: scp -P \(vm.config.sshPort) файл root@localhost:/root/Inbox/"
             return
         }
-        vm.sendLines(lines)
+        guard vm.sendLines(lines) else {
+            notice = vm.state == .running
+                ? vm.commandDoorRefusal
+                : "Linux не работает — сначала запусти VM."
+            return
+        }
         notice = "Отправляю «\(item.name)» в ~/Inbox гостя…"
         dismiss()
     }

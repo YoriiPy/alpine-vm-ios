@@ -212,6 +212,31 @@ final class VMController: ObservableObject {
     private var otherPauseOwnersHold: Bool {
         manualPaused || memoryPaused || jitPausedForTunnel
     }
+    /// Command door: serial bytes sent into a QMP-paused
+    /// guest are not lost — the chardev buffers them and
+    /// they execute on resume, minutes later and out of
+    /// context (preset install after the tunnel returns,
+    /// Ctrl+C interrupting whatever runs then, an inbox
+    /// file transfer the UI already called done). During
+    /// shutdown they race the poweroff. Refuse honestly
+    /// instead of queueing a delayed surprise. Internal
+    /// idempotent state commands (thermal ladder, xrandr)
+    /// bypass this on purpose: applying them on wake is
+    /// exactly right.
+    var guestAcceptsCommands: Bool {
+        state == .running && !shuttingDown
+            && !manualPaused && !autoPaused
+            && !memoryPaused && !jitPausedForTunnel
+    }
+    var commandDoorRefusal: String {
+        if shuttingDown {
+            return "Linux выключается — команда не отправлена."
+        }
+        if jitPausedForTunnel {
+            return "Linux на паузе: JIT-туннель мёртв. Команда не отправлена — выполнится сама пауза, когда туннель вернётся, а команду повтори после."
+        }
+        return "Linux на паузе — команда не отправлена. Сначала продолжи VM."
+    }
     /// Shutdown in progress: every pause-adding door
     /// (manual/background/memory/tunnel) must stay shut
     /// until exit/error, or the guest is paused mid-
@@ -1428,8 +1453,14 @@ final class VMController: ObservableObject {
     }
 
     /// One-tap first setup: persistent XFCE desktop (see SetupScript).
-    func runFirstSetup() {
-        guard state == .running else { return }
+    @discardableResult
+    func runFirstSetup() -> Bool {
+        guard guestAcceptsCommands else {
+            if state == .running {
+                append("[\(commandDoorRefusal)]\n")
+            }
+            return false
+        }
         append("\n[Первая установка XFCE.]\n")
         for line in SetupScript.lines {
             send(line)
@@ -1437,24 +1468,39 @@ final class VMController: ObservableObject {
         if engineMode == .jit {
             send(SetupScript.warmupLine)
         }
+        return true
     }
 
     /// 📱 Phone-native XFCE profile on an existing install:
     /// big fonts/DPI/icons, finger panel, one workspace.
     func applyPhoneProfile() {
-        guard state == .running else { return }
+        guard guestAcceptsCommands else {
+            if state == .running {
+                append("[\(commandDoorRefusal)]\n")
+            }
+            return
+        }
         append("\n[Телефонный режим XFCE.]\n")
         for line in SetupScript.phoneProfileLines { send(line) }
     }
 
-    func send(_ line: String) {
+    @discardableResult
+    func send(_ line: String) -> Bool {
         // Terminal input while stopped used to be echoed and
         // counted as a command although nothing reached a guest.
-        guard state == .running else { return }
+        // While paused it queued in the chardev and ran on
+        // resume (see guestAcceptsCommands).
+        guard guestAcceptsCommands else {
+            if state == .running {
+                append("[\(commandDoorRefusal)]\n")
+            }
+            return false
+        }
         usage.recordCommand()
         noteInput()
         append(line + "\n")
         engine.send(line + "\n")
+        return true
     }
 
     // MARK: - COMBO: adaptive governor + idle saver + auto-pause
@@ -1972,8 +2018,14 @@ final class VMController: ObservableObject {
     /// commit the current system state (lbu) and stamp a marker, so
     /// a bad preset can be rolled back to the pre-preset overlay
     /// instead of reinstalling from scratch. One tap, two jobs.
-    func installPreset(_ preset: Preset) {
-        guard state == .running else { return }
+    @discardableResult
+    func installPreset(_ preset: Preset) -> Bool {
+        guard guestAcceptsCommands else {
+            if state == .running {
+                append("[\(commandDoorRefusal)]\n")
+            }
+            return false
+        }
         usage.recordAction()
         append("\n[Контрольная точка перед пресетом «\(preset.rawValue)»…]\n")
         send("LBU_BACKUPDIR=/media/vda1 lbu commit -d 2>/dev/null; echo \"preset-checkpoint $(date +%s) \(preset.rawValue)\" >> /root/.preset-history")
@@ -1982,6 +2034,7 @@ final class VMController: ObservableObject {
             send(preset.warmupCommand)
         }
         send("LBU_BACKUPDIR=/media/vda1 lbu commit -d 2>/dev/null; echo [пресет установлен и сохранён]")
+        return true
     }
 
     // MARK: - COMBO #12: guest app shortcuts x profiles
@@ -2001,6 +2054,10 @@ final class VMController: ObservableObject {
             return
         }
         guard state == .running else { return }
+        guard guestAcceptsCommands else {
+            append("[\(commandDoorRefusal)]\n")
+            return
+        }
         if sc.fpsLimit > 0 {
             config.fpsLimit = sc.fpsLimit
         }
@@ -2044,9 +2101,18 @@ final class VMController: ObservableObject {
         }
     }
 
-    func sendControlC() {
-        guard state == .running else { return }
+    @discardableResult
+    func sendControlC() -> Bool {
+        // Queued Ctrl+C would interrupt whatever runs after
+        // resume, not what the user sees now.
+        guard guestAcceptsCommands else {
+            if state == .running {
+                append("[\(commandDoorRefusal)]\n")
+            }
+            return false
+        }
         engine.send("\u{03}")
+        return true
     }
 
     /// INVENTION "rescue button": one tap does the right safety
@@ -2054,7 +2120,12 @@ final class VMController: ObservableObject {
     /// checkpoint, stopped VM gets an APFS disk snapshot. Classic
     /// apps make the user know which mechanism applies; we don't.
     func rescue() async {
-        if state == .running {
+        if state == .running, !guestAcceptsCommands {
+            // Paused/shutting down: lbu would queue behind
+            // the pause; a disk snapshot under a live (if
+            // paused) guest is not safe either.
+            append("[\(commandDoorRefusal)]\n")
+        } else if state == .running {
             append("\n[Спасение: контрольная точка системы…]\n")
             send("LBU_BACKUPDIR=/media/vda1 lbu commit -d 2>/dev/null; echo [контрольная точка сохранена]")
         } else {
@@ -2089,14 +2160,21 @@ final class VMController: ObservableObject {
 
     /// Send many lines (inbox transfer) without echoing base64
     /// into the terminal log.
-    func sendLines(_ lines: [String]) {
-        guard state == .running else { return }
+    @discardableResult
+    func sendLines(_ lines: [String]) -> Bool {
+        guard guestAcceptsCommands else {
+            if state == .running {
+                append("[\(commandDoorRefusal)]\n")
+            }
+            return false
+        }
         usage.recordAction()
         noteInput()
         append("[передача файла в гость: \(lines.count) строк]\n")
         for line in lines {
             engine.send(line + "\n")
         }
+        return true
     }
 
     // MARK: - STEAL ghost session

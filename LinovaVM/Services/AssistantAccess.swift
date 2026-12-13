@@ -143,14 +143,16 @@ enum AssistantAccess {
             let cmd = guestCommand(from: raw)
             guard vm.state == .running else { return "Linux не работает." }
             guard !cmd.isEmpty else { return "Пустая команда." }
-            vm.send(cmd)
+            guard vm.send(cmd) else { return vm.commandDoorRefusal }
             return "Отправила в гость: \(cmd)\nОтвет смотри в консоли: спроси «консоль»."
         }
         if text.contains("ctrl+c") || text.contains("контрол ц") {
             guard vm.state == .running else {
                 return "Linux не работает."
             }
-            vm.sendControlC()
+            guard vm.sendControlC() else {
+                return vm.commandDoorRefusal
+            }
             return "Ctrl+C отправлен в гость."
         }
         if text.contains("принудительно останови") {
@@ -164,7 +166,9 @@ enum AssistantAccess {
             guard vm.state == .running else {
                 return "Linux не работает."
             }
-            vm.runFirstSetup()
+            guard vm.runFirstSetup() else {
+                return vm.commandDoorRefusal
+            }
             return "Первая установка запущена в госте."
         }
         if text.contains("спасение") {
@@ -284,7 +288,9 @@ enum AssistantAccess {
             guard vm.state == .running else {
                 return "Пресет ставится в работающем Linux. Сначала запусти VM."
             }
-            vm.installPreset(hit.1)
+            guard vm.installPreset(hit.1) else {
+                return vm.commandDoorRefusal
+            }
             return "Устанавливаю пресет «\(hit.1.rawValue)» в госте."
         }
         if text.contains("ярлык") {

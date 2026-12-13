@@ -648,6 +648,26 @@ def contract_results(texts):
         and "forced reconnect" in vm
         and "frameStallStage = 0" in vm,
         "connected-but-frozen VNC: refresh then forced reconnect, first frame only")
+    # Command doors vs pause/shutdown: serial bytes into a
+    # QMP-paused guest queue in the chardev and execute on
+    # resume out of context (preset, Ctrl+C, inbox transfer
+    # already called done); GuestControl.run burned its full
+    # timeout waiting for a paused guest. One predicate,
+    # honest refusal, Bool outcomes the assistant reports.
+    assistant = strip_comments(texts.get(
+        "LinovaVM/Services/AssistantAccess.swift", ""))
+    add("command-doors-pause",
+        "var guestAcceptsCommands" in vm
+        and "state == .running && !shuttingDown" in vm
+        and "!manualPaused && !autoPaused" in vm
+        and "!memoryPaused && !jitPausedForTunnel" in vm
+        and vm.count("guard guestAcceptsCommands else") >= 6
+        and "func send(_ line: String) -> Bool" in vm
+        and "func sendLines(_ lines: [String]) -> Bool" in vm
+        and guest.count("guard vm.guestAcceptsCommands else") >= 2
+        and "return vm.commandDoorRefusal" in guest
+        and assistant.count("vm.commandDoorRefusal") >= 4,
+        "commands refuse while paused/shutting down, never queue in chardev")
     add("compat-memory-observer-once",
         "guard memoryPressureSource == nil" in vm
         and "memoryPaused" in vm,
@@ -1122,6 +1142,16 @@ def mutant_results(texts):
          "linkUp = true",
          "linkUp = false",
          "vnc-frame-stall-ladder"),
+        ("command door ignores pause owners",
+         "LinovaVM/Services/VMController.swift",
+         "!manualPaused && !autoPaused",
+         "true",
+         "command-doors-pause"),
+        ("guest run waits on paused guest",
+         "LinovaVM/Services/GuestControl.swift",
+         "guard vm.guestAcceptsCommands else {\n            return vm.commandDoorRefusal\n        }",
+         "guard true else {\n            return vm.commandDoorRefusal\n        }",
+         "command-doors-pause"),
         ("ghost discard unguarded again",
          "LinovaVM/Services/VMController.swift",
          "func ghostDiscard() {\n        guard !diskBusy else { return }",

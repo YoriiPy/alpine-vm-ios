@@ -350,7 +350,12 @@ struct GuestFilesView: View {
                 continue
             }
             notice = "Перекидываю «\(url.lastPathComponent)» в \(path)…"
-            vm.sendLines(lines)
+            guard vm.sendLines(lines) else {
+                // Paused/shutting down: refused, not queued —
+                // do not burn the 120 s verify wait either.
+                failed.append(url.lastPathComponent)
+                continue
+            }
             // The verify command queues behind the heredoc on
             // the serial line, so its answer proves the file
             // really landed before we claim success.

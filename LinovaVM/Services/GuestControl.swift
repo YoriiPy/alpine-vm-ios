@@ -73,6 +73,13 @@ enum GuestControl {
                     maxLines: Int = 60,
                     pollMs: UInt64 = 400) async -> String {
         guard vm.state == .running else { return "Linux не работает." }
+        // Paused guest: the command would queue in the
+        // chardev and this call would burn its whole
+        // timeout (up to 180 s for apk) waiting for an
+        // answer that can only come after resume.
+        guard vm.guestAcceptsCommands else {
+            return vm.commandDoorRefusal
+        }
         let timeout = timeout.isFinite
             ? min(300, max(1, timeout)) : 20
         let maxLines = min(500, max(1, maxLines))
@@ -84,6 +91,9 @@ enum GuestControl {
             try? await Task.sleep(nanoseconds: 50_000_000)
             guard vm.state == .running else {
                 return "Linux не работает."
+            }
+            guard vm.guestAcceptsCommands else {
+                return vm.commandDoorRefusal
             }
         }
         commandBusy = true
@@ -207,7 +217,9 @@ enum GuestControl {
             guard vm.state == .running else {
                 return "Linux не работает."
             }
-            vm.send("reboot")
+            guard vm.send("reboot") else {
+                return vm.commandDoorRefusal
+            }
             return "Перезагружаю Linux."
         }
         if text.contains("выключи linux")
@@ -215,7 +227,9 @@ enum GuestControl {
             guard vm.state == .running else {
                 return "Linux не работает."
             }
-            vm.send("poweroff")
+            guard vm.send("poweroff") else {
+                return vm.commandDoorRefusal
+            }
             return "Выключаю Linux."
         }
         if text.contains("убей процесс") {
@@ -264,7 +278,9 @@ enum GuestControl {
             }
             let app = shellSafe(word(after: "в госте", in: text))
             guard !app.isEmpty else { return "Что открыть?" }
-            vm.send("runuser -u gasan -- env DISPLAY=:0 XDG_RUNTIME_DIR=/run/user/1000 \(app) >/dev/null 2>&1 &")
+            guard vm.send("runuser -u gasan -- env DISPLAY=:0 XDG_RUNTIME_DIR=/run/user/1000 \(app) >/dev/null 2>&1 &") else {
+                return vm.commandDoorRefusal
+            }
             return "Открываю в госте: \(app)."
         }
         return "Не поняла команду гостю. Спроси «все команды»."
