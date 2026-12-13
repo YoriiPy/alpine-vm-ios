@@ -76,7 +76,7 @@ struct CommandPaletteView: View {
                 vm.runFirstSetup()
             },
             Item(title: "Снапшот диска", hint: "APFS-клон, VM должна быть выключена",
-                 icon: "camera.fill", enabled: vm.state == .stopped) {
+                 icon: "camera.fill", enabled: vm.guestStoppedForDisk) {
                 Task { await vm.makeSnapshot() }
             },
             Item(title: "Вставить из буфера", hint: "iOS clipboard → Linux",

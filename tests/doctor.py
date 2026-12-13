@@ -210,6 +210,7 @@ def load_texts(root):
         "LinovaVM/Services/DeviceGovernor.swift",
         "LinovaVM/Services/LocalAI.swift",
         "LinovaVM/Views/AssistantChatView.swift",
+        "LinovaVM/Views/CommandPaletteView.swift",
         "LinovaVM/Services/VMReadiness.swift",
         "LinovaVM/Services/VNCClient.swift",
         "LinovaVM/Views/Glass.swift",
@@ -606,6 +607,28 @@ def contract_results(texts):
         and "ghostDiscard()" not in ghost_rb
         and "diskBusy = true" in ghost_bk,
         "delete/reset/ghost-discard respect diskBusy, ghost clone claims it, reset disarms ghost offer")
+    # Disk doors vs .error: restore/ghost/UI demanded
+    # .stopped only, so after a crash (state .error, guest
+    # dead) rollback was shut in exactly the state it exists
+    # for, while makeSnapshot/reset already allowed .error.
+    # One predicate: stopped|error AND QEMU thread finished
+    # (onError fires before thread exit on rc != 0 — cloning
+    # or deleting the disk in that window races a dying
+    # thread). All disk doors + snapshot/restore UI use it.
+    restore_snap = func_body(vm, "func restoreSnapshot") or ""
+    palette = strip_comments(texts.get(
+        "LinovaVM/Views/CommandPaletteView.swift", ""))
+    add("disk-doors-error-state",
+        "var guestStoppedForDisk" in vm
+        and "(state == .stopped || state == .error) && !engine.running" in vm
+        and "guard guestStoppedForDisk, !startInProgress, !diskBusy" in restore_snap
+        and "guard guestStoppedForDisk, ghostBackupReady" in ghost_rb
+        and "guard guestStoppedForDisk else" in reset_img
+        and vm.count("guard guestStoppedForDisk") >= 4
+        and settings.count("disabled(!vm.guestStoppedForDisk)") == 2
+        and "enabled: vm.guestStoppedForDisk" in palette
+        and "vm.state != .stopped" not in settings,
+        "restore/ghost/reset/snapshot open from .error once QEMU thread finished, UI agrees")
     add("compat-memory-observer-once",
         "guard memoryPressureSource == nil" in vm
         and "memoryPaused" in vm,
@@ -1060,6 +1083,16 @@ def mutant_results(texts):
          "guard !diskBusy, !startInProgress else {\n            append(\"Дождись окончания работы с диском.",
          "guard true else {\n            append(\"Дождись окончания работы с диском.",
          "disk-door-interlocks"),
+        ("restore shut in error state again",
+         "LinovaVM/Services/VMController.swift",
+         "guard guestStoppedForDisk, !startInProgress, !diskBusy else {\n            append(\"Откат",
+         "guard state == .stopped, !startInProgress, !diskBusy else {\n            append(\"Откат",
+         "disk-doors-error-state"),
+        ("disk doors ignore dying thread",
+         "LinovaVM/Services/VMController.swift",
+         "(state == .stopped || state == .error) && !engine.running",
+         "(state == .stopped || state == .error)",
+         "disk-doors-error-state"),
         ("ghost discard unguarded again",
          "LinovaVM/Services/VMController.swift",
          "func ghostDiscard() {\n        guard !diskBusy else { return }",

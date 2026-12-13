@@ -450,7 +450,7 @@ struct SettingsView: View {
             Button("📸 Сделать снапшот диска") {
                 Task { await vm.makeSnapshot() }
             }
-            .disabled(vm.state != .stopped)
+            .disabled(!vm.guestStoppedForDisk)
             ForEach(sortedSnapshots) { snap in
                 HStack(spacing: 10) {
                     SnapshotPreview(snap: snap)
@@ -477,7 +477,7 @@ struct SettingsView: View {
                     .buttonStyle(.borderless)
                     Button("⏪ Откат") { pendingRestore = snap }
                         .buttonStyle(.borderless)
-                        .disabled(vm.state != .stopped)
+                        .disabled(!vm.guestStoppedForDisk)
                     Button(role: .destructive) {
                         Task { await vm.deleteSnapshot(snap) }
                     } label: {

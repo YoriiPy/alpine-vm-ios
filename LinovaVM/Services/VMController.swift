@@ -60,6 +60,19 @@ final class VMController: ObservableObject {
     /// the assistant must promise an app restart, not a
     /// relaunch it cannot deliver.
     var engineHasRun: Bool { engine.hasRun }
+    /// The guest is dead enough to touch its disk: snapshot,
+    /// restore, ghost rollback, reset. .error counts — after
+    /// a crash/failed start the disk is exactly what the user
+    /// wants to roll back, and makeSnapshot already allowed
+    /// it while restore/UI demanded .stopped only, so the
+    /// recovery door was shut in the state it exists for.
+    /// !engine.running closes the other side: onError fires
+    /// before the QEMU thread finishes (rc != 0 path), and
+    /// cloning/deleting the disk under a still-dying thread
+    /// is the same race in reverse.
+    var guestStoppedForDisk: Bool {
+        (state == .stopped || state == .error) && !engine.running
+    }
     /// Effective config Engine actually launched (after its
     /// downgrade/normalization): dynRes ceiling and
     /// fullscreen pixel budget read this, not the saved
@@ -2084,7 +2097,7 @@ final class VMController: ObservableObject {
     }
 
     func ghostRollback() async {
-        guard state == .stopped, ghostBackupReady,
+        guard guestStoppedForDisk, ghostBackupReady,
               !startInProgress, !diskBusy else { return }
         diskBusy = true
         defer { diskBusy = false }
@@ -2170,10 +2183,11 @@ final class VMController: ObservableObject {
     @discardableResult
     private func makeSnapshotLocked(named: String?, autoBackup: Bool,
                               protecting protectedID: UUID? = nil) async -> Bool {
-        // .error included: after a failed start the disk copy is
-        // still useful, and auto-snapshot before a retry from
-        // .error must not silently no-op.
-        guard state == .stopped || state == .error else {
+        // guestStoppedForDisk: .error included (disk copy after
+        // a failed start is still useful, auto-snapshot before
+        // a retry must not silently no-op), dying QEMU thread
+        // excluded.
+        guard guestStoppedForDisk else {
             append("Снапшот делается только при остановленной VM.\n")
             return false
         }
@@ -2266,7 +2280,7 @@ final class VMController: ObservableObject {
     /// is itself undoable. Classic VM apps restore destructively.
     @discardableResult
     func restoreSnapshot(_ snap: Snapshot) async -> Bool {
-        guard state == .stopped, !startInProgress, !diskBusy else {
+        guard guestStoppedForDisk, !startInProgress, !diskBusy else {
             append("Откат — только при остановленной VM.\n")
             return false
         }
@@ -2541,7 +2555,7 @@ final class VMController: ObservableObject {
             append("Дождись окончания загрузки образа или работы с диском.\n")
             return false
         }
-        guard state == .stopped || state == .error else {
+        guard guestStoppedForDisk else {
             append("Сначала выключи Alpine, потом удаляй образ.\n")
             return false
         }
