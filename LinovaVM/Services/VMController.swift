@@ -28,6 +28,7 @@ final class VMController: ObservableObject {
     @Published var bootProgress: Double = 0
     @Published var bootStageText: String = ""
     private var bootMilestones: Set<String> = []
+    private var pendingFirstSetup = false
     private var bootMilestoneTotal = 7
     private var bootConsoleTail = ""
     @Published var lastError: String = ""
@@ -1279,7 +1280,9 @@ final class VMController: ObservableObject {
                 // requests the whole screen). Only while
                 // waiting for the first frame — a static
                 // desktop legitimately sends nothing.
-                if self.waitingFirstFrame, self.vnc.connected,
+                if (self.waitingFirstFrame
+                    || !self.bootMilestones.contains("login")),
+                   self.vnc.connected,
                    let stall = self.vnc.frameStallSeconds,
                    stall >= spacing,
                    now.timeIntervalSince(
@@ -1484,12 +1487,22 @@ final class VMController: ObservableObject {
             }
             return false
         }
-        append("\n[Первая установка XFCE.]\n")
-        for line in SetupScript.lines {
-            send(line)
+        // Setup lines sent before the login prompt are eaten
+        // by getty as usernames. Queue until login milestone,
+        // then log in as root and send.
+        if !bootMilestones.contains("login") {
+            pendingFirstSetup = true
+            append("\n[Первая установка XFCE: жду вход в Linux, запущу сама.]\n")
+            return true
         }
-        if engineMode == .jit {
-            send(SetupScript.warmupLine)
+        append("\n[Первая установка XFCE.]\n")
+        send("root")
+        let jit = engineMode == .jit
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            guard let self, self.guestAcceptsCommands else { return }
+            for line in SetupScript.lines { self.send(line) }
+            if jit { self.send(SetupScript.warmupLine) }
         }
         return true
     }
@@ -2799,7 +2812,7 @@ final class VMController: ObservableObject {
         bootConsoleTail = String(
             (bootConsoleTail + String(decoding: tailBytes,
                                       as: UTF8.self)).suffix(1024))
-        let tail = bootConsoleTail
+        let tail = bootConsoleTail + text
         if tail.contains("udhcpc:") || tail.contains("OpenRC")
             || tail.contains("Welcome to Alpine")
             || tail.contains("Linux version") {
@@ -2819,6 +2832,10 @@ final class VMController: ObservableObject {
             markBootMilestone("init", "Init/OpenRC запущен")
             markBootMilestone("login",
                 "Alpine готова ко входу, XFCE запускается")
+            if pendingFirstSetup {
+                pendingFirstSetup = false
+                _ = runFirstSetup()
+            }
         }
     }
 

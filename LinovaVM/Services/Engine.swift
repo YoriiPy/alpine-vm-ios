@@ -800,9 +800,10 @@ final class Engine {
             // brk #0x69 region-prepare (legacy.js) never
             // runs — dual-protocol hunk was dead code.
             let tb = min(max(config.effectiveTBSizeMB, 8), 32)
-            let thread = config.effectiveCores > 1
-                ? "multi" : "single"
-            return "tcg,thread=\(thread),tb-size=\(tb),split-wx=off"
+            // Threaded interpreter always multi (UTM SE
+            // shape), even 1 vCPU: single was the 1.4.2
+            // crash config and is unproven on device.
+            return "tcg,thread=multi,tb-size=\(tb),split-wx=off"
         }
         // iOS 26/27 TXM + legacy.js: the code-cache region is
         // prepared through the debugger breakpoint protocol.
@@ -885,7 +886,7 @@ final class Engine {
                         "hid-generic"]
         }
         var bootargsList = [
-            "console=ttyAMA0,115200",
+            "console=tty0 console=ttyAMA0,115200",
             "earlycon=pl011,0x9000000",
             "modules=" + modules.joined(separator: ","),
             "pkgs=alpine-base",

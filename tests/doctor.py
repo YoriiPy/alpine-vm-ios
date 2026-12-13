@@ -641,7 +641,8 @@ def contract_results(texts):
         and "lastUpdateAt = Date()" in vnc_src
         and "linkUp = true" in vnc_src
         and vnc_src.count("linkUp = false") >= 2
-        and "self.waitingFirstFrame, self.vnc.connected" in vm
+        and "self.bootMilestones.contains(\"login\")" in vm
+        and "self.vnc.connected," in vm
         and "let stall = self.vnc.frameStallSeconds" in vm
         and "stall >= spacing," in vm
         and "self.vnc.requestFullRefresh()" in vm

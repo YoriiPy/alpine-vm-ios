@@ -17,6 +17,9 @@ import Foundation
 /// and reinstalls packages from cache.
 enum SetupScript {
     static let lines: [String] = [
+        // Diskless root is tmpfs capped ~50% RAM: XFCE
+        // install ENOSPCs at TCI/ladder RAM without this.
+        "mount -o remount,size=85% / 2>/dev/null; df -h /",
         // Community repo (XFCE lives there) + index.
         "CH=edge; case $(cat /etc/alpine-release) in *_alpha*|*_beta*|*_rc*) ;; *) CH=v$(cut -d. -f1,2 /etc/alpine-release);; esac; grep -q community /etc/apk/repositories || echo https://dl-cdn.alpinelinux.org/alpine/$CH/community >> /etc/apk/repositories",
         "apk update",
@@ -27,7 +30,7 @@ enum SetupScript {
         // Data partition on /dev/vda (FAT) if not present yet.
         "apk add dosfstools e2fsprogs util-linux",
         "lsblk /dev/vda",
-        "if [ ! -b /dev/vda1 ]; then echo -e 'o\\nn\\np\\n1\\n\\n\\nw' | fdisk /dev/vda; mdev -s; mkfs.vfat -n ALPINE /dev/vda1; fi",
+        "if [ ! -b /dev/vda1 ]; then echo -e 'o\\nn\\np\\n1\\n\\n\\nw' | fdisk /dev/vda; mdev -s; fi; blkid /dev/vda1 | grep -qi vfat || mkfs.vfat -n ALPINE /dev/vda1",
         // sync+mdev+retry: simulation showed mount right after
         // mkfs.vfat can fail with Invalid argument until the
         // partition device settles.
@@ -116,7 +119,7 @@ enum SetupScript {
         "grep -q '^ttyAMA0' /etc/inittab || echo 'ttyAMA0::respawn:/bin/login -f root' >> /etc/inittab",
         "mountpoint -q /media/vda1 && LBU_BACKUPDIR=/media/vda1 lbu commit -d || echo 'ОШИБКА: lbu commit пропущен, /media/vda1 не смонтирован'",
         "echo '=== Setup done. Starting LightDM now; after reboot it starts by itself. Login: gasan / alpine ==='",
-        "rc-service zram-init start; rc-service dbus start; rc-service elogind start; rc-service sshd start; rc-service lightdm start",
+        "modprobe evdev 2>/dev/null; rc-service udev start 2>/dev/null; rc-service udev-trigger start 2>/dev/null; rc-service zram-init start; rc-service dbus start; rc-service elogind start; rc-service sshd start; rc-service lightdm start; echo SETUP_DONE",
     ]
 }
 

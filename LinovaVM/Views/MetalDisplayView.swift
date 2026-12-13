@@ -31,6 +31,7 @@ struct MetalDisplayView: UIViewRepresentable {
         view.enableSetNeedsDisplay = true
         view.contentScaleFactor = UIScreen.main.scale
         context.coordinator.view = view
+        view.setNeedsDisplay()
         let coordinator = context.coordinator
         vnc.onFrameReady = { [weak view, weak coordinator] in
             // Coalesce: at high FPS caps a main-queue hop per
@@ -53,6 +54,8 @@ struct MetalDisplayView: UIViewRepresentable {
         context.coordinator.integerScaling = integerScaling
         context.coordinator.fillScreen = fillScreen
         if changed { view.setNeedsDisplay() }
+        // Static first frame may have arrived before mount.
+        view.setNeedsDisplay()
     }
 
     final class Coordinator: NSObject, MTKViewDelegate {
