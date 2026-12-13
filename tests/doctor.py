@@ -1311,7 +1311,8 @@ def contract_results(texts):
     vnc = texts.get("LinovaVM/Services/VNCClient.swift", "")
     add("vnc-input-gate-pause",
         "func setInputGate(open: Bool)" in vnc
-        and vnc.count("guard inputGateOpen else") >= 2
+        and "guard count == 1, inputGateOpen, socketFD >= 0" in vnc
+        and "guard inputGateOpen, socketFD >= 0 else" in vnc
         and "heldKeys.insert(keysym)" in vnc
         and "releases = Array(heldKeys)" in vnc
         and "releasePointer = heldPointerButtons != 0" in vnc
@@ -1319,6 +1320,22 @@ def contract_results(texts):
         and "vnc.setInputGate(open: guestAcceptsCommands)" in vm
         and vm.count("didSet { syncInputGate() }") >= 6,
         "vnc input refused while paused/shutting down, held input released on gate close")
+    # Held state had no owner: producers never re-send a
+    # down, so gate/handshake drops and reconnect (QEMU
+    # lifts keys) lost holds silently, and one producer's
+    # up lifted another's same keysym. Desired refcount +
+    # sent set, replayed on gate-open and handshake; a tap
+    # fully inside pause still replays nothing.
+    add("vnc-held-desired-state",
+        "desiredHeldKeys: [UInt32: Int]" in vnc
+        and "desiredPointerButtons" in vnc
+        and "func replayDesiredInput()" in vnc
+        and vnc.count("replayDesiredInput()") >= 3
+        and "let count = (desiredHeldKeys[keysym] ?? 0) + 1" in vnc
+        and "guard count == 0, heldKeys.contains(keysym)" in vnc
+        and "desiredPointerButtons = buttons" in vnc
+        and "desiredPointerButtons != heldPointerButtons" in vnc,
+        "desired held refcount survives gate/disconnect, replayed on resume/handshake, tap in pause not replayed")
     # First XFCE install used to be fire-and-forget: the boot
     # scanner returns at the login milestone, so SETUP_DONE
     # never had a listener and the desktop frame was not
@@ -1583,9 +1600,24 @@ def mutant_results(texts):
          "first-setup-markers"),
         ("vnc input gate check removed",
          "LinovaVM/Services/VNCClient.swift",
-         "guard inputGateOpen else { inputLock.unlock(); return }\n        if down { heldKeys.insert(keysym) }",
-         "if down { heldKeys.insert(keysym) }",
+         "guard count == 1, inputGateOpen, socketFD >= 0",
+         "guard count == 1, socketFD >= 0",
          "vnc-input-gate-pause"),
+        ("vnc desired refcount removed",
+         "LinovaVM/Services/VNCClient.swift",
+         "let count = (desiredHeldKeys[keysym] ?? 0) + 1",
+         "let count = 1",
+         "vnc-held-desired-state"),
+        ("vnc held replay on handshake removed",
+         "LinovaVM/Services/VNCClient.swift",
+         "        // Fresh session, guest holds nothing (QEMU lifted\n        // keys at disconnect): re-press desired holds.\n        replayDesiredInput()",
+         "        // Fresh session",
+         "vnc-held-desired-state"),
+        ("vnc pointer desired removed",
+         "LinovaVM/Services/VNCClient.swift",
+         "desiredPointerButtons = buttons",
+         "desiredPointerButtons = 0",
+         "vnc-held-desired-state"),
         ("vnc gate sync didSet removed",
          "LinovaVM/Services/VMController.swift",
          "private var manualPaused = false {\n        didSet { syncInputGate() }\n    }",

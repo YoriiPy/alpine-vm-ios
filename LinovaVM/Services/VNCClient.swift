@@ -174,9 +174,71 @@ final class VNCClient: ObservableObject {
     /// no down can slip in after the releases were collected.
     private let inputLock = NSLock()
     private var inputGateOpen = false
+    /// Desired vs sent held state. Producers (pad skin,
+    /// gamepad, key row) count their own holds and never
+    /// re-send a down, so a down dropped by the gate, a
+    /// handshake in flight or a reconnect (QEMU lifts every
+    /// key on VNC disconnect) used to lose the hold for
+    /// good: the UI said held, the guest disagreed, and
+    /// repeating the same state healed nothing. Desired is
+    /// refcounted per keysym (two producers, one keysym:
+    /// the first up must not lift the second's hold) and
+    /// recorded regardless of gate/fd; heldKeys/
+    /// heldPointerButtons are only what this session has
+    /// actually sent. Gate-open and handshake replay the
+    /// difference. A tap fully inside a pause (down+up)
+    /// nets to zero and replays nothing, as before.
+    private var desiredHeldKeys: [UInt32: Int] = [:]
+    private var desiredPointerButtons: UInt8 = 0
     private var heldKeys: Set<UInt32> = []
     private var heldPointerButtons: UInt8 = 0
     private var lastPointerPos = (x: 0, y: 0)
+
+    private func currentFD() -> Int32 {
+        fdLock.lock()
+        defer { fdLock.unlock() }
+        return fd
+    }
+
+    private func sendKeyMsg(_ keysym: UInt32, down: Bool) {
+        var msg = [UInt8](repeating: 0, count: 8)
+        _ = msg.withUnsafeMutableBufferPointer {
+            core_key_msg($0.baseAddress, keysym, down ? 1 : 0)
+        }
+        send(&msg)
+    }
+
+    /// Re-assert desired held state the guest does not have
+    /// yet (gate reopened, fresh handshake). Idempotent:
+    /// sent state is marked under inputLock before sending,
+    /// and send() FIFO keeps releases queued earlier ahead
+    /// of these downs.
+    private func replayDesiredInput() {
+        let socketFD = currentFD()
+        inputLock.lock()
+        guard inputGateOpen, socketFD >= 0 else {
+            inputLock.unlock(); return
+        }
+        var downs: [UInt32] = []
+        for (keysym, count) in desiredHeldKeys
+        where count > 0 && !heldKeys.contains(keysym) {
+            heldKeys.insert(keysym)
+            downs.append(keysym)
+        }
+        var pointerReplay: (x: Int, y: Int, buttons: UInt8)?
+        if desiredPointerButtons != heldPointerButtons {
+            heldPointerButtons = desiredPointerButtons
+            lastPointerButtons = desiredPointerButtons
+            pointerReplay = (lastPointerPos.x, lastPointerPos.y,
+                             desiredPointerButtons)
+        }
+        inputLock.unlock()
+        for keysym in downs { sendKeyMsg(keysym, down: true) }
+        if let replay = pointerReplay {
+            sendPointerDirect(x: replay.x, y: replay.y,
+                              buttons: replay.buttons)
+        }
+    }
 
     func setInputGate(open: Bool) {
         inputLock.lock()
@@ -191,20 +253,19 @@ final class VNCClient: ObservableObject {
             pos = lastPointerPos
             heldKeys.removeAll()
             heldPointerButtons = 0
+            lastPointerButtons = 0
         }
         inputLock.unlock()
         // send() hops to sendQueue FIFO: drains scheduled by
         // pre-pause pushes run first, releases land after them.
-        for keysym in releases {
-            var msg = [UInt8](repeating: 0, count: 8)
-            _ = msg.withUnsafeMutableBufferPointer {
-                core_key_msg($0.baseAddress, keysym, 0)
-            }
-            send(&msg)
-        }
+        // Desired state survives the close: a hold still held
+        // at resume is re-pressed by replayDesiredInput, a
+        // release during the pause zeroes it first.
+        for keysym in releases { sendKeyMsg(keysym, down: false) }
         if releasePointer {
             sendPointerDirect(x: pos.x, y: pos.y, buttons: 0)
         }
+        if open { replayDesiredInput() }
     }
     /// Drain scratch, touched only on sendQueue (1024 events x
     /// 8-byte key message worst case).
@@ -270,8 +331,12 @@ final class VNCClient: ObservableObject {
         handshakeFD = -1
         fdLock.unlock()
         inputLock.lock()
+        // Sent state dies with the session (QEMU lifts keys
+        // on disconnect); desired survives so the next
+        // handshake replays holds the producer still holds.
         heldKeys.removeAll()
         heldPointerButtons = 0
+        lastPointerButtons = 0
         inputLock.unlock()
         publishLock.lock()
         frameDirty = false
@@ -416,12 +481,19 @@ final class VNCClient: ObservableObject {
     // MARK: - Input
 
     func pointer(x: Int, y: Int, buttons: UInt8) {
+        let socketFD = currentFD()
         inputLock.lock()
-        let droppableMove = buttons == lastPointerButtons
-        lastPointerButtons = buttons
-        guard inputGateOpen else { inputLock.unlock(); return }
-        heldPointerButtons = buttons
+        // Desired mask/pos always recorded: a release during
+        // pause/handshake must cancel the replay, a hold
+        // through it must be re-asserted after.
+        desiredPointerButtons = buttons
         lastPointerPos = (x, y)
+        let droppableMove = buttons == lastPointerButtons
+        guard inputGateOpen, socketFD >= 0 else {
+            inputLock.unlock(); return
+        }
+        lastPointerButtons = buttons
+        heldPointerButtons = buttons
         // Lock held across push/enqueue: a gate close racing
         // between check and push would collect releases first
         // and this down would land after its own up — stuck.
@@ -441,10 +513,34 @@ final class VNCClient: ObservableObject {
     }
 
     func key(_ keysym: UInt32, down: Bool) {
+        let socketFD = currentFD()
         inputLock.lock()
-        guard inputGateOpen else { inputLock.unlock(); return }
-        if down { heldKeys.insert(keysym) }
-        else { heldKeys.remove(keysym) }
+        if down {
+            let count = (desiredHeldKeys[keysym] ?? 0) + 1
+            desiredHeldKeys[keysym] = count
+            // Only the 0->1 edge reaches the guest, and only
+            // when it can: gate closed or handshake pending
+            // records desired and replayDesiredInput delivers
+            // it later instead of queueing a down drainInput
+            // would discard while heldKeys claimed it sent.
+            guard count == 1, inputGateOpen, socketFD >= 0 else {
+                inputLock.unlock(); return
+            }
+            heldKeys.insert(keysym)
+        } else {
+            let count = max(0, (desiredHeldKeys[keysym] ?? 0) - 1)
+            desiredHeldKeys[keysym] = count == 0 ? nil : count
+            // Up only on the 1->0 edge and only if this
+            // session sent the down; fd < 0 means QEMU's
+            // disconnect lift already handled the guest side.
+            guard count == 0, heldKeys.contains(keysym) else {
+                inputLock.unlock(); return
+            }
+            heldKeys.remove(keysym)
+            guard socketFD >= 0 else {
+                inputLock.unlock(); return
+            }
+        }
         defer { inputLock.unlock() }
         let ev = CoreInputEvent(type: down ? 2 : 3, buttons: 0,
                                 reserved: 0, x: 0, y: 0,
@@ -678,6 +774,9 @@ final class VNCClient: ObservableObject {
         Stability.journal(
             "vnc handshake ok \(width)x\(height) "
             + "port=\(port), waiting first frame")
+        // Fresh session, guest holds nothing (QEMU lifted
+        // keys at disconnect): re-press desired holds.
+        replayDesiredInput()
         DispatchQueue.main.async { [weak self] in
             if self?.isCurrent(gen) == true { self?.connected = true }
         }
@@ -700,6 +799,13 @@ final class VNCClient: ObservableObject {
             if handshakeFD == socketFD { handshakeFD = -1 }
         }
         fdLock.unlock()
+        if wasCurrent {
+            inputLock.lock()
+            heldKeys.removeAll()
+            heldPointerButtons = 0
+            lastPointerButtons = 0
+            inputLock.unlock()
+        }
         shutdown(socketFD, Int32(SHUT_RDWR))
         close(socketFD)
         if wasCurrent {
