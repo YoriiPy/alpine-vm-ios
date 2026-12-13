@@ -213,6 +213,7 @@ def load_texts(root):
         "LinovaVM/Views/CommandPaletteView.swift",
         "LinovaVM/Services/VMReadiness.swift",
         "LinovaVM/Services/VNCClient.swift",
+        "LinovaVM/Services/ShopiErrorReport.swift",
         "LinovaVM/Views/Glass.swift",
         "tests/doctor.py",
     ]
@@ -420,6 +421,16 @@ def contract_results(texts):
         and "err.contains($0)" in cd
         and "journalLow" not in cd,
         "no -global disable-legacy (fatal on non-transitional); argv devices valid; stderr rules read stderr only, journal argv cannot invent split-wx")
+    vnc = texts.get("LinovaVM/Services/VNCClient.swift", "")
+    refill = func_body(vnc, "private func refillRecvBuffer") or ""
+    shopi = texts.get("LinovaVM/Services/ShopiErrorReport.swift", "")
+    add("vnc-refill-exclusivity",
+        refill.count("inBuf.count") == 2
+        and "let space = inBuf.count - inLen" in refill
+        and "fatal access conflict" in cd
+        and "stderrVNCExclusivity" in cd
+        and 'topKind == "stderrVNCExclusivity"' in shopi,
+        "VNC refill reads capacity before the borrow; doctor names the Swift trap and does not send it to TCI")
     add("argv-hardening-1.5.40",
         'JITManager.engineKind == "extract"' in eng
         and "min(config.effectiveTBSizeMB, 32)" in eng

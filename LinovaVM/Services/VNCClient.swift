@@ -476,10 +476,11 @@ final class VNCClient: ObservableObject {
             }
             guard !keysyms.isEmpty else { return }
             var msg = [UInt8](repeating: 0, count: keysyms.count * 16)
+            let nKeys = keysyms.count
             let n = msg.withUnsafeMutableBufferPointer { out in
                 keysyms.withUnsafeBufferPointer { ks in
                     core_type_msgs(out.baseAddress, ks.baseAddress,
-                                   Int32(keysyms.count))
+                                   Int32(nKeys))
                 }
             }
             msg.removeLast(msg.count - Int(n))
@@ -1207,10 +1208,14 @@ final class VNCClient: ObservableObject {
             inPos = 0
         }
         guard inLen < inBuf.count else { return true }
+        // Capacity must be read before the borrow. inBuf.count
+        // inside the closure is a second access while the buffer
+        // is exclusively held: Swift traps "Fatal access conflict"
+        // in handshake, after qemu_init has already returned 0.
+        let space = inBuf.count - inLen
         while true {
-            let n = inBuf.withUnsafeMutableBufferPointer {
-                read(socketFD, $0.baseAddress! + inLen,
-                     inBuf.count - inLen)
+            let n = inBuf.withUnsafeMutableBufferPointer { buf in
+                read(socketFD, buf.baseAddress! + inLen, space)
             }
             if n < 0, errno == EINTR { continue }
             if n <= 0 { return false }

@@ -212,7 +212,9 @@ enum ShopiErrorReport {
         stage: String, topKind: String) -> [String] {
         let f = CrashDoctor.parse(stage)
         var steps: [String] = []
-        if f["mode"] == "tci" {
+        if topKind == "stderrVNCExclusivity" {
+            steps.append("Сразу: обнови LinovaVM до 1.5.54 или новее. Движок уже запустился, процесс убивает Swift в рукопожатии VNC. «Всегда без JIT» падает так же.")
+        } else if f["mode"] == "tci" {
             steps.append("Сразу: проверь обновление LinovaVM; звук выключи, профиль полегче — TCI-краш чинится сборкой и лестницей.")
         } else {
             steps.append("Сразу: включи «Всегда без JIT (TCI)» в настройках «Стабильность» — Linux запустится медленно, но без вылета и без VPN. ИИ-предохранитель после JIT-краша сам уходит в TCI.")
