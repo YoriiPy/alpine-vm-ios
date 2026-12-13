@@ -583,6 +583,29 @@ def contract_results(texts):
         and "один раз на процесс" in la_raw
         and "stoppedNeedsAppRestart" in chat_raw,
         "running restart/snapshot stop honestly, no dead hasRun gate, no in-process relaunch promise")
+    # Destructive disk doors vs the diskBusy interlock: the
+    # serial diskQueue orders enqueued work, but restore/
+    # ghost-rollback await between steps, so an unguarded
+    # delete/reset/discard enqueued inside that window —
+    # discard-before-rollback-clone deleted BOTH disk and
+    # backup, reset beside restore resurrected the erased
+    # disk, delete killed the restore target mid-flight.
+    del_snap = func_body(vm, "func deleteSnapshot") or ""
+    reset_img = func_body(vm, "func resetImage") or ""
+    ghost_dis = func_body(vm, "func ghostDiscard()") or ""
+    ghost_rb = func_body(vm, "func ghostRollback") or ""
+    ghost_bk = func_body(vm, "func makeGhostBackup") or ""
+    add("disk-door-interlocks",
+        "guard !diskBusy, !startInProgress" in del_snap
+        and "diskBusy = true" in del_snap
+        and "!diskBusy" in reset_img
+        and "imageBusy = true" in reset_img
+        and "ghostDiscardLocked()" in reset_img
+        and "guard !diskBusy" in ghost_dis
+        and "ghostDiscardLocked()" in ghost_rb
+        and "ghostDiscard()" not in ghost_rb
+        and "diskBusy = true" in ghost_bk,
+        "delete/reset/ghost-discard respect diskBusy, ghost clone claims it, reset disarms ghost offer")
     add("compat-memory-observer-once",
         "guard memoryPressureSource == nil" in vm
         and "memoryPaused" in vm,
@@ -1032,6 +1055,16 @@ def mutant_results(texts):
         ("pycache ignore removed",
          ".gitignore",
          "__pycache__/", "pycache-gone/", "repo-hygiene"),
+        ("snapshot delete interlock removed",
+         "LinovaVM/Services/VMController.swift",
+         "guard !diskBusy, !startInProgress else {\n            append(\"Дождись окончания работы с диском.",
+         "guard true else {\n            append(\"Дождись окончания работы с диском.",
+         "disk-door-interlocks"),
+        ("ghost discard unguarded again",
+         "LinovaVM/Services/VMController.swift",
+         "func ghostDiscard() {\n        guard !diskBusy else { return }",
+         "func ghostDiscard() {\n        guard true else { return }",
+         "disk-door-interlocks"),
     ]
     for name, rel, old, new, contract in mutants:
         mutated = dict(texts)

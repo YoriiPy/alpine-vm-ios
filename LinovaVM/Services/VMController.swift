@@ -2046,6 +2046,16 @@ final class VMController: ObservableObject {
     }
 
     private func makeGhostBackup() async {
+        // Claim the disk interlock like every other clone:
+        // start() checked !diskBusy at entry, but downloads
+        // and the auto-snapshot awaited since — a destructive
+        // door must not slip in beside the ghost clone.
+        guard !diskBusy else {
+            append("[Ghost: диск занят, резервная копия не сделана]\n")
+            return
+        }
+        diskBusy = true
+        defer { diskBusy = false }
         let disk = await store.diskPath
         guard FileManager.default.fileExists(atPath: disk.path)
         else {
@@ -2100,11 +2110,24 @@ final class VMController: ObservableObject {
             ghostRollbackPending = true
         } else {
             append("[Ghost: изменения сессии откачены]\n")
-            ghostDiscard()
+            ghostDiscardLocked()
         }
     }
 
+    /// Public discard door: refused while any disk work
+    /// holds the interlock. Unguarded, a discard tapped in
+    /// ghostRollback's await window enqueued the backup
+    /// removal BEFORE the rollback clone — the clone then
+    /// deleted the live disk, found no backup, and both
+    /// copies were gone.
     func ghostDiscard() {
+        guard !diskBusy else { return }
+        ghostDiscardLocked()
+    }
+
+    /// Caller holds diskBusy (rollback) or just checked it
+    /// (ghostDiscard/resetImage).
+    private func ghostDiscardLocked() {
         // Deleting a multi-GB backup synchronously on main
         // hitched the UI; the serial disk queue also orders
         // this removal before any later ghost clone.
@@ -2333,6 +2356,18 @@ final class VMController: ObservableObject {
 
     @discardableResult
     func deleteSnapshot(_ snap: Snapshot) async -> Bool {
+        // Same interlock as restore/start: deleting the slot
+        // a restore is about to clone (its steps await between
+        // enqueues, so the serial queue alone does not order
+        // this) killed the restore target mid-flight. Claim
+        // diskBusy for the removal too, so a restore/start
+        // cannot begin beside it.
+        guard !diskBusy, !startInProgress else {
+            append("Дождись окончания работы с диском.\n")
+            return false
+        }
+        diskBusy = true
+        defer { diskBusy = false }
         // Check the live slot, not the caller's possibly stale copy.
         let locked = snapshots.first(where: { $0.id == snap.id })?.locked
             ?? snap.locked
@@ -2499,20 +2534,30 @@ final class VMController: ObservableObject {
 
     @discardableResult
     func resetImage() async -> Bool {
-        guard !imageBusy, !startInProgress else {
-            append("Дождись окончания загрузки образа.\n")
+        // !diskBusy: resetting beside an in-flight restore
+        // deleted pack+disk, then the restore clone quietly
+        // resurrected the disk the user just erased.
+        guard !imageBusy, !startInProgress, !diskBusy else {
+            append("Дождись окончания загрузки образа или работы с диском.\n")
             return false
         }
         guard state == .stopped || state == .error else {
             append("Сначала выключи Alpine, потом удаляй образ.\n")
             return false
         }
+        // Claim imageBusy so start/install cannot begin
+        // beside the deletion (start checks it at entry).
+        imageBusy = true
+        defer { imageBusy = false }
         do {
             try await store.deleteAll()
         } catch {
             append("Не удалось сбросить образ.\n")
             return false
         }
+        // A pending ghost rollback would resurrect the
+        // erased disk from its backup — disarm the offer.
+        ghostDiscardLocked()
         consoleStore.clear()
         append("Образ и диск удалены. Следующий запуск скачает Alpine заново.\n")
         return true
