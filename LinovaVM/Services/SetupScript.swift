@@ -22,7 +22,7 @@ enum SetupScript {
         "mount -o remount,size=85% / 2>/dev/null; df -h /",
         // Community repo (XFCE lives there) + index.
         "CH=edge; case $(cat /etc/alpine-release) in *_alpha*|*_beta*|*_rc*) ;; *) CH=v$(cut -d. -f1,2 /etc/alpine-release);; esac; grep -q community /etc/apk/repositories || echo https://dl-cdn.alpinelinux.org/alpine/$CH/community >> /etc/apk/repositories",
-        "apk update",
+        "apk update || echo APK\"\"_UPDATE_FAILED",
         // Full module set from modloop (/dev/vdb squashfs).
         // Simulation-verified: without /lib/modules -> modloop link,
         // modprobe fails in the diskless root (no module tree).
@@ -39,6 +39,7 @@ enum SetupScript {
         "mountpoint -q /media/vda1 && setup-apkcache /media/vda1/cache || echo 'ОШИБКА: /media/vda1 не смонтирован, данные не сохранятся'",
         // Graphical desktop + login manager + dbus.
         "apk add xfce4 xfce4-terminal lightdm-gtk-greeter dbus elogind polkit-elogind xorg-server xf86-input-libinput xf86-video-modesetting eudev mesa-dri-gallium font-dejavu",
+        "command -v lightdm >/dev/null && echo XFCE\"\"_INSTALLED || echo XFCE\"\"_MISSING",
         "rc-update add udev sysinit; rc-update add udev-trigger sysinit; rc-update add udev-settle sysinit",
         "rc-update add dbus default",
         "rc-update add elogind default",
@@ -117,9 +118,9 @@ enum SetupScript {
         "lbu include /home/gasan",
         "mkdir -p /etc/local.d && printf '#!/bin/sh\\nmkdir -p /media/modloop\\nmount -t squashfs -o ro /dev/vdb /media/modloop 2>/dev/null\\nln -sfn /media/modloop/modules /lib/modules\\nmodprobe snd_virtio 2>/dev/null\\nmodprobe evdev 2>/dev/null\\nmodprobe virtio_console 2>/dev/null\\nmodprobe virtio_balloon 2>/dev/null\\n' > /etc/local.d/linovavm.start && chmod +x /etc/local.d/linovavm.start && rc-update add local default",
         "grep -q '^ttyAMA0' /etc/inittab || echo 'ttyAMA0::respawn:/bin/login -f root' >> /etc/inittab",
-        "mountpoint -q /media/vda1 && LBU_BACKUPDIR=/media/vda1 lbu commit -d || echo 'ОШИБКА: lbu commit пропущен, /media/vda1 не смонтирован'",
+        "mountpoint -q /media/vda1 && LBU_BACKUPDIR=/media/vda1 lbu commit -d || { echo 'ОШИБКА: lbu commit пропущен, /media/vda1 не смонтирован'; echo LBU\"\"_FAILED; }",
         "echo '=== Setup done. Starting LightDM now; after reboot it starts by itself. Login: gasan / alpine ==='",
-        "modprobe evdev 2>/dev/null; rc-service udev start 2>/dev/null; rc-service udev-trigger start 2>/dev/null; rc-service zram-init start; rc-service dbus start; rc-service elogind start; rc-service sshd start; rc-service lightdm start; echo SETUP_DONE",
+        "modprobe evdev 2>/dev/null; rc-service udev start 2>/dev/null; rc-service udev-trigger start 2>/dev/null; rc-service zram-init start; rc-service dbus start; rc-service elogind start; rc-service sshd start; rc-service lightdm start; sleep 2; pidof lightdm >/dev/null && echo SETUP\"\"_DONE || echo SETUP\"\"_FAILED_LIGHTDM",
     ]
 }
 

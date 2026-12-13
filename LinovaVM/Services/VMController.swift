@@ -29,6 +29,17 @@ final class VMController: ObservableObject {
     @Published var bootStageText: String = ""
     private var bootMilestones: Set<String> = []
     private var pendingFirstSetup = false
+    /// First setup actually sent to the guest and not yet
+    /// finished: SETUP_DONE was echoed by the guest since
+    /// forever but nobody listened (noteGuestBootOutput
+    /// returns early once login is marked), so the app
+    /// never knew XFCE install finished, failed at apk,
+    /// or LightDM never came up — all looked like a hang.
+    /// Markers are typed as SETUP""_DONE so the tty echo of
+    /// the input line itself cannot trigger them early.
+    @Published var firstSetupRunning = false
+    private var firstSetupStartedAt: Date?
+    private var firstSetupTail = ""
     private var bootMilestoneTotal = 7
     private var bootConsoleTail = ""
     @Published var lastError: String = ""
@@ -409,6 +420,7 @@ final class VMController: ObservableObject {
             Task { @MainActor in
                 self?.lastSerialAt = Date()
                 self?.noteGuestBootOutput(text)
+                self?.noteFirstSetupOutput(text)
                 self?.append(text)
             }
         }
@@ -430,6 +442,8 @@ final class VMController: ObservableObject {
                         "first vnc frame after \(waited)s")
                 }
                 self?.waitingFirstFrame = false
+                self?.firstSetupRunning = false
+                self?.pendingFirstSetup = false
                 self?.firstFrameTimedOut = false
                 self?.firstFrameDeadline = nil
                 self?.markBootMilestone("screen",
@@ -576,6 +590,8 @@ final class VMController: ObservableObject {
                 self.vncWatchdog?.invalidate()
                 self.resetThermalLadder()
                 self.shuttingDown = false
+                self.firstSetupRunning = false
+                self.pendingFirstSetup = false
                 self.clearPauseOwners()
                 self.vnc.disconnect()
                 self.usage.sessionStopped()
@@ -1481,6 +1497,13 @@ final class VMController: ObservableObject {
     /// One-tap first setup: persistent XFCE desktop (see SetupScript).
     @discardableResult
     func runFirstSetup() -> Bool {
+        // Second tap while queued/running used to blast all
+        // 47 lines again into the same shell queue: duplicate
+        // apk installs interleaved with the first run.
+        if pendingFirstSetup || firstSetupRunning {
+            append("\n[Первая установка XFCE уже идёт — жду её конца.]\n")
+            return true
+        }
         guard guestAcceptsCommands else {
             if state == .running {
                 append("[\(commandDoorRefusal)]\n")
@@ -1496,15 +1519,69 @@ final class VMController: ObservableObject {
             return true
         }
         append("\n[Первая установка XFCE.]\n")
+        bootStatus = "Первая установка XFCE идёт в госте (apk, несколько минут)…"
+        firstSetupRunning = true
+        firstSetupStartedAt = Date()
+        firstSetupTail = ""
+        Stability.journal("first setup started")
         send("root")
         let jit = engineMode == .jit
         Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 2_000_000_000)
-            guard let self, self.guestAcceptsCommands else { return }
+            guard let self, self.guestAcceptsCommands else {
+                self?.firstSetupRunning = false
+                return
+            }
             for line in SetupScript.lines { self.send(line) }
             if jit { self.send(SetupScript.warmupLine) }
         }
         return true
+    }
+
+    /// Serial markers from SetupScript, watched only while
+    /// a first setup we sent is in flight (a user typing the
+    /// marker in the terminal must not fake completion).
+    /// Tail buffer catches markers split across chunks.
+    private func noteFirstSetupOutput(_ text: String) {
+        guard firstSetupRunning else { return }
+        firstSetupTail = String(
+            (firstSetupTail + text).suffix(512))
+        let tail = firstSetupTail
+        func finish(_ ok: Bool, _ status: String) {
+            firstSetupRunning = false
+            let secs = Int(Date().timeIntervalSince(
+                firstSetupStartedAt ?? Date()))
+            Stability.journal(
+                "first setup \(ok ? "done" : "failed") after \(secs)s: \(status)")
+            bootStatus = status
+            append("\n[\(status)]\n")
+        }
+        if tail.contains("SETUP_DONE") {
+            finish(true,
+                "Первая установка готова: XFCE и LightDM запущены, вход gasan / alpine")
+            markBootMilestone("setup",
+                "Первая установка XFCE завершена")
+        } else if tail.contains("SETUP_FAILED_LIGHTDM") {
+            finish(false,
+                "Первая установка дошла до конца, но LightDM не поднялся — смотри консоль и повтори первую установку")
+        } else if tail.contains("XFCE_MISSING") {
+            firstSetupTail = ""
+            Stability.journal("first setup: xfce missing after apk")
+            bootStatus = "XFCE не установился (apk) — установка продолжается, смотри консоль"
+            append("\n[XFCE не установился: проверь сеть гостя, затем повтори первую установку.]\n")
+        } else if tail.contains("APK_UPDATE_FAILED") {
+            firstSetupTail = ""
+            Stability.journal("first setup: apk update failed")
+            bootStatus = "apk update не прошёл (сеть гостя?) — установка продолжается"
+        } else if tail.contains("LBU_FAILED") {
+            firstSetupTail = ""
+            Stability.journal("first setup: lbu commit failed")
+            append("\n[Сохранение на диск не прошло: после перезапуска установка не сохранится.]\n")
+        } else if tail.contains("XFCE_INSTALLED") {
+            firstSetupTail = ""
+            Stability.journal("first setup: xfce installed")
+            bootStatus = "XFCE установлен, настраиваю рабочий стол и сохраняю на диск…"
+        }
     }
 
     /// 📱 Phone-native XFCE profile on an existing install:

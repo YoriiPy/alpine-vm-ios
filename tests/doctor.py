@@ -110,7 +110,7 @@ def strip_comments(text):
             out.append(c); i += 1; continue
         if state == "string":
             out.append(c)
-            if c == "\\" and nxt:
+            if c == "\\\\" and nxt:
                 out.append(nxt); i += 2; continue
             if c == '"' or c == "\n":
                 state = "code"
@@ -147,7 +147,7 @@ def mask_strings(text):
                 state = "string"; out.append(c); i += 1; continue
             out.append(c); i += 1; continue
         if state == "string":
-            if c == "\\" and nxt:
+            if c == "\\\\" and nxt:
                 out.append("  "); i += 2; continue
             out.append('"' if c == '"' else "\n" if c == "\n" else " ")
             if c == '"' or c == "\n":
@@ -207,6 +207,7 @@ def load_texts(root):
         "LinovaVM/Views/DisplayView.swift",
         "LinovaVM/Services/LaunchDecider.swift",
         "LinovaVM/Services/LaunchConstants.swift",
+        "LinovaVM/Services/SetupScript.swift",
         "LinovaVM/Services/DeviceGovernor.swift",
         "LinovaVM/Services/LocalAI.swift",
         "LinovaVM/Views/AssistantChatView.swift",
@@ -1054,6 +1055,28 @@ def contract_results(texts):
         and "qemuDataFailed" in eng
         and "romfile=" in eng,
         "VNC keymap en-us materialised + -L, no include chain, no -k, romfile empty")
+    # 1.5.52: SETUP_DONE was echoed by the guest forever but
+    # nobody listened (boot watcher returns early after
+    # login): install finish/apk failure/LightDM-dead all
+    # looked like a hang, and a second tap re-blasted all
+    # setup lines into the same shell queue. Markers typed
+    # split (SETUP""_DONE) so tty echo cannot fake them.
+    # raw, not strip_comments: setup lines are full of
+    # 2>/dev/null, which the comment stripper truncates.
+    setup = texts.get(
+        "LinovaVM/Services/SetupScript.swift", "")
+    add("first-setup-markers",
+        'SETUP' + chr(92) + '"' + chr(92) + '"_DONE' in setup
+        and 'SETUP' + chr(92) + '"' + chr(92) + '"_FAILED_LIGHTDM' in setup
+        and 'XFCE' + chr(92) + '"' + chr(92) + '"_MISSING' in setup
+        and 'APK' + chr(92) + '"' + chr(92) + '"_UPDATE_FAILED' in setup
+        and "echo SETUP_DONE" not in setup
+        and "pidof lightdm" in setup
+        and "noteFirstSetupOutput" in vm
+        and "guard firstSetupRunning else { return }" in vm
+        and "pendingFirstSetup || firstSetupRunning" in vm
+        and 'tail.contains("SETUP_DONE")' in vm,
+        "setup markers echo-proof + watched only in flight + double-run refused")
     return out
 
 def mutant_results(texts):
@@ -1266,6 +1289,15 @@ def mutant_results(texts):
          "let stillCurrent = self.generation == gen",
          "let stillCurrent = true || self.generation == gen",
          "vnc-first-frame-pixels"),
+        ("setup marker echo-faked again",
+         "LinovaVM/Services/SetupScript.swift",
+         'SETUP' + chr(92) + '"' + chr(92) + '"_DONE', "SETUP_DONE",
+         "first-setup-markers"),
+        ("setup watcher unguarded again",
+         "LinovaVM/Services/VMController.swift",
+         "guard firstSetupRunning else { return }",
+         "guard true else { return }",
+         "first-setup-markers"),
         ("ghost discard unguarded again",
          "LinovaVM/Services/VMController.swift",
          "func ghostDiscard() {\n        guard !diskBusy else { return }",
