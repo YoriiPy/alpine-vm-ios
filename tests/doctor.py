@@ -761,6 +761,23 @@ def contract_results(texts):
         and vm.count("inflateBalloon()") >= 4
         and "[.normal, .warning, .critical]" in vm,
         "thermal pending until guest readback receipt, bounded retry, limit change applies; balloon/throttle desired re-asserted, normal+all resumes inflate, no balloon without device")
+    # Balloon ack only proves QEMU accepted the target:
+    # driver absent/late or deflate-on-oom leaves guest
+    # RAM untouched while journal claimed the shrink.
+    # Actual read back via query-balloon/BALLOON_CHANGE,
+    # divergence re-asserts bounded then honest journal,
+    # same-value re-assert heals divergence.
+    add("balloon-actual-honesty",
+        "qmpKnownBalloonMB" in eng
+        and "query-balloon" in eng
+        and "BALLOON_CHANGE" in eng
+        and "func noteBalloonActual" in eng
+        and "balloon actual" in eng
+        and "balloon unconfirmed by guest" in eng
+        and "balloon diverged, re-assert" in eng
+        and "let diverged = qmpKnownBalloonMB" in eng
+        and "balloon inflate requested" in vm,
+        "balloon actual read back, divergence re-asserted bounded, unconfirmed journaled, same-value heal")
     # Connected-but-frozen first frame: QEMU VNC
     # surface-switch race leaves a live link with no
     # FramebufferUpdate ever; watchdog acted only when
@@ -1744,6 +1761,16 @@ def mutant_results(texts):
          "[.normal, .warning, .critical]",
          "[.warning, .critical]",
          "thermal-balloon-desired"),
+        ("balloon actual readback removed",
+         "LinovaVM/Services/Engine.swift",
+         "query-balloon",
+         "query-removed",
+         "balloon-actual-honesty"),
+        ("balloon divergence heal removed",
+         "LinovaVM/Services/Engine.swift",
+         "let diverged = qmpKnownBalloonMB",
+         "let diverged = nil as Int?",
+         "balloon-actual-honesty"),
         ("guestcontrol raw poweroff back",
          "LinovaVM/Services/GuestControl.swift",
          "vm.stop()",

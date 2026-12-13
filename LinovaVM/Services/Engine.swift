@@ -110,6 +110,20 @@ final class Engine {
     /// stop/cont, balloon without the device is a no-op.
     private var qmpDesiredBalloonMB: Int?
     private var qmpDesiredThrottle: Int?
+    /// Actual balloon size from query-balloon /
+    /// BALLOON_CHANGE. The balloon ack only proves QEMU
+    /// accepted the TARGET: with the guest driver absent
+    /// (module loads only after first setup), late, or
+    /// deflate-on-oom inflating back under guest OOM, the
+    /// guest keeps its RAM while the journal said the
+    /// shrink worked — exactly under the host memory
+    /// pressure balloon exists for. Actual is read back,
+    /// divergence re-asserts bounded, then journals
+    /// honestly instead of claiming the shrink.
+    private var qmpKnownBalloonMB: Int?
+    private var balloonAssertAt = Date.distantPast
+    private var balloonRetries = 0
+    private var balloonUnconfirmed = false
     private var balloonPresent = false
     private var qmpKnownStatus: String?
     private var qmpShuttingDown = false
@@ -154,6 +168,10 @@ final class Engine {
         qmpDesiredPaused = false
         qmpDesiredBalloonMB = nil
         qmpDesiredThrottle = nil
+        qmpKnownBalloonMB = nil
+        balloonAssertAt = .distantPast
+        balloonRetries = 0
+        balloonUnconfirmed = false
         balloonPresent = false
         qmpKnownStatus = nil
         qmpShuttingDown = false
@@ -895,10 +913,48 @@ final class Engine {
         qmpLock.lock()
         let present = balloonPresent
         let changed = qmpDesiredBalloonMB != mb
+        if changed {
+            balloonRetries = 0
+            balloonUnconfirmed = false
+        }
         qmpDesiredBalloonMB = mb
+        // Same-value re-assert used to be a no-op even
+        // when actual had diverged (deflate-on-oom gave
+        // the RAM back): resume/.normal doors calling
+        // inflate again healed nothing.
+        let diverged = qmpKnownBalloonMB.map {
+            abs($0 - mb) > 32
+        } ?? false
         qmpLock.unlock()
         guard present else { return }
-        if changed { sendBalloon(mb) }
+        if changed || diverged { sendBalloon(mb) }
+    }
+
+    private func queryBalloon(fd: Int32) {
+        qmpSendNow(
+            "{\"execute\":\"query-balloon\",\"id\":\"balloonq\"}\n",
+            fd: fd)
+    }
+
+    /// Record actual from query-balloon/BALLOON_CHANGE;
+    /// journal desired vs actual so a shrink that never
+    /// happened is visible, not acked into existence.
+    private func noteBalloonActual(bytes: Int) {
+        let mb = bytes / 1024 / 1024
+        qmpLock.lock()
+        let changed = qmpKnownBalloonMB != mb
+        qmpKnownBalloonMB = mb
+        let desired = qmpDesiredBalloonMB
+        if let desired, abs(mb - desired) <= 32 {
+            balloonRetries = 0
+            balloonUnconfirmed = false
+        }
+        qmpLock.unlock()
+        if changed {
+            Stability.journal(
+                "balloon actual \(mb)MB desired "
+                + "\(desired.map(String.init) ?? "-")MB")
+        }
     }
 
     private func sendBalloon(_ mb: Int) {
@@ -1727,6 +1783,11 @@ final class Engine {
             if event == "RESUME" { qmpKnownStatus = "running" }
             if event == "SHUTDOWN" { qmpKnownStatus = "shutdown" }
             qmpLock.unlock()
+            if event == "BALLOON_CHANGE",
+               let data = obj["data"] as? [String: Any],
+               let actual = data["actual"] as? Int {
+                noteBalloonActual(bytes: actual)
+            }
             reconcileQMPState()
             return
         }
@@ -1816,6 +1877,13 @@ final class Engine {
             reconcileQMPState()
             return
         }
+        if id == "balloonq" {
+            if let ret = obj["return"] as? [String: Any],
+               let actual = ret["actual"] as? Int {
+                noteBalloonActual(bytes: actual)
+            }
+            return
+        }
         if id == "quit" {
             qmpLock.lock()
             qmpQuitDeadline = nil
@@ -1832,6 +1900,15 @@ final class Engine {
                 "balloon", "cpu-throttle"]
                    .contains(acked.command) {
                 Stability.journal("qmp ack \(acked.command)")
+                // Ack = target accepted, not RAM returned.
+                // Read actual back; watchdog re-asserts on
+                // divergence (driver absent/late/OOM).
+                if acked.command == "balloon" {
+                    qmpLock.lock()
+                    balloonAssertAt = Date()
+                    qmpLock.unlock()
+                    queryBalloon(fd: fd)
+                }
             }
         }
     }
@@ -1913,6 +1990,42 @@ final class Engine {
         }
         qmpLock.unlock()
         for wire in resends { qmpSendNow(wire, fd: fd) }
+        // Balloon divergence: desired set, actual read
+        // back far from it, ack long past. Re-assert up
+        // to 3x20 s (driver may load late), then say so
+        // once — never claim a shrink that did not happen.
+        qmpLock.lock()
+        var balloonResend: Int?
+        var balloonGiveUp = false
+        if balloonPresent, qmpReady, !qmpShuttingDown,
+           let desired = qmpDesiredBalloonMB,
+           let actual = qmpKnownBalloonMB,
+           abs(actual - desired) > 32,
+           now.timeIntervalSince(balloonAssertAt) >= 20 {
+            if balloonRetries < 3 {
+                balloonRetries += 1
+                balloonAssertAt = now
+                balloonResend = desired
+            } else if !balloonUnconfirmed {
+                balloonUnconfirmed = true
+                balloonGiveUp = true
+            }
+        }
+        qmpLock.unlock()
+        if let balloonResend {
+            Stability.journal(
+                "balloon diverged, re-assert \(balloonResend)MB")
+            sendBalloon(balloonResend)
+        }
+        if balloonGiveUp {
+            qmpLock.lock()
+            let actual = qmpKnownBalloonMB ?? -1
+            let desired = qmpDesiredBalloonMB ?? -1
+            qmpLock.unlock()
+            Stability.journal(
+                "balloon unconfirmed by guest actual "
+                + "\(actual)MB desired \(desired)MB")
+        }
         if reconnect {
             shutdown(fd, Int32(SHUT_RDWR))
             return

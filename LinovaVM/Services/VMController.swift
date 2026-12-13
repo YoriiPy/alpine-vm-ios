@@ -2406,7 +2406,7 @@ final class VMController: ObservableObject {
                 if self.state == .running, !self.memoryPaused {
                     self.inflateBalloon()
                     Stability.journal(
-                        "memory pressure normal: balloon inflated")
+                        "memory pressure normal: balloon inflate requested")
                 }
             } else if self.state == .running {
                 // Balloon first (QEMU-native): return guest
