@@ -913,6 +913,7 @@ final class VMController: ObservableObject {
         // reseeds from the embedded trio (no network)
         // or re-downloads, before qemu_init is spent.
         await store.sweepSeedTemps()
+        await sweepDiskTemps()
         if await store.isImageReady {
             do {
                 _ = try await store.verifyActivePack()
@@ -2426,19 +2427,24 @@ final class VMController: ObservableObject {
             return
         }
         let backup = ghostBackupURL
-        // Clone (or the full-copy fallback) off main; start()
-        // awaits this, so the engine still never boots on a
-        // half-copied disk.
+        // Atomic clone off main; start() awaits this, so the
+        // engine still never boots on a half-copied disk.
+        // The old code deleted the previous backup first —
+        // a failed clone destroyed it and left
+        // ghostBackupReady pointing at a partial/missing
+        // file, so the post-session offer rolled back to
+        // garbage (or nothing).
         let error = await diskWork { () -> String? in
-            try? FileManager.default.removeItem(at: backup)
             do {
-                try Self.cloneFile(from: disk, to: backup)
+                try Self.atomicClone(from: disk, to: backup,
+                                     tmpPrefix: ".ghost-backup-")
                 return nil
             } catch {
                 return error.localizedDescription
             }
         }
         if let error {
+            ghostBackupReady = false
             append("[Ghost: не удалось сохранить диск: \(error)]\n")
         } else {
             ghostBackupReady = true
@@ -2453,23 +2459,25 @@ final class VMController: ObservableObject {
         defer { diskBusy = false }
         let disk = await store.diskPath
         let backup = ghostBackupURL
+        // Atomic swap like restoreSnapshot: clone beside the
+        // live disk, replace only when complete. The old
+        // code deleted the live disk first — a failed clone
+        // (ENOSPC on the copy fallback, kill mid-copy) left
+        // no disk at all, only the backup to dig out by
+        // hand, and the guest could not boot meanwhile.
         let error = await diskWork { () -> String? in
-            let fm = FileManager.default
             do {
-                if fm.fileExists(atPath: disk.path) {
-                    try fm.removeItem(at: disk)
-                }
-                try Self.cloneFile(from: backup, to: disk)
+                try Self.atomicClone(from: backup, to: disk,
+                                     tmpPrefix: ".ghost-restore-")
                 return nil
             } catch {
                 return error.localizedDescription
             }
         }
         if let error {
-            // Keep the backup (and the offer) on failure: the
-            // disk may already be deleted above, so discarding
-            // the only copy here would lose both.
-            append("[Ghost: ошибка отката: \(error). Резервная копия сохранена.]\n")
+            // Keep the backup (and the offer) on failure;
+            // the live disk is untouched either way.
+            append("[Ghost: ошибка отката: \(error). Диск не тронут, резервная копия сохранена.]\n")
             ghostRollbackPending = true
         } else {
             append("[Ghost: изменения сессии откачены]\n")
@@ -2681,20 +2689,12 @@ final class VMController: ObservableObject {
         // replace only when the clone is complete. The old code
         // deleted the live disk first — a failed clone left no
         // disk at all (only the auto-backup slot to dig out).
-        let tmp = disk.deletingLastPathComponent()
-            .appendingPathComponent(".restore-\(UUID().uuidString.prefix(8)).tmp")
         let error = await diskWork { () -> String? in
-            let fm = FileManager.default
             do {
-                try Self.cloneFile(from: src, to: tmp)
-                if fm.fileExists(atPath: disk.path) {
-                    _ = try fm.replaceItemAt(disk, withItemAt: tmp)
-                } else {
-                    try fm.moveItem(at: tmp, to: disk)
-                }
+                try Self.atomicClone(from: src, to: disk,
+                                     tmpPrefix: ".restore-")
                 return nil
             } catch {
-                try? fm.removeItem(at: tmp)
                 return error.localizedDescription
             }
         }
@@ -3131,6 +3131,53 @@ final class VMController: ObservableObject {
             }
         }
         return crc
+    }
+
+    /// Remove atomicClone temps a kill left beside the
+    /// disk/backup (fallback copy can be gigabytes).
+    /// Runs on diskQueue from start(), which already
+    /// refused entry while diskBusy — no live clone can
+    /// own a temp here.
+    private func sweepDiskTemps() async {
+        let dir = ghostBackupURL.deletingLastPathComponent()
+        await diskWork {
+            let fm = FileManager.default
+            let names = (try? fm.contentsOfDirectory(
+                atPath: dir.path)) ?? []
+            for name in names
+            where name.hasSuffix(".tmp")
+                && (name.hasPrefix(".ghost-")
+                    || name.hasPrefix(".restore-")) {
+                try? fm.removeItem(
+                    at: dir.appendingPathComponent(name))
+            }
+        }
+    }
+
+    /// Clone src over dst atomically: clone to a temp file
+    /// beside dst (same volume, so APFS clone stays CoW
+    /// and replaceItemAt is a rename), swap only when the
+    /// clone is complete. Any failure leaves dst byte-for-
+    /// byte untouched and removes the temp. Deleting dst
+    /// first (the old ghost paths) turned a failed clone
+    /// into a lost disk/backup.
+    private nonisolated static func atomicClone(
+        from src: URL, to dst: URL, tmpPrefix: String) throws {
+        let fm = FileManager.default
+        let tmp = dst.deletingLastPathComponent()
+            .appendingPathComponent(
+                "\(tmpPrefix)\(UUID().uuidString.prefix(8)).tmp")
+        do {
+            try cloneFile(from: src, to: tmp)
+            if fm.fileExists(atPath: dst.path) {
+                _ = try fm.replaceItemAt(dst, withItemAt: tmp)
+            } else {
+                try fm.moveItem(at: tmp, to: dst)
+            }
+        } catch {
+            try? fm.removeItem(at: tmp)
+            throw error
+        }
     }
 
     /// APFS clone: snapshot/restore is copy-on-write, near-instant

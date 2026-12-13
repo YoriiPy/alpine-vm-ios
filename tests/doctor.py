@@ -630,6 +630,27 @@ def contract_results(texts):
         and "enabled: vm.guestStoppedForDisk" in palette
         and "vm.state != .stopped" not in settings,
         "restore/ghost/reset/snapshot open from .error once QEMU thread finished, UI agrees")
+    # Ghost paths deleted the destination BEFORE cloning:
+    # rollback removed the live disk, backup removed the
+    # previous backup — a failed clone (ENOSPC fallback,
+    # kill mid-copy) lost the disk, or left ghostBackupReady
+    # pointing at a partial backup. All three disk swaps
+    # (ghost backup/rollback, snapshot restore) go through
+    # atomicClone: temp beside dst, replace only complete,
+    # failure leaves dst untouched; stale temps swept at
+    # start; failed backup disarms the ready flag.
+    atomic = func_body(vm, "static func atomicClone") or ""
+    add("ghost-atomic-clone",
+        "Self.atomicClone(from: disk, to: backup" in ghost_bk
+        and "Self.atomicClone(from: backup, to: disk" in ghost_rb
+        and "Self.atomicClone(from: src, to: disk" in restore_snap
+        and "removeItem(at: disk)" not in ghost_rb
+        and "removeItem(at: backup)" not in ghost_bk
+        and "ghostBackupReady = false" in ghost_bk
+        and "replaceItemAt(dst, withItemAt: tmp)" in atomic
+        and "try? fm.removeItem(at: tmp)" in atomic
+        and "await sweepDiskTemps()" in vm,
+        "ghost backup/rollback + restore clone atomically, failure keeps dst and disarms stale backup")
     # Connected-but-frozen first frame: QEMU VNC
     # surface-switch race leaves a live link with no
     # FramebufferUpdate ever; watchdog acted only when
@@ -1488,6 +1509,16 @@ def mutant_results(texts):
          "func ghostDiscard() {\n        guard !diskBusy else { return }",
          "func ghostDiscard() {\n        guard true else { return }",
          "disk-door-interlocks"),
+        ("ghost rollback deletes live disk again",
+         "LinovaVM/Services/VMController.swift",
+         "Self.atomicClone(from: backup, to: disk",
+         "Self.cloneFile(from: backup, to: disk",
+         "ghost-atomic-clone"),
+        ("ghost backup failure keeps stale ready flag",
+         "LinovaVM/Services/VMController.swift",
+         "ghostBackupReady = false\n            append(\"[Ghost: не удалось",
+         "append(\"[Ghost: не удалось",
+         "ghost-atomic-clone"),
         ("seed manifest rehashes landed mix again",
          "LinovaVM/Services/ImageStore.swift",
          "writeManifest(pack, entries:",
