@@ -68,6 +68,29 @@ final class Engine {
     private let qmpLock = NSLock()
     private var qmpReady = false
     private var pendingQMP: [String] = []
+    /// QMP writes get their OWN queue: they used to share
+    /// sendQueue with serial, so a guest that stopped
+    /// reading its console filled the serial socket buffer,
+    /// wedged write() forever, and pause/resume/quit queued
+    /// behind it — control died exactly when the guest hung.
+    private let qmpQueue = DispatchQueue(label: "engine.qmp")
+
+    /// A new launch attempt must never inherit QMP intent
+    /// from the previous one. The queue was never cleared:
+    /// tunnel dies during the final JIT gate, the monitor
+    /// queues pause ("stop"), the gate refuses, auto-TCI
+    /// starts in the same process, connectQMP flushes the
+    /// stale stop — the TCI guest is BORN PAUSED, the
+    /// controller thinks "running", no frame ever comes,
+    /// and nobody calls resume (the tunnel monitor does
+    /// not run for TCI). Same for stale quit/balloon/
+    /// throttle from a refused attempt.
+    private func resetQMPState() {
+        qmpLock.lock()
+        qmpReady = false
+        pendingQMP.removeAll()
+        qmpLock.unlock()
+    }
 
     struct Paths {
         var kernel: URL
@@ -263,6 +286,7 @@ final class Engine {
         config.sanitize()
         guard !running else { throw EngineError.alreadyRunning }
         guard !hasRun else { throw EngineError.alreadyRan }
+        resetQMPState()
         // Re-decide HERE, not only in the controller: snapshot/
         // preflight delays sit between the controller's choice
         // and this call, and JIT can die in between (LocalDevVPN
@@ -579,6 +603,11 @@ final class Engine {
                 cEnv.forEach { free($0) }
                 self?.running = false
                 self?.hasRun = false
+                // Drop QMP intent queued for the refused
+                // attempt (monitor pause etc.): the auto-TCI
+                // guest below must not be born paused by a
+                // stale "stop" flushed at its QMP handshake.
+                self?.resetQMPState()
                 // Auto-TCI instead of an error screen: the
                 // race class Monte Carlo counted as crash is
                 // now a slow launch. No onExit: controller
@@ -738,7 +767,43 @@ final class Engine {
 
     /// Hard quit via QMP (no guest cooperation).
     func forceStop() {
-        qmpCommand("quit")
+        // Quit must reach QEMU BEFORE the shutdown below.
+        // qmpCommand writes async on a queue; shutdown()
+        // raced it and almost always won, so quit never
+        // arrived, the guest lived on, qmpReady stayed
+        // true with fd=-1, and a second forceStop silently
+        // dropped its quit too — a hung guest with no exit
+        // but killing the app. Write quit synchronously
+        // (non-blocking, tiny) when the link is ready;
+        // when caps have not acked yet, queue it as
+        // priority intent and do NOT shutdown the QMP
+        // socket — the caps flush delivers it.
+        qmpLock.lock()
+        let ready = qmpReady
+        let qfd = qmpFD
+        qmpLock.unlock()
+        var qmpShutdown = true
+        if ready, qfd >= 0 {
+            let bytes = Array("{\"execute\":\"quit\"}\n".utf8)
+            bytes.withUnsafeBufferPointer { buf in
+                var sent = 0
+                while sent < buf.count {
+                    let n = send(qfd, buf.baseAddress! + sent,
+                                 buf.count - sent,
+                                 Int32(MSG_DONTWAIT))
+                    if n < 0, errno == EINTR { continue }
+                    if n <= 0 { break }
+                    sent += n
+                }
+            }
+        } else if qfd >= 0 {
+            qmpCommand("quit")
+            qmpShutdown = false
+        }
+        qmpLock.lock()
+        qmpReady = false
+        if qmpShutdown { pendingQMP.removeAll() }
+        qmpLock.unlock()
         // shutdown, not close: the reader threads are blocked in
         // read() on these fds. Closing would let the fd number be
         // reused (e.g. by VNC) while a reader still holds it, and
@@ -746,7 +811,7 @@ final class Engine {
         // engine runs once per process, so leaking the two fds
         // until exit is the safe trade.
         if socketFD >= 0 { shutdown(socketFD, Int32(SHUT_RDWR)); socketFD = -1 }
-        if qmpFD >= 0 { shutdown(qmpFD, Int32(SHUT_RDWR)); qmpFD = -1 }
+        if qmpShutdown, qmpFD >= 0 { shutdown(qmpFD, Int32(SHUT_RDWR)); qmpFD = -1 }
     }
 
     func pause() { qmpCommand("stop") }
@@ -1363,7 +1428,22 @@ final class Engine {
             // Pause/stop during qemu_init used to vanish into
             // qmpFD=-1. Queue intent; connectQMP flushes it
             // after qmp_capabilities, in order.
-            if pendingQMP.count < 16 { pendingQMP.append(text) }
+            // quit/stop are never dropped by the cap: a
+            // queue full of throttle/balloon updates used
+            // to silently eat the quit. Evict the oldest
+            // non-priority entry instead.
+            let priority = text.contains("\"quit\"")
+                || text.contains("\"stop\"")
+            if pendingQMP.count >= 16, priority,
+               let i = pendingQMP.firstIndex(where: {
+                   !$0.contains("\"quit\"")
+                       && !$0.contains("\"stop\"")
+               }) {
+                pendingQMP.remove(at: i)
+            }
+            if pendingQMP.count < 16 || priority {
+                pendingQMP.append(text)
+            }
             qmpLock.unlock()
             return
         }
@@ -1374,10 +1454,10 @@ final class Engine {
 
     private func qmpSendNow(_ text: String, fd: Int32) {
         let bytes = Array(text.utf8)
-        // Same queue as serial: a wedged QEMU with a full QMP
-        // socket buffer used to block write() on the main
-        // actor (pause/stop/throttle) and freeze UI forever.
-        sendQueue.async {
+        // Own queue, not serial's: a wedged guest console
+        // must not block pause/quit behind a stuck serial
+        // write, and a full QMP buffer must not freeze UI.
+        qmpQueue.async {
             bytes.withUnsafeBufferPointer { buf in
                 var sent = 0
                 while sent < buf.count {

@@ -1353,7 +1353,17 @@ final class VMController: ObservableObject {
                 // requests the whole screen). Only while
                 // waiting for the first frame — a static
                 // desktop legitimately sends nothing.
+                // awaitingXFCEFrame too: login arrives over
+                // serial BEFORE X/XFCE and the virtio-gpu
+                // SET_SCANOUT surface switch, so disarming
+                // on login left exactly the desktop frame
+                // unguarded — console frame + login proven,
+                // XFCE scanout freezes QEMU VNC, watchdog
+                // sees connected=true and stays silent
+                // forever. The ladder lives until the XFCE
+                // frame itself is confirmed.
                 if (self.waitingFirstFrame
+                    || self.awaitingXFCEFrame
                     || !self.bootMilestones.contains("login")),
                    self.vnc.connected,
                    let stall = self.vnc.frameStallSeconds,
@@ -1384,6 +1394,7 @@ final class VMController: ObservableObject {
                 }
                 guard !self.vnc.connected,
                       self.waitingFirstFrame
+                        || self.awaitingXFCEFrame
                         || self.vncReconnects < 60 else { return }
                 // Never tear down a live attempt: spaced
                 // reconnects alone still restart a handshake
@@ -2553,6 +2564,10 @@ final class VMController: ObservableObject {
                                        withIntermediateDirectories: true)
                 try Self.cloneFile(from: disk, to: slotURL)
             } catch {
+                // A failed full-copy fallback leaves a
+                // partial multi-GB slot behind; it is in
+                // no list, so nothing would ever delete it.
+                try? fm.removeItem(at: slotURL)
                 return (nil, 0, nil, error.localizedDescription)
             }
             let preview = Self.saveSnapshotPreview(

@@ -766,7 +766,7 @@ def contract_results(texts):
         "stale utun address on down interface is not live")
     final = eng[eng.find("let tunnelDead"):]
     add("final-gate", "tunnelDead" in final[:1200]
-        and "onJITLost" in final[:1600],
+        and "onJITLost" in final[:2400],
         "final gate before qemu_init with auto-TCI")
 
     # 7 ladder monotonic + terminal
@@ -908,6 +908,41 @@ def contract_results(texts):
         and ".embedded-stage." in fetch
         and "следующее зеркало целиком" in fetch,
         "trio staged whole, mirror-pinned, manifest from staged")
+    # 13a3 QMP intent is per-attempt (1.5.59): the pending
+    # queue was never cleared, so a monitor pause queued
+    # during a refused JIT gate flushed into the auto-TCI
+    # guest and it was born paused with no frame and no
+    # resume; forceStop quit raced its own shutdown and
+    # lost; QMP shared serial's queue. Reset on start and
+    # on gate refusal, quit/stop evict by priority, own
+    # queue, synchronous quit before shutdown.
+    add("qmp-state-reset",
+        eng.count("resetQMPState()") >= 3
+        and "pendingQMP.removeAll()" in eng
+        and 'label: "engine.qmp"' in eng
+        and "MSG_DONTWAIT" in eng
+        and "qmpShutdown = false" in eng,
+        "QMP queue reset per attempt, quit priority+sync, own queue")
+    # 13a4 VNC session isolation (1.5.59): fd was published
+    # before the RFB handshake, so input/refresh wrote
+    # into the handshake; recv state was shared with no
+    # generation check, so a replaced session's thread
+    # could eat the new session's bytes; the stall ladder
+    # disarmed on serial login, before the XFCE scanout
+    # it exists for.
+    add("vnc-handshake-fd",
+        "handshakeFD = socketFD" in vnc_src
+        and vnc_src.count("fd = socketFD") == 1
+        and "oldHandshake" in vnc_src,
+        "fd published only after handshake, disconnect wakes both")
+    add("vnc-recv-generation",
+        vnc_src.count("guard isCurrent(gen) else { return false }") >= 2
+        and "recvSmall(socketFD, generation: gen, 1)" in vnc_src
+        and "generation gen: Int" in vnc_src,
+        "recv entry generation-checked inside recvLock")
+    add("xfce-stall-ladder",
+        vm.count("self.awaitingXFCEFrame") >= 2,
+        "stall ladder + reconnect live until XFCE frame proven")
     add("trio-verify-before-boot",
         "image sha mismatch before boot" in vm
         and "qemuInitCrashCount >= 3" not in vm
@@ -1478,6 +1513,26 @@ def mutant_results(texts):
          "pinHost: pinHost",
          "pinHost: nil",
          "trio-download-atomic"),
+        ("stale QMP stop flushes into next guest again",
+         "LinovaVM/Services/Engine.swift",
+         "self?.resetQMPState()",
+         "self?.resetQMPStateDisabled()",
+         "qmp-state-reset"),
+        ("vnc fd published before handshake again",
+         "LinovaVM/Services/VNCClient.swift",
+         "handshakeFD = socketFD",
+         "fd = socketFD",
+         "vnc-handshake-fd"),
+        ("vnc recv generation check dropped again",
+         "LinovaVM/Services/VNCClient.swift",
+         "guard isCurrent(gen) else { return false }",
+         "guard true else { return false }",
+         "vnc-recv-generation"),
+        ("stall ladder disarms on login again",
+         "LinovaVM/Services/VMController.swift",
+         "|| self.awaitingXFCEFrame",
+         "|| false",
+         "xfce-stall-ladder"),
         ("trio verify only after crashes again",
          "LinovaVM/Services/VMController.swift",
          "image sha mismatch before boot",
