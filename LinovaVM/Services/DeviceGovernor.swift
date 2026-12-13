@@ -303,9 +303,9 @@ extension DeviceGovernor {
     /// 100 ms the quota burns out early and background work
     /// stalls for the rest of the period in visible lumps.
     /// Every step is best-effort (2>/dev/null): a guest without
-    /// cgroup2/cpu controller just echoes the marker, and the
-    /// console marker is the honest receipt — no marker, the
-    /// limit did not land. Interactive session untouched.
+    /// cgroup2/cpu controller echoes the marker with an empty
+    /// readback, which the host treats as NOT landed.
+    /// Interactive session untouched.
     static func ladderGuestCommand(step: Int) -> String {
         let plan = ladderPlan(step: step)
         let quota: String
@@ -322,6 +322,20 @@ extension DeviceGovernor {
             + "echo $p > /sys/fs/cgroup/linova-bg/cgroup.procs 2>/dev/null; "
             + "done; done; "
             + "echo '\(quota)' > /sys/fs/cgroup/linova-bg/cpu.max 2>/dev/null; "
-            + "echo linova-thermal-\(step)\n"
+            // Readback receipt, echo-proof: the typed line
+            // contains linova-thermal-""N, never the marker,
+            // and the marker carries cpu.max as the guest
+            // actually holds it — a bare echo proved only
+            // that a shell ran, not that the cap landed
+            // (every write above is 2>/dev/null).
+            + "echo linova-thermal-\"\"\(step) \"$(cat /sys/fs/cgroup/linova-bg/cpu.max 2>/dev/null)\"\n"
+    }
+
+    /// cpu.max content the receipt must carry for a step:
+    /// "10000 20000" (50%), "5000 20000" (25%), "max".
+    static func ladderQuotaText(step: Int) -> String {
+        guard let percent = ladderPlan(step: step)
+            .backgroundQuotaPercent else { return "max" }
+        return "\(percent * 200) 20000"
     }
 }

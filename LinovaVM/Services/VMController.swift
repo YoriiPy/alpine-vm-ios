@@ -171,6 +171,18 @@ final class VMController: ObservableObject {
                 }
                 applyGovernor()
             }
+            // Thermal limit/profile change must move the
+            // guest ladder now, not at the next thermalState
+            // notification (fair can hold forever: cool never
+            // capped, performance never released, the 60 s
+            // cooler-hold never even started). Outside the
+            // idleThrottled gate: idle FPS must not block
+            // heat protection.
+            if state == .running,
+               oldValue.thermalLimit != config.thermalLimit
+                || oldValue.profile != config.profile {
+                applyThermalLadder()
+            }
             // Wide settings honesty: touching a detailed setting
             // after applying a profile relabels the setup «Своя»,
             // so the profile name never claims values it no longer
@@ -216,6 +228,20 @@ final class VMController: ObservableObject {
     /// empty while the device is cool enough (step 0–1).
     @Published var thermalText: String = ""
     private var thermalStep = 0
+    /// Guest-side ladder confirmation. thermalStep is the
+    /// DESIRED step; it used to commit (and UI/journal claim
+    /// "ограничен") before anything was sent, the receipt
+    /// marker was never parsed, engine.send's Bool was
+    /// dropped, and guard step != thermalStep then blocked
+    /// every re-apply while severity held — a hot start sent
+    /// the line into getty and the cap simply never existed
+    /// all session. Now pending until the guest echoes the
+    /// marker with the cpu.max readback; bounded retries.
+    private var thermalPendingStep: Int?
+    private var thermalConfirmedStep: Int?
+    private var thermalSendAttempts = 0
+    private var thermalTail = ""
+    private var thermalRetryTask: Task<Void, Never>?
     private var thermalCoolerSince: Date?
     private var thermalRecheckTask: Task<Void, Never>?
     /// Ghost session: rollback offer pending after shutdown.
@@ -468,6 +494,7 @@ final class VMController: ObservableObject {
                 self?.lastSerialAt = Date()
                 self?.noteGuestBootOutput(text)
                 self?.noteFirstSetupOutput(text)
+                self?.noteThermalOutput(text)
                 self?.append(text)
             }
         }
@@ -768,6 +795,7 @@ final class VMController: ObservableObject {
             jitPausedForTunnel = false
             if !autoPaused, !manualPaused, !memoryPaused {
                 engine.resume()
+                inflateBalloon()
                 bootStatus = "JIT снова включён — гость продолжил работу."
                 append("\n[JIT включён.]\n")
             }
@@ -1576,6 +1604,18 @@ final class VMController: ObservableObject {
         append("\n[Пауза]\n")
     }
 
+    /// Inflate balloon back to the launched size. Pressure
+    /// shrink used to latch: warning (no pause) had NO
+    /// inflate path at all, and only manual resume inflated
+    /// — tunnel/foreground resumes left the guest at 75%
+    /// RAM for the session. Every resume door calls this;
+    /// .normal pressure (below) covers the never-paused case.
+    private func inflateBalloon() {
+        if let mb = engine.launchedMemoryMB {
+            engine.balloon(targetMB: mb)
+        }
+    }
+
     func resume() {
         guard state == .running, !shuttingDown else { return }
         manualPaused = false
@@ -1597,11 +1637,8 @@ final class VMController: ObservableObject {
         }
         jitPausedForTunnel = false
         engine.resume()
-        // Inflate balloon back: pressure shrink was
-        // permanent until app restart (tmpfs-root OOM risk).
-        if let mb = engine.launchedMemoryMB {
-            engine.balloon(targetMB: mb)
-        }
+        inflateBalloon()
+        applyThermalLadder()
         append("\n[Продолжаем]\n")
         retryPendingFirstSetup()
     }
@@ -1980,11 +2017,14 @@ final class VMController: ObservableObject {
     /// COMBO #14: cut the guest's background work when hot, not
     /// just presentation FPS. Step up instantly on heat, step
     /// down only after 60 s cooler (hysteresis in DeviceGovernor).
-    /// Applied via QMP cpu-throttle + one serial line that caps
-    /// the guest background cgroup; the console marker
-    /// "linova-thermal-N" echoed by the guest is the receipt —
-    /// no marker means the guest side did not land (no cgroup2,
-    /// serial not at a shell yet) and nothing pretends otherwise.
+    /// Two halves, confirmed separately: QMP cpu-throttle is
+    /// desired-state in Engine (re-asserted after link loss);
+    /// the guest cgroup line is pending until the guest echoes
+    /// "linova-thermal-N <cpu.max readback>" — no receipt, no
+    /// claim. Retries are bounded; every door (thermal
+    /// notification, limit/profile change, login, resume)
+    /// re-asks, so a line eaten by getty on a hot start or
+    /// lost on a dead serial link heals instead of latching.
     func applyThermalLadder() {
         guard state == .running else { return }
         let severity = DeviceGovernor.thermalSeverity(
@@ -2012,25 +2052,115 @@ final class VMController: ObservableObject {
         let step = DeviceGovernor.ladderStep(
             severity: severity, heldStep: thermalStep,
             coolerSince: thermalCoolerSince, now: now)
-        guard step != thermalStep else { return }
+        if step == thermalStep {
+            // Same desired step: still heal an unconfirmed
+            // guest half (the old guard made this a no-op
+            // forever while severity held).
+            if thermalPendingStep != nil {
+                thermalSendAttempts = 0
+                deliverThermalGuestCommand()
+            }
+            return
+        }
+        let wasLimited = thermalStep >= 2
         thermalStep = step
         // A step was applied, so held == severity now: the
         // cooler-hold clock starts over from the next drop.
         thermalCoolerSince = nil
         let plan = DeviceGovernor.ladderPlan(step: step)
         engine.cpuThrottle(percent: plan.cpuThrottlePercent)
-        engine.send(DeviceGovernor.ladderGuestCommand(step: step))
-        thermalText = plan.label
-        Stability.journal("thermal ladder step \(step) throttle \(plan.cpuThrottlePercent)%")
-        append(step >= 2
-            ? "\n[🌡️ Тепло: фон гостя ограничен (ступень \(step)), интерактив не тронут]\n"
-            : "\n[🌡️ Остыло: ограничения фона гостя сняты]\n")
+        thermalPendingStep = step
+        thermalSendAttempts = 0
+        thermalTail = ""
+        thermalText = step >= 2
+            ? plan.label + " (гость подтверждает…)" : ""
+        Stability.journal("thermal ladder desired step \(step) throttle \(plan.cpuThrottlePercent)%")
+        if step >= 2 {
+            append("\n[🌡️ Тепло: ограничиваю фон гостя (ступень \(step)), интерактив не тронут]\n")
+        } else if wasLimited {
+            append("\n[🌡️ Остыло: снимаю ограничения фона гостя]\n")
+        }
+        deliverThermalGuestCommand()
+    }
+
+    /// Send the pending guest line, or hold it for a shell.
+    /// Before the login milestone getty eats serial lines as
+    /// usernames; the login door re-delivers. A delivered
+    /// line with no receipt in 20 s retries (shell busy /
+    /// eaten as a password), 3 attempts, then journals and
+    /// says so in thermalText instead of pretending.
+    private func deliverThermalGuestCommand() {
+        guard let step = thermalPendingStep,
+              state == .running, !shuttingDown else { return }
+        guard bootMilestones.contains("login") else {
+            Stability.journal(
+                "thermal step \(step) held: no login yet")
+            return
+        }
+        guard thermalSendAttempts < 3 else { return }
+        thermalSendAttempts += 1
+        let delivered = engine.send(
+            DeviceGovernor.ladderGuestCommand(step: step))
+        if !delivered {
+            Stability.journal(
+                "thermal step \(step) NOT delivered: serial link down")
+        }
+        thermalRetryTask?.cancel()
+        thermalRetryTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 20_000_000_000)
+            guard !Task.isCancelled, let self,
+                  self.thermalPendingStep == step else { return }
+            if self.thermalSendAttempts >= 3 {
+                Stability.journal(
+                    "thermal step \(step) unconfirmed by guest after 3 attempts")
+                if step >= 2 {
+                    self.thermalText = DeviceGovernor
+                        .ladderPlan(step: step).label
+                        + " (гость не подтвердил)"
+                }
+                return
+            }
+            self.deliverThermalGuestCommand()
+        }
+    }
+
+    /// Receipt: marker + cpu.max readback, watched only
+    /// while a step is pending (typed marker in the terminal
+    /// cannot fake it — the command's own echo is split).
+    /// Step <2 with empty readback confirms: no cgroup means
+    /// no cap exists to release. Step >=2 needs exact quota.
+    private func noteThermalOutput(_ text: String) {
+        guard let step = thermalPendingStep else { return }
+        thermalTail = String((thermalTail + text).suffix(512))
+        let marker = "linova-thermal-\(step)"
+        guard let range = thermalTail.range(of: marker)
+        else { return }
+        let after = thermalTail[range.upperBound...]
+        let quota = DeviceGovernor.ladderQuotaText(step: step)
+        let landed = after.hasPrefix(" \(quota)")
+            || (step < 2 && (after.hasPrefix(" \n")
+                || after.hasPrefix(" \r")))
+        guard landed else { return }
+        thermalPendingStep = nil
+        thermalConfirmedStep = step
+        thermalTail = ""
+        thermalRetryTask?.cancel()
+        thermalRetryTask = nil
+        thermalText = DeviceGovernor.ladderPlan(step: step).label
+        Stability.journal(
+            "thermal ladder step \(step) confirmed by guest")
     }
 
     /// Ladder state dies with the guest process (throttle and
     /// cgroup go with it); just forget it host-side.
     private func resetThermalLadder() {
         thermalStep = 0
+        thermalPendingStep = nil
+        thermalConfirmedStep = nil
+        thermalSendAttempts = 0
+        thermalTail = ""
+        thermalRetryTask?.cancel()
+        thermalRetryTask = nil
         thermalCoolerSince = nil
         thermalRecheckTask?.cancel()
         thermalRecheckTask = nil
@@ -2258,8 +2388,12 @@ final class VMController: ObservableObject {
         // balloon/pause many times per event. Init calls it
         // too: didSet never fires during init.
         guard memoryPressureSource == nil else { return }
+        // .normal included: without it warning-shrink
+        // latched forever (pressure leaving fires no event
+        // anyone heard, guest stayed at 75% RAM).
         let source = DispatchSource.makeMemoryPressureSource(
-            eventMask: [.warning, .critical], queue: .main)
+            eventMask: [.normal, .warning, .critical],
+            queue: .main)
         source.setEventHandler { [weak self] in
             guard let self else { return }
             let event = source.data
@@ -2268,9 +2402,22 @@ final class VMController: ObservableObject {
             Stability.journalNow(
                 "memory pressure \(event) availMB=\(avail) lc=\(JITManager.isLiveContainer)")
             URLCache.shared.removeAllCachedResponses()
-            if self.state == .running {
+            if event.contains(.normal) {
+                if self.state == .running, !self.memoryPaused {
+                    self.inflateBalloon()
+                    Stability.journal(
+                        "memory pressure normal: balloon inflated")
+                }
+            } else if self.state == .running {
                 // Balloon first (QEMU-native): return guest
                 // pages before pausing; floor in Engine.
+                // Critical pauses right after in this same
+                // handler, so the guest driver gets no time
+                // to actually return pages — there the pause
+                // is the protection and balloon only sets the
+                // target it will shrink toward on resume
+                // until inflate. Warning (no pause) is where
+                // balloon does the real work.
                 let frac = event.contains(.critical) ? 2 : 4
                 self.engine.balloon(
                     targetMB: (self.engine.launchedMemoryMB ?? self.config.memoryMB) * (frac - 1) / frac)
@@ -2347,6 +2494,7 @@ final class VMController: ObservableObject {
                     // this branch used to resume over both.
                     if !otherPauseOwnersHold {
                         engine.resume()
+                        inflateBalloon()
                         append("\n[Продолжаем после сворачивания]\n")
                     } else {
                         append("\n[Снова на экране, гость остаётся на паузе]\n")
@@ -3175,6 +3323,13 @@ final class VMController: ObservableObject {
             markBootMilestone("init", "Init/OpenRC запущен")
             markBootMilestone("login",
                 "Alpine готова ко входу, XFCE запускается")
+            // A ladder step desired since a hot start was
+            // held for a shell; login is the first moment
+            // delivery can land (receipt+retry cover getty).
+            if thermalPendingStep != nil {
+                thermalSendAttempts = 0
+                deliverThermalGuestCommand()
+            }
             if pendingFirstSetup {
                 // Do not drop the queue on a pause refusal:
                 // a tunnel death / backgrounding can land

@@ -95,6 +95,22 @@ final class Engine {
         [String: (command: String, wire: String,
                   sentAt: Date, retries: Int)] = [:]
     private var qmpDesiredPaused = false
+    /// Desired balloon target / cpu-throttle, same pattern
+    /// as desiredPaused. Both used to be fire-and-forget:
+    /// a lost/errored/timed-out balloon or throttle was
+    /// dropped silently ("next ladder step re-sends" — but
+    /// a latched thermal step and a one-shot pressure
+    /// event have no next step), an in-flight one died
+    /// with the QMP link, and balloon was sent even when
+    /// the device was not in argv (TCI/minimal/pre-proven:
+    /// a QMP error per resume, journal only). Now: desired
+    /// survives link loss and is re-asserted after every
+    /// caps handshake, pending intents dedupe to the
+    /// latest value, error/timeout retry bounded like
+    /// stop/cont, balloon without the device is a no-op.
+    private var qmpDesiredBalloonMB: Int?
+    private var qmpDesiredThrottle: Int?
+    private var balloonPresent = false
     private var qmpKnownStatus: String?
     private var qmpShuttingDown = false
     private var qmpStatusSentAt: Date?
@@ -136,6 +152,9 @@ final class Engine {
         pendingQMP.removeAll()
         qmpInFlight.removeAll()
         qmpDesiredPaused = false
+        qmpDesiredBalloonMB = nil
+        qmpDesiredThrottle = nil
+        balloonPresent = false
         qmpKnownStatus = nil
         qmpShuttingDown = false
         qmpStatusSentAt = nil
@@ -868,8 +887,22 @@ final class Engine {
 
     /// QMP balloon: shrink guest RAM to targetMB under host
     /// memory pressure (floor guards tmpfs-root Alpine).
+    /// Desired-state: recorded even if the link is down,
+    /// re-asserted after caps; no-op when the device is
+    /// not in this launch's argv.
     func balloon(targetMB: Int) {
-        let bytes = max(256, targetMB) * 1024 * 1024
+        let mb = max(256, targetMB)
+        qmpLock.lock()
+        let present = balloonPresent
+        let changed = qmpDesiredBalloonMB != mb
+        qmpDesiredBalloonMB = mb
+        qmpLock.unlock()
+        guard present else { return }
+        if changed { sendBalloon(mb) }
+    }
+
+    private func sendBalloon(_ mb: Int) {
+        let bytes = mb * 1024 * 1024
         qmpSend("{\"execute\":\"balloon\",\"arguments\":{\"value\":\(bytes)}}\n",
                 command: "balloon")
     }
@@ -1033,6 +1066,14 @@ final class Engine {
     /// step of the ladder still applies. 0 turns it off.
     func cpuThrottle(percent: Int) {
         let p = min(99, max(0, percent))
+        qmpLock.lock()
+        let changed = qmpDesiredThrottle != p
+        qmpDesiredThrottle = p
+        qmpLock.unlock()
+        if changed { sendThrottle(p) }
+    }
+
+    private func sendThrottle(_ p: Int) {
         qmpSend("{\"execute\":\"cpu-throttle\",\"arguments\":{\"percentage\":\(p)}}\n",
                 command: "cpu-throttle")
     }
@@ -1454,8 +1495,9 @@ final class Engine {
             // the host constantly; 1 KB/s is plenty for a desktop.
             a += ["-device", "virtio-rng-pci,max-bytes=1024,period=1000"]
         }
-        if !config.minimalDevices, mode != .tci,
-           UserDefaults.standard.bool(forKey: "everProvenBoot") {
+        balloonPresent = !config.minimalDevices && mode != .tci
+            && UserDefaults.standard.bool(forKey: "everProvenBoot")
+        if balloonPresent {
             // Balloon/QGA are NEW in 1.5.25 and unproven on
             // device: both 1.5.27 launches (JIT+TCI, ladder=1,
             // minimal=false) died in qemu_init with them in
@@ -1708,7 +1750,8 @@ final class Engine {
             // then the 15 s status reconcile keeps trying
             // at a sane rate instead of a tight loop.
             if let failed, let id,
-               failed.command == "stop" || failed.command == "cont",
+               ["stop", "cont", "balloon", "cpu-throttle"]
+                   .contains(failed.command),
                failed.retries < 2 {
                 qmpLock.lock()
                 qmpInFlight[id] = (failed.command, failed.wire,
@@ -1742,6 +1785,19 @@ final class Engine {
                 "{\"execute\":\"query-status\",\"id\":\"status\"}\n",
                 fd: fd)
             for intent in pending { qmpSendNow(intent.text, fd: fd) }
+            // Desired balloon/throttle survive link loss:
+            // in-flight copies died with the old link and
+            // nothing re-sent them (latched shrink, lost
+            // thermal throttle). Re-assert latest values;
+            // dedupe in qmpSend keeps this from doubling a
+            // pending intent flushed just above.
+            qmpLock.lock()
+            let wantBalloon = balloonPresent
+                ? qmpDesiredBalloonMB : nil
+            let wantThrottle = qmpDesiredThrottle
+            qmpLock.unlock()
+            if let wantBalloon { sendBalloon(wantBalloon) }
+            if let wantThrottle { sendThrottle(wantThrottle) }
             return
         }
         if id == "status" {
@@ -1772,7 +1828,8 @@ final class Engine {
             let acked = qmpInFlight.removeValue(forKey: id)
             qmpLock.unlock()
             if let acked,
-               ["stop", "cont", "system_powerdown"]
+               ["stop", "cont", "system_powerdown",
+                "balloon", "cpu-throttle"]
                    .contains(acked.command) {
                 Stability.journal("qmp ack \(acked.command)")
             }
@@ -1832,7 +1889,8 @@ final class Engine {
         }
         for (id, flight) in Array(qmpInFlight)
         where now.timeIntervalSince(flight.sentAt) > 4 {
-            if flight.command == "stop" || flight.command == "cont" {
+            if ["stop", "cont", "balloon", "cpu-throttle"]
+                .contains(flight.command) {
                 if flight.retries < 2 {
                     qmpInFlight[id] = (flight.command, flight.wire,
                                        now, flight.retries + 1)
@@ -1846,8 +1904,10 @@ final class Engine {
                     reconnect = true
                 }
             } else {
-                // balloon/throttle/powerdown: drop silently,
-                // next ladder step re-sends what it needs.
+                // powerdown only: drop silently, the 15 s
+                // graceful-exit fallback owns that path.
+                // Balloon/throttle retry above and their
+                // desired state re-asserts after reconnect.
                 qmpInFlight.removeValue(forKey: id)
             }
         }
@@ -1905,6 +1965,13 @@ final class Engine {
             // queue full of throttle/balloon updates used
             // to silently eat the quit. Evict the oldest
             // non-priority entry instead.
+            // State commands dedupe: a queued shrink must
+            // not apply after a later inflate queued behind
+            // it (pressure flapping filled the queue and the
+            // inflate was the one dropped).
+            if command == "balloon" || command == "cpu-throttle" {
+                pendingQMP.removeAll { $0.command == command }
+            }
             let priority = command == "quit" || command == "stop"
             if pendingQMP.count >= 16, priority,
                let i = pendingQMP.firstIndex(where: {

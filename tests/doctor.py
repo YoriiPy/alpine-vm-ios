@@ -739,6 +739,28 @@ def contract_results(texts):
         and 'vm.send("poweroff")' not in guest
         and 'vm.send("reboot")' not in guest,
         "all poweroff/reboot doors via vm.stop/reboot; serial held until login, retry in grace window")
+    # Thermal/balloon desired-state: ladder committed before
+    # any confirmation, receipt marker never parsed, send
+    # Bool dropped, guard blocked re-apply while hot;
+    # balloon shrink latched (no .normal, inflate only on
+    # manual resume, sent without device in TCI, lost
+    # in-flight never re-sent).
+    add("thermal-balloon-desired",
+        "thermalPendingStep" in vm
+        and "func noteThermalOutput" in vm
+        and "confirmed by guest" in vm
+        and "unconfirmed by guest after 3 attempts" in vm
+        and "held: no login yet" in vm
+        and vm.count("applyThermalLadder()") >= 4
+        and "linova-thermal-" in gov
+        and "ladderQuotaText" in gov
+        and "qmpDesiredBalloonMB" in eng
+        and "qmpDesiredThrottle" in eng
+        and "balloonPresent" in eng
+        and "func inflateBalloon()" in vm
+        and vm.count("inflateBalloon()") >= 4
+        and "[.normal, .warning, .critical]" in vm,
+        "thermal pending until guest readback receipt, bounded retry, limit change applies; balloon/throttle desired re-asserted, normal+all resumes inflate, no balloon without device")
     # Connected-but-frozen first frame: QEMU VNC
     # surface-switch race leaves a live link with no
     # FramebufferUpdate ever; watchdog acted only when
@@ -1707,6 +1729,21 @@ def mutant_results(texts):
          "func stop(shellReady: Bool) -> Bool",
          "func stopBlind() -> Bool",
          "poweroff-single-door"),
+        ("thermal receipt parser removed again",
+         "LinovaVM/Services/VMController.swift",
+         "func noteThermalOutput",
+         "func noteThermalRemoved",
+         "thermal-balloon-desired"),
+        ("balloon desired removed again",
+         "LinovaVM/Services/Engine.swift",
+         "qmpDesiredBalloonMB",
+         "qmpBalloonRemoved",
+         "thermal-balloon-desired"),
+        ("pressure normal unsubscribed again",
+         "LinovaVM/Services/VMController.swift",
+         "[.normal, .warning, .critical]",
+         "[.warning, .critical]",
+         "thermal-balloon-desired"),
         ("guestcontrol raw poweroff back",
          "LinovaVM/Services/GuestControl.swift",
          "vm.stop()",
