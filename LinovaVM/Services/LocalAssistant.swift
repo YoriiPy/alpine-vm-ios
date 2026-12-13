@@ -35,6 +35,8 @@ enum LocalAssistant {
         var thermalSeverity: Int = 0
         var engineKind: String = "unknown"
         var hasTCI: Bool = false
+        // One-shot QEMU already ran: no relaunch in-process.
+        var engineHasRun: Bool = false
         // Deep context (Grok deep guide 2.1): boot
         // stage, last crash hypothesis, launch history.
         var bootStageText: String = ""
@@ -51,7 +53,7 @@ enum LocalAssistant {
         case pause
         case resume
         case snapshot
-        case snapshotAndRestart
+        case snapshotAfterStop
         case profile(Profile)
         case autoMode(Bool)
         case diagnostics
@@ -249,23 +251,26 @@ enum LocalAssistant {
             if c.state == .downloading || c.state == .booting {
                 return Reply(text: "Сейчас идёт запуск. Дождись рабочего стола или ошибки, потом попроси ещё раз.")
             }
+            if c.state != .running, c.engineHasRun {
+                return Reply(text: "Движок уже отработал в этом процессе: QEMU один раз на процесс. Перезапусти приложение, потом скажи «запусти» — Linux и данные на месте.")
+            }
             return Reply(
                 text: c.state == .running
-                    ? "Перезапущу Linux. Несохранённая работа в госте может потеряться."
+                    ? "Остановлю Linux. Снова запустить можно после перезапуска приложения: QEMU один раз на процесс. Несохранённая работа в госте может потеряться."
                     : "Запущу Linux заново.",
                 action: .restart,
                 needsConfirmation: c.state == .running,
-                confirmationTitle: "Перезапустить VM")
+                confirmationTitle: "Остановить для перезапуска")
         }
 
         if contains(text, ["снапшот", "снимок диска", "snapshot",
                            "сохрани состояние"]) {
             if c.state == .running {
                 return Reply(
-                    text: "Снапшот делается при выключенной VM. Остановить Linux, сделать снапшот и запустить снова?",
-                    action: .snapshotAndRestart,
+                    text: "Снапшот делается при выключенной VM. Остановить Linux и сделать снапшот? Снова запустить можно после перезапуска приложения: QEMU один раз на процесс.",
+                    action: .snapshotAfterStop,
                     needsConfirmation: true,
-                    confirmationTitle: "Снапшот и перезапуск")
+                    confirmationTitle: "Снапшот после остановки")
             }
             if c.state == .stopped || c.state == .error {
                 return Reply(text: "Делаю снапшот диска.", action: .snapshot)

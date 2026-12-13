@@ -545,7 +545,7 @@ def contract_results(texts):
         "pause owners stack; fg return respects manual/memory; exit/error clear all owners")
     # Shutdown vs pause: stop() from any pause sent serial
     # poweroff into a paused guest (never runs), hung 15 s
-    # and ended in unclean force-quit; snapshotAndRestart
+    # and ended in unclean force-quit; snapshotAfterStop
     # cloned that unclean disk. Tunnel pause cannot resume
     # to power off (brk into dead debugger) — quit at once.
     # Pause doors (manual/bg/memory/tunnel-death) during
@@ -559,6 +559,30 @@ def contract_results(texts):
         and "clearPauseOwners()\n            engine.resume()" in vm
         and "JIT-туннель умер при выключении" in vm,
         "stop wakes non-tunnel pause, tunnel pause quits at once, no pause door opens mid-shutdown")
+    # Restart/snapshot vs one-shot QEMU: hasRun is true for
+    # the whole runtime, so gating restartVM/
+    # snapshotAndRestart on it first made both assistant
+    # promises dead (always refused while running). Running
+    # guest: stop (+snapshot), honest app-restart outcome;
+    # never start() again in-process.
+    snap = func_body(vm, "func snapshotAfterStop") or ""
+    restart = func_body(vm, "func restartVM") or ""
+    la_raw = texts.get("LinovaVM/Services/LocalAssistant.swift", "")
+    chat_raw = texts.get("LinovaVM/Views/AssistantChatView.swift", "")
+    add("restart-snapshot-oneshot",
+        "stoppedNeedsAppRestart" in vm
+        and "var engineHasRun" in vm
+        and "await stopAndWait()" in snap
+        and "await makeSnapshot()" in snap
+        and "await start()" not in snap
+        and "engine.hasRun" not in snap
+        and 0 <= restart.find("state == .running")
+            < restart.find("engine.hasRun")
+        and "snapshotAndRestart" not in vm + la_raw + chat_raw
+        and "engineHasRun" in la_raw
+        and "один раз на процесс" in la_raw
+        and "stoppedNeedsAppRestart" in chat_raw,
+        "running restart/snapshot stop honestly, no dead hasRun gate, no in-process relaunch promise")
     add("compat-memory-observer-once",
         "guard memoryPressureSource == nil" in vm
         and "memoryPaused" in vm,
@@ -997,6 +1021,14 @@ def mutant_results(texts):
         ("gh recursive sign removed",
          ".github/workflows/build-ipa.yml",
          "Mach-O", "MachX", "ci-packaging-parity"),
+        ("snapshot dead hasRun gate back",
+         "LinovaVM/Services/VMController.swift",
+         "func snapshotAfterStop", "func snapshotAndRestart",
+         "restart-snapshot-oneshot"),
+        ("restart app-restart outcome removed",
+         "LinovaVM/Services/VMController.swift",
+         "stoppedNeedsAppRestart", "started",
+         "restart-snapshot-oneshot"),
         ("pycache ignore removed",
          ".gitignore",
          "__pycache__/", "pycache-gone/", "repo-hygiene"),

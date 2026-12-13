@@ -56,6 +56,10 @@ final class VMController: ObservableObject {
     /// The tunnel monitor only pauses a JIT guest; a TCI
     /// guest does not care about LocalDevVPN at all.
     @Published var engineMode: EngineMode = .jit
+    /// QEMU already ran in this process (one-shot engine):
+    /// the assistant must promise an app restart, not a
+    /// relaunch it cannot deliver.
+    var engineHasRun: Bool { engine.hasRun }
     /// Effective config Engine actually launched (after its
     /// downgrade/normalization): dynRes ceiling and
     /// fullscreen pixel budget read this, not the saved
@@ -1243,7 +1247,7 @@ final class VMController: ObservableObject {
         if manualPaused || autoPaused || memoryPaused {
             // poweroff/ACPI into a paused guest never runs:
             // stop from pause used to hang 15 s and end in
-            // the unclean force-quit (snapshotAndRestart
+            // the unclean force-quit (snapshotAfterStop
             // then cloned an unclean disk). Wake first.
             clearPauseOwners()
             engine.resume()
@@ -1302,50 +1306,53 @@ final class VMController: ObservableObject {
         append("\n[Продолжаем]\n")
     }
 
-    /// Assistant-friendly VM restart. iOS cannot restart the
-    /// app process itself, so this restarts Linux: graceful
-    /// stop, wait for the real exit state, then the normal
-    /// start path (JIT/TCI choice and all gates included).
+    /// Honest restart outcome: QEMU runs once per process,
+    /// so a running guest can only be stopped here — the
+    /// relaunch needs an app restart. The old Bool version
+    /// gated on engine.hasRun first, which is true for the
+    /// whole runtime, so restart/snapshot-while-running
+    /// always refused and the assistant promise was dead.
+    enum RestartOutcome {
+        case started
+        case stoppedNeedsAppRestart
+        case failed
+    }
+
     @discardableResult
-    func restartVM() async -> Bool {
+    func restartVM() async -> RestartOutcome {
+        if state == .running {
+            guard await stopAndWait() else { return .failed }
+            append("[Linux остановлен. QEMU один раз на процесс: перезапусти приложение и запусти снова — данные на месте.]\n")
+            return .stoppedNeedsAppRestart
+        }
+        guard state == .stopped || state == .error
+                || state == .waitingJIT else { return .failed }
         if engine.hasRun {
-            append("[Перезапуск Linux возможен только после перезапуска приложения: QEMU один раз на процесс.]\n")
-            return false
-        }
-        if state == .stopped || state == .error
-            || state == .waitingJIT {
-            await start()
-            return state == .running || state == .booting
-                || state == .downloading || state == .waitingJIT
-        }
-        guard state == .running, await stopAndWait() else {
-            return false
+            lastError = "Движок уже отработал в этом процессе. Перезапусти приложение — Linux и данные на месте."
+            append("[\(lastError)]\n")
+            return .failed
         }
         await start()
         return state == .running || state == .booting
             || state == .downloading || state == .waitingJIT
+            ? .started : .failed
     }
 
-    /// Snapshot while running, without lying about the disk:
-    /// stop the guest, clone the stopped disk, start again.
-    /// The caller confirms first because unsaved guest work
-    /// can be lost in the stop.
+    /// Snapshot while running, without lying about the disk
+    /// or the relaunch: stop the guest, clone the stopped
+    /// disk, and say plainly that starting again needs an
+    /// app restart (one-shot QEMU). The caller confirms
+    /// first because unsaved guest work can be lost.
     @discardableResult
-    func snapshotAndRestart() async -> Bool {
-        if engine.hasRun {
-            append("[Снапшот с перезапуском возможен только после перезапуска приложения.]\n")
-            return false
-        }
+    func snapshotAfterStop() async -> Bool {
         guard state == .running, await stopAndWait() else {
             return false
         }
         let before = snapshots.count
         await makeSnapshot()
-        let made = snapshots.count > before
-        await start()
-        guard made else { return false }
-        return state == .running || state == .booting
-            || state == .downloading || state == .waitingJIT
+        guard snapshots.count > before else { return false }
+        append("[Снапшот готов. QEMU один раз на процесс: перезапусти приложение, чтобы запустить Linux снова.]\n")
+        return true
     }
 
     private func stopAndWait() async -> Bool {

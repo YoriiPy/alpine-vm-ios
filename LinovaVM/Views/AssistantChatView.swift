@@ -231,6 +231,7 @@ struct AssistantChatView: View {
             thermalSeverity: thermalSeverity,
             engineKind: JITManager.engineKind,
             hasTCI: JITManager.hasTCIEngine,
+            engineHasRun: vm.engineHasRun,
             bootStageText: vm.bootStageText,
             lastCrashTitle: CrashDoctor.lastTopTitle(),
             recentLaunchSummary:
@@ -278,10 +279,14 @@ struct AssistantChatView: View {
             vm.stop()
             appendResult("Выключаю Linux.")
         case .restart:
-            let ok = await vm.restartVM()
-            appendResult(ok
-                ? "Перезапуск идёт: \(LocalAssistant.status(context))"
-                : "Не удалось перезапустить. \(vm.lastError)")
+            switch await vm.restartVM() {
+            case .started:
+                appendResult("Перезапуск идёт: \(LocalAssistant.status(context))")
+            case .stoppedNeedsAppRestart:
+                appendResult("Linux остановлен. Перезапусти приложение и запусти снова — QEMU один раз на процесс, данные на месте.")
+            case .failed:
+                appendResult("Не удалось перезапустить. \(vm.lastError)")
+            }
         case .pause:
             vm.pause()
             appendResult("Linux на паузе.")
@@ -294,11 +299,11 @@ struct AssistantChatView: View {
             appendResult(vm.snapshots.count > before
                 ? "Снапшот готов. Всего: \(vm.snapshots.count)."
                 : "Снапшот не создан. Проверь, что Linux выключен и диск уже есть.")
-        case .snapshotAndRestart:
-            let ok = await vm.snapshotAndRestart()
+        case .snapshotAfterStop:
+            let ok = await vm.snapshotAfterStop()
             appendResult(ok
-                ? "Снапшот готов, Linux запускается снова."
-                : "Не удалось сделать снапшот и перезапуск. \(vm.lastError)")
+                ? "Снапшот готов. Перезапусти приложение, чтобы запустить Linux снова."
+                : "Не удалось остановить Linux и сделать снапшот. \(vm.lastError)")
         case .profile(let profile):
             if profile == .custom {
                 vm.applyCustomProfile()
