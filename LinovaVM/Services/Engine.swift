@@ -812,19 +812,58 @@ final class Engine {
         return (mode: mode, config: config)
     }
 
-    /// Graceful ACPI powerdown via QMP; the guest shuts itself down.
-    func stop() {
-        // Alpine virt kernel: ACPI disabled, system_powerdown
-        // alone is a dead letter and stop degraded to quit
-        // after 15 s (unclean FAT/apkovl). Serial console is
-        // a root login shell: poweroff there is the graceful
-        // path today; QGA guest-shutdown replaces it once
-        // qemu-guest-agent is in the guest (SetupScript).
+    /// Graceful shutdown: serial poweroff + QMP ACPI.
+    /// Alpine virt kernel: ACPI disabled, system_powerdown
+    /// alone is a dead letter and stop degraded to quit
+    /// after 15 s (unclean FAT/apkovl). Serial console is
+    /// a root login shell: poweroff there is the graceful
+    /// path today; QGA guest-shutdown replaces it once
+    /// qemu-guest-agent is in the guest (SetupScript).
+    /// Blind serial poweroff was its own bug: before the
+    /// login milestone getty eats "poweroff" as a username
+    /// (same trap first-setup queues around), and a dead
+    /// serial link made send() return false into the void
+    /// — both silently degraded to the unclean 15 s quit.
+    /// shellReady=false holds the serial line; the caller
+    /// retries once login lands inside the grace window.
+    /// Returns whether the serial command was delivered.
+    @discardableResult
+    func stop(shellReady: Bool) -> Bool {
         qmpLock.lock()
         qmpShuttingDown = true
         qmpLock.unlock()
-        send("poweroff\n")
+        let delivered = gracefulSerial("poweroff",
+                                       shellReady: shellReady)
         qmpCommand("system_powerdown")
+        return delivered
+    }
+
+    /// Guest reboot over serial (-no-reboot: QEMU exits,
+    /// one qemu_init per process, so the app must restart
+    /// to boot again — the caller says so honestly).
+    @discardableResult
+    func rebootGuest(shellReady: Bool) -> Bool {
+        qmpLock.lock()
+        qmpShuttingDown = true
+        qmpLock.unlock()
+        return gracefulSerial("reboot", shellReady: shellReady)
+    }
+
+    private func gracefulSerial(_ command: String,
+                                shellReady: Bool) -> Bool {
+        guard shellReady else {
+            Stability.journal(
+                "serial \(command) held: shell not ready, "
+                + "getty would eat it as a username")
+            return false
+        }
+        let delivered = send(command + "\n")
+        if !delivered {
+            Stability.journal(
+                "serial \(command) NOT delivered: "
+                + "console link down")
+        }
+        return delivered
     }
 
     /// QMP balloon: shrink guest RAM to targetMB under host

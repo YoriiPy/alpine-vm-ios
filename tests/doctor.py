@@ -717,6 +717,28 @@ def contract_results(texts):
         and 'command: "balloon"' in eng
         and "qmpKnownStatus" in eng,
         "QMP ids+ack retry, desired/known reconcile, status watchdog, quit survives link-down")
+    # Poweroff doors + blind serial (1.5.63): quick
+    # commands/palette/assistant/typed poweroff and
+    # GuestControl reboot/poweroff bypassed vm.stop()
+    # (no shuttingDown, no wake-from-pause, no fallback);
+    # Engine.stop sent serial poweroff blind — getty ate
+    # it as a username before login, dead link returned
+    # false into the void, both degraded to unclean quit.
+    add("poweroff-single-door",
+        'verb == "poweroff" || verb == "reboot"' in vm
+        and "func reboot()" in vm
+        and "func gracefulExit(reboot: Bool)" in vm
+        and "shellReady: bootMilestones.contains" in vm
+        and "rebootPending" in vm
+        and "func stop(shellReady: Bool) -> Bool" in eng
+        and "func rebootGuest(shellReady: Bool) -> Bool" in eng
+        and "getty would eat it as a username" in eng
+        and "NOT delivered" in eng
+        and "vm.stop()" in guest
+        and "vm.reboot()" in guest
+        and 'vm.send("poweroff")' not in guest
+        and 'vm.send("reboot")' not in guest,
+        "all poweroff/reboot doors via vm.stop/reboot; serial held until login, retry in grace window")
     # Connected-but-frozen first frame: QEMU VNC
     # surface-switch race leaves a live link with no
     # FramebufferUpdate ever; watchdog acted only when
@@ -1675,6 +1697,21 @@ def mutant_results(texts):
          "qmp status timeout, reconnecting",
          "qmp status timeout, ignoring",
          "qmp-ack-tracking"),
+        ("poweroff door bypass back",
+         "LinovaVM/Services/VMController.swift",
+         'verb == "poweroff" || verb == "reboot"',
+         'verb == "poweroffx" || verb == "rebootx"',
+         "poweroff-single-door"),
+        ("blind serial poweroff back",
+         "LinovaVM/Services/Engine.swift",
+         "func stop(shellReady: Bool) -> Bool",
+         "func stopBlind() -> Bool",
+         "poweroff-single-door"),
+        ("guestcontrol raw poweroff back",
+         "LinovaVM/Services/GuestControl.swift",
+         "vm.stop()",
+         'vm.send("poweroff")',
+         "poweroff-single-door"),
     ]
     for name, rel, old, new, contract in mutants:
         mutated = dict(texts)

@@ -294,6 +294,14 @@ final class VMController: ObservableObject {
     private var shuttingDown = false {
         didSet { syncInputGate() }
     }
+    /// Reboot asked through any door: -no-reboot makes
+    /// QEMU exit and one qemu_init per process means the
+    /// app itself must restart to boot again. The flag
+    /// makes onExit say exactly that (not a plain stop)
+    /// and suppresses the ghost-rollback offer, which
+    /// makes no sense after a reboot the user asked for.
+    /// Cleared on exit/error and by forceStop escalation.
+    private var rebootPending = false
     private var lastInputAt = Date()
     private var idleTimer: Timer?
     // BOOST dynamic resolution state (Games profile only).
@@ -480,6 +488,7 @@ final class VMController: ObservableObject {
                     Stability.journal(
                         "first vnc frame after \(waited)s")
                 }
+                let wasReboot = self?.rebootPending == true
                 self?.waitingFirstFrame = false
                 // Setup lifecycle is owned by its serial
                 // markers / exit / error: a (re)connect frame
@@ -597,6 +606,7 @@ final class VMController: ObservableObject {
                 self?.firstFrameTimedOut = false
                 self?.firstFrameDeadline = nil
                 if self?.engineFailed == true {
+                    self?.rebootPending = false
                     self?.shuttingDown = false
                     self?.clearFirstSetupLifecycle()
                     self?.state = .error
@@ -607,7 +617,12 @@ final class VMController: ObservableObject {
                 self?.resetThermalLadder()
                 self?.shuttingDown = false
                 self?.clearPauseOwners()
-                self?.append("\n[Alpine выключилась.]\n")
+                if wasReboot {
+                    self?.rebootPending = false
+                    self?.append("\n[Гость перезагрузился и вышел. Движок один на процесс — перезапусти приложение, Linux поднимется заново.]\n")
+                } else {
+                    self?.append("\n[Alpine выключилась.]\n")
+                }
                 self?.vnc.disconnect()
                 self?.usage.sessionStopped()
                 self?.state = .stopped
@@ -616,7 +631,7 @@ final class VMController: ObservableObject {
                     Task { await self.makeSnapshot(
                         named: "Авто после выключения", autoBackup: true) }
                 }
-                if self?.ghostBackupReady == true {
+                if self?.ghostBackupReady == true, !wasReboot {
                     self?.ghostRollbackPending = true
                 }
             }
@@ -1464,18 +1479,91 @@ final class VMController: ObservableObject {
             engine.resume()
         }
         append("\n[Выключение Alpine…]\n")
-        engine.stop()
+        if firstSetupRunning {
+            // poweroff queues in the shell behind the
+            // setup script (apk mid-transaction): the 15 s
+            // fallback below will force-quit through it.
+            // Say so instead of pretending graceful.
+            append("[Идёт первая установка: выключение встанет в очередь за ней, через 15 с — принудительная остановка.]\n")
+            Stability.journal(
+                "stop during first setup: poweroff queued "
+                + "behind setup script")
+        }
+        gracefulExit(reboot: false)
+    }
+
+    /// Reboot through the same single door as stop():
+    /// wake-from-pause, shell-ready serial line, grace
+    /// window with retry, force fallback. Raw serial
+    /// "reboot" (assistant/quick commands) used to bypass
+    /// all of it: no shuttingDown (pause doors stayed
+    /// open mid-reboot), no fallback if getty ate the
+    /// line, UI stuck on running over a dead guest.
+    func reboot() {
+        guard state == .running, !shuttingDown else { return }
+        shuttingDown = true
+        rebootPending = true
+        if jitPausedForTunnel {
+            append("\n[JIT-туннель мёртв, гость на паузе — принудительная остановка вместо перезагрузки.]\n")
+            rebootPending = false
+            engine.forceStop()
+            return
+        }
+        if manualPaused || autoPaused || memoryPaused {
+            clearPauseOwners()
+            engine.resume()
+        }
+        append("\n[Перезагрузка Alpine… после выхода гостя перезапусти приложение.]\n")
+        gracefulExit(reboot: true)
+    }
+
+    /// Shared graceful-exit tail for stop()/reboot().
+    /// Serial poweroff/reboot only once the login
+    /// milestone proves a shell is listening: before
+    /// that getty eats the word as a username and the
+    /// old blind send degraded every early stop (slow
+    /// TCI boot, user taps stop) to the unclean 15 s
+    /// quit. Inside the grace window, retry every 2 s
+    /// the moment login lands; a dead serial link is
+    /// journaled by Engine and retried the same way.
+    private func gracefulExit(reboot: Bool) {
+        var delivered = reboot
+            ? engine.rebootGuest(
+                shellReady: bootMilestones.contains("login"))
+            : engine.stop(
+                shellReady: bootMilestones.contains("login"))
+        if !delivered {
+            append("[Гость ещё не дошёл до входа — жду оболочку, чтобы выключить чисто.]\n")
+        }
         Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 15_000_000_000)
+            for _ in 0..<7 {
+                try? await Task.sleep(
+                    nanoseconds: 2_000_000_000)
+                guard let self, self.state == .running
+                else { return }
+                if !delivered,
+                   self.bootMilestones.contains("login") {
+                    delivered = reboot
+                        ? self.engine.rebootGuest(
+                            shellReady: true)
+                        : self.engine.stop(shellReady: true)
+                    if delivered {
+                        self.append("[Оболочка готова — команда выключения отправлена.]\n")
+                    }
+                }
+            }
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
             guard let self, self.state == .running else { return }
-            self.append("\n[Гость не ответил на ACPI, принудительная остановка]\n")
+            self.append("\n[Гость не ответил, принудительная остановка]\n")
             self.engine.forceStop()
         }
     }
 
     func forceStop() {
         guard state == .running else { return }
-        // Escalation after a graceful stop stays allowed.
+        // Escalation after a graceful stop stays allowed;
+        // it also cancels a pending reboot's messaging.
+        rebootPending = false
         shuttingDown = true
         append("\n[Принудительная остановка]\n")
         engine.forceStop()
@@ -1724,6 +1812,29 @@ final class VMController: ObservableObject {
 
     @discardableResult
     func send(_ line: String) -> Bool {
+        // Every poweroff/reboot door funnels here — quick
+        // commands, command palette, assistant guest
+        // commands, typed terminal line. Raw serial used
+        // to bypass stop() entirely: no shuttingDown (a
+        // background pause could strand the poweroff), no
+        // wake-from-pause, no 15 s fallback, no shell-
+        // ready check. Route to the single graceful door
+        // BEFORE the command-door guard so poweroff from
+        // pause wakes and stops like the main button.
+        let verb = line.trimmingCharacters(
+            in: .whitespaces).lowercased()
+        if verb == "poweroff" || verb == "reboot" {
+            guard state == .running else {
+                append("[Linux не работает.]\n")
+                return false
+            }
+            guard !shuttingDown else {
+                append("[\(commandDoorRefusal)]\n")
+                return false
+            }
+            if verb == "poweroff" { stop() } else { reboot() }
+            return true
+        }
         // Terminal input while stopped used to be echoed and
         // counted as a command although nothing reached a guest.
         // While paused it queued in the chardev and ran on

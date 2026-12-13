@@ -217,19 +217,15 @@ enum GuestControl {
             guard vm.state == .running else {
                 return "Linux не работает."
             }
-            guard vm.send("reboot") else {
-                return vm.commandDoorRefusal
-            }
-            return "Перезагружаю Linux."
+            vm.reboot()
+            return "Перезагружаю Linux. После выхода гостя перезапусти приложение."
         }
         if text.contains("выключи linux")
             || text.contains("выключи гостя") {
             guard vm.state == .running else {
                 return "Linux не работает."
             }
-            guard vm.send("poweroff") else {
-                return vm.commandDoorRefusal
-            }
+            vm.stop()
             return "Выключаю Linux."
         }
         if text.contains("убей процесс") {
