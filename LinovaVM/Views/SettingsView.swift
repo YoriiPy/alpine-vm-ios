@@ -1236,7 +1236,7 @@ private struct ProfilesSection: View {
                 ForEach(Profile.optimizationCases, id: \.self) { p in
                     Button {
                         withAnimation(MacAnim.list) {
-                            vm.applyProfile(p)
+                            _ = vm.applyProfile(p)
                         }
                     } label: {
                         VStack(alignment: .leading, spacing: 4) {
