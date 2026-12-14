@@ -286,42 +286,38 @@ VStack(spacing: 0) {
         }
     }
 
+    /// Primary action as ONE key-sized tile in the even
+    /// grid (1.5.88): no giant full-width pill. Same
+    /// 44 pt height and cell width as every other panel
+    /// button, like Ctrl/Alt/Esc keys.
     @ViewBuilder private var simplePrimaryButton: some View {
         switch vm.state {
         case .stopped, .error:
-            Button {
+            CompactTile(title: "Запуск", icon: "play.fill",
+                        color: .green) {
                 Task { await vm.start() }
-            } label: {
-                Label("Запуск Linux", systemImage: "play.fill")
-                    .font(.headline)
-                    .frame(maxWidth: .infinity)
             }
-            .buttonStyle(AccentPillButtonStyle(color: .green))
         case .running:
-            Button {
+            CompactTile(title: vm.isShuttingDown
+                            ? "Выкл…" : "Остановить",
+                        icon: "stop.fill", color: .red) {
                 vm.stop()
-            } label: {
-                Label(vm.isShuttingDown
-                          ? "Выключается…" : "Остановить",
-                      systemImage: "stop.fill")
-                    .font(.headline)
-                    .frame(maxWidth: .infinity)
             }
-            .buttonStyle(AccentPillButtonStyle(color: .red))
             .disabled(!vm.canStopGuest)
+            .opacity(vm.canStopGuest ? 1 : 0.45)
         case .downloading, .booting:
-            Button {} label: {
-                HStack(spacing: 10) {
-                    ProgressView().tint(.white)
-                    Text(simpleStatusText).font(.headline)
-                }
-                .frame(maxWidth: .infinity)
-            }
-            .buttonStyle(AccentPillButtonStyle(color: .blue))
-            .disabled(true)
+            CompactTile(title: vm.state == .downloading
+                            ? "Скачивание" : "Запуск…",
+                        icon: "hourglass", color: .blue) {}
+                .disabled(true)
+                .opacity(0.6)
         case .waitingJIT:
-            // The card on screen already has Continue / Slow.
-            EmptyView()
+            // The card on screen already has Continue / Slow;
+            // keep the grid even with a quiet placeholder.
+            CompactTile(title: "Жду JIT", icon: "bolt.fill",
+                        color: .orange) {}
+                .disabled(true)
+                .opacity(0.6)
         }
     }
 
@@ -386,8 +382,8 @@ VStack(spacing: 0) {
             .transition(.move(edge: .bottom)
                 .combined(with: .opacity))
         } else {
-            VStack(spacing: 12) {
-                // Fold handle: visible, one tap, swipe down too.
+            VStack(spacing: 6) {
+                // Slim fold handle: one tap or swipe down.
                 Button {
                     withAnimation(panelAnimation) {
                         bottomPanelCollapsed = true
@@ -398,13 +394,13 @@ VStack(spacing: 0) {
                             .fill(Color.secondary.opacity(0.5))
                             .frame(width: 36, height: 5)
                         Image(systemName: "chevron.down")
-                            .font(.footnote.weight(.bold))
+                            .font(.caption.weight(.bold))
                         Spacer()
                         Text("Свернуть")
                             .font(.caption.weight(.semibold))
                     }
                     .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, minHeight: 28)
+                    .frame(maxWidth: .infinity, minHeight: 22)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -417,30 +413,23 @@ VStack(spacing: 0) {
                             }
                         }
                     })
-                HStack(spacing: 8) {
+                // Even key shelf (1.5.88): 4 columns x 2 rows,
+                // EVERY button one cell, 44 pt tall like the
+                // Ctrl/Alt/Esc keys, distributed across the
+                // full width. No giant primary pill, no
+                // giant tiles eating the guest.
+                LazyVGrid(columns: Array(
+                    repeating: GridItem(.flexible(), spacing: 6),
+                    count: 4), spacing: 6) {
                     simplePrimaryButton
-                    Button {
+                    CompactTile(
+                        title: "Экран",
+                        icon: "arrow.up.left.and.arrow.down.right",
+                        color: .indigo) {
                         withAnimation(panelAnimation) {
                             fullscreen = true
                         }
-                    } label: {
-                        Image(systemName:
-                            "arrow.up.left.and.arrow.down.right")
-                            .font(.footnote.weight(.bold))
-                            .frame(width: 44, height: 44)
                     }
-                    .buttonStyle(.bordered)
-                    .tint(.indigo)
-                    .liquidGlassInteractive(cornerRadius: 14)
-                    .accessibilityLabel("Полноэкранный режим")
-                }
-                // One even shelf row: five key-sized buttons
-                // (same height class as Ctrl/Alt/Esc in the
-                // key strip), not giant tiles eating a third
-                // of the screen.
-                LazyVGrid(columns: Array(
-                    repeating: GridItem(.flexible(), spacing: 6),
-                    count: 5), spacing: 6) {
                     CompactTile(title: "Linux", icon: "folder.fill",
                                 color: .green) { showGuestFiles = true }
                     CompactTile(title: "Файлы",
@@ -453,12 +442,15 @@ VStack(spacing: 0) {
                                 color: .pink) { showMedia = true }
                     CompactTile(title: "ИИ", icon: "sparkles",
                                 color: .purple) { showAssistant = true }
+                    CompactTile(title: "Настройки",
+                                icon: "gearshape.fill",
+                                color: .gray) { showSettings = true }
                 }
             }
-            .padding(.horizontal, 16)
-            .padding(.top, 6)
-            .padding(.bottom, 10)
-            .liquidGlass(cornerRadius: 28)
+            .padding(.horizontal, 10)
+            .padding(.top, 4)
+            .padding(.bottom, 8)
+            .liquidGlass(cornerRadius: 20)
             .padding(.horizontal, 10)
             .padding(.bottom, 8)
             .transition(.scale(scale: 0.96, anchor: .bottom)
@@ -768,7 +760,8 @@ struct CompactTile: View {
                     .lineLimit(1)
                     .minimumScaleFactor(0.7)
             }
-            .frame(maxWidth: .infinity, minHeight: 44)
+            .frame(maxWidth: .infinity)
+            .frame(height: 44)
             .liquidGlassTinted(color, cornerRadius: 12)
         }
         .buttonStyle(FunPressStyle())

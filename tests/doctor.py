@@ -2141,6 +2141,21 @@ def contract_results(texts):
         and "docker.io) echo docker" in setup85
         and "sqlite nginx redis memcached supervisor" in setup85,
         "Ubuntu habits auto-translated to Alpine: apt/systemctl/sudo wrappers, package names ssh->openssh, classic set auto-installed, os-release Ubuntu view")
+    # 1.5.88 compact key panel + fullscreen keyboard
+    # button + ack-gated setup chunks (serial tty queue).
+    vm88 = strip_comments(texts.get(
+        "LinovaVM/Services/VMController.swift", ""))
+    add("compact-panel-keyboard-setup-1.5.88",
+        "count: 4), spacing: 6" in content
+        and ".frame(height: 44)" in content
+        and "AccentPillButtonStyle(color: .red)" not in content
+        and display.count("keyboardFocused.toggle()") >= 2
+        and "rectangle.bottomthird.inset.filled" in display
+        and "sendSetupChunks" in vm88
+        and "LINOVA_CHUNK_DONE_" in vm88
+        and "bytes + n > 2600" in vm88
+        and "cat >> /usr/local/bin/linova-ubuntu-compat" in setup85,
+        "panel 4x2 even key grid 44pt no giant pill, fullscreen keyboard one button, setup chunks ack-gated <=2.6KB")
     return out
 
 def mutant_results(texts):
@@ -3047,6 +3062,16 @@ def mutant_results(texts):
          "selectedCodePort: Int? = nil",
          "selectedCodePortRemoved: Int? = nil",
          "first-frame-ui-1.5.84"),
+        ("setup chunk ack removed again",
+         "LinovaVM/Services/VMController.swift",
+         "LINOVA_CHUNK_DONE_",
+         "LINOVA_CHUNK_GONE_",
+         "compact-panel-keyboard-setup-1.5.88"),
+        ("giant red pill back again",
+         "LinovaVM/Views/ContentView.swift",
+         ".frame(height: 44)",
+         ".frame(height: 88)",
+         "compact-panel-keyboard-setup-1.5.88"),
         ("ubuntu ssh map removed again",
          "LinovaVM/Services/SetupScript.swift",
          "ssh|openssh-server|openssh-client) echo openssh",

@@ -235,8 +235,30 @@ struct DisplayView: View {
                     // centre. Mac-style spring on exit.
                     VStack {
                         Spacer()
-                        HStack {
+                        HStack(spacing: 8) {
                             Spacer()
+                            // Fullscreen keyboard is ONE button
+                            // (1.5.88): tap opens the keyboard,
+                            // tap again hides it. Always
+                            // visible, key-sized, next to the
+                            // panels button.
+                            Button {
+                                withAnimation(.spring(
+                                    response: 0.4,
+                                    dampingFraction: 0.85)) {
+                                    keyboardFocused.toggle()
+                                }
+                            } label: {
+                                Image(systemName: keyboardFocused
+                                      ? "keyboard.chevron.compact.down"
+                                      : "keyboard")
+                                    .font(.footnote.weight(.bold))
+                                    .frame(width: 44, height: 44)
+                            }
+                            .liquidGlassInteractive(cornerRadius: 14)
+                            .accessibilityLabel(keyboardFocused
+                                ? "Убрать клавиатуру"
+                                : "Показать клавиатуру")
                             Button {
                                 withAnimation(.spring(
                                     response: 0.45,
@@ -251,8 +273,8 @@ struct DisplayView: View {
                             }
                             .liquidGlassInteractive(cornerRadius: 14)
                             .accessibilityLabel("Показать панельки")
-                            .padding(12)
                         }
+                        .padding(12)
                     }
                     .transition(.scale(scale: 0.8)
                         .combined(with: .opacity))

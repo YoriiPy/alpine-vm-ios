@@ -91,6 +91,15 @@ final class VMController: ObservableObject {
     private var installTail = ""
     private var installLineBuffer = ""
     private var installEchoLines: Set<String> = []
+    /// Highest setup chunk the guest confirmed executed
+    /// (LINOVA_CHUNK_DONE_<n>). The setup script is ~200
+    /// lines / >20 KB: blasting it into the serial tty in
+    /// one go overflows the guest canonical input queue
+    /// (~4 KB) while apk keeps the shell busy, lines are
+    /// silently dropped and install hangs on «подготовка»
+    /// with the guest silent 243 s (device, 1.5.87).
+    /// Chunks of <=2.6 KB, next only after guest ack.
+    private var setupChunkAcked = -1
     var installActive: Bool { !installTitle.isEmpty }
     static let installStageNames: [String: String] = [
         "update": "обновление списка пакетов (apk update)",
@@ -101,6 +110,7 @@ final class VMController: ObservableObject {
         "save": "сохранение на диск (lbu commit)",
         "session": "запуск рабочего стола",
         "checkpoint": "контрольная точка (lbu commit)",
+        "ubuntu": "Ubuntu-привычки и классический набор (apk)",
         "preset": "пакеты пресета (apk)",
         "presetsave": "сохранение пресета на диск (lbu commit)",
     ]
@@ -112,6 +122,12 @@ final class VMController: ObservableObject {
             parts.append("Linux на паузе")
         } else if installSilence >= 30 {
             parts.append("гость молчит \(installSilence) с")
+            if installSilence >= 120 {
+                // Honest diagnosis, not a fake hang verdict:
+                // long silence in TCI is usually apk waiting
+                // on network/DNS, or a wedged serial console.
+                parts.append("долгое молчание: сеть/apk в TCI или консоль гостя")
+            }
         }
         var text = parts.joined(separator: " · ")
         if !installLastLine.isEmpty {
@@ -185,6 +201,14 @@ final class VMController: ObservableObject {
         installLastOutputAt = Date()
         installSilence = 0
         installTail = String((installTail + text).suffix(1024))
+        if let r = installTail.range(
+            of: "LINOVA_CHUNK_DONE_", options: .backwards) {
+            let digits = installTail[r.upperBound...]
+                .prefix(while: { $0.isNumber })
+            if let n = Int(digits), n > setupChunkAcked {
+                setupChunkAcked = n
+            }
+        }
         // Latest stage marker in the tail wins; markers are
         // typed LINOVA_STAGE_""desktop in the guest command
         // so the echoed input line never contains them.
@@ -225,6 +249,7 @@ final class VMController: ObservableObject {
                 in: .whitespaces)
             if line.isEmpty || line.count > 140
                 || line.contains("LINOVA_STAGE_")
+                || line.contains("LINOVA_CHUNK_DONE_")
                 || installEchoLines.contains(line) {
                 continue
             }
@@ -2240,6 +2265,7 @@ final class VMController: ObservableObject {
         append("\n[Первая установка XFCE.]\n")
         bootStatus = "Первая установка XFCE идёт в госте (apk, несколько минут)…"
         firstSetupRunning = true
+        setupChunkAcked = -1
         firstSetupStartedAt = Date()
         firstSetupTail = ""
         beginInstall(title: "Первая установка XFCE",
@@ -2272,10 +2298,54 @@ final class VMController: ObservableObject {
             }
             self.xfceSetupListening = true
             self.xfceSetupTail = ""
-            for line in SetupScript.lines { self.send(line) }
-            if jit { self.send(SetupScript.warmupLine) }
+            await self.sendSetupChunks(jit: jit)
         }
         return true
+    }
+
+    /// Send SetupScript in <=2.6 KB chunks, each confirmed
+    /// by the guest (echo marker) before the next chunk.
+    /// Chunk boundaries never fall inside a heredoc: the
+    /// compat script heredoc is pre-split into appends.
+    private func sendSetupChunks(jit: Bool) async {
+        var chunks: [[String]] = []
+        var cur: [String] = []
+        var bytes = 0
+        var inHeredoc = false
+        for line in SetupScript.lines {
+            let n = line.utf8.count + 1
+            if !cur.isEmpty, !inHeredoc, bytes + n > 2600 {
+                chunks.append(cur); cur = []; bytes = 0
+            }
+            cur.append(line); bytes += n
+            if line.contains("<<'LINOVA_EOF'") { inHeredoc = true }
+            if line == "LINOVA_EOF" { inHeredoc = false }
+        }
+        if !cur.isEmpty { chunks.append(cur) }
+        Stability.journal(
+            "first setup: \(chunks.count) chunks, ack-gated")
+        for (idx, chunk) in chunks.enumerated() {
+            // Never blast a chunk at a closed command door
+            // (pause): dropped lines would wedge the ack.
+            while !guestAcceptsCommands {
+                guard firstSetupRunning, state == .running,
+                      !shuttingDown else { return }
+                try? await Task.sleep(nanoseconds: 500_000_000)
+            }
+            for line in chunk { _ = send(line) }
+            _ = send("echo LINOVA_CHUNK_\"\"DONE_\(idx)")
+            // Wait for the guest to actually execute this
+            // chunk (apk stages take minutes in TCI). Pause
+            // just waits; death/shutdown abandons the rest.
+            while setupChunkAcked < idx {
+                guard firstSetupRunning, state == .running,
+                      !shuttingDown else { return }
+                try? await Task.sleep(nanoseconds: 500_000_000)
+            }
+            Stability.journal(
+                "first setup chunk \(idx + 1)/\(chunks.count) acked")
+        }
+        if jit { _ = send(SetupScript.warmupLine) }
     }
 
     /// Queued first setup must survive a pause that lands

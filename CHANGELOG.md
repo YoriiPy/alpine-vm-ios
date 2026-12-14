@@ -1,13 +1,14 @@
 # История версий LinovaVM
 
 Нумерация с 2026-12-12: первая версия — **1.0**, дальше по значимым
-изменениям 1.1, 1.2, текущая — **1.5.87**. Старые теги GitHub
+изменениям 1.1, 1.2, текущая — **1.5.88**. Старые теги GitHub
 (v0.1.0…v0.1.8) не переписываются; соответствие — в таблице.
 Номер сборки (build) идёт отдельно и только растёт, чтобы обновление
 поверх старой версии всегда проходило.
 
 | Новая | Что это | Старые теги |
 |---|---|---|
+| **1.5.88** | 🎛️ Панель больше не гигантская: открытая панель — ровная сетка 4×2, все кнопки одного размера-клавиши 44 pt (как Ctrl/Alt/Esc), распределены по всей ширине, гигантской красной «Остановить» во всю ширину нет — компактная кнопка в своей ячейке; в полноэкранном режиме клавиатура — одна кнопка рядом с кнопкой панелек, тап открывает, тап скрывает. 🐧 Установка XFCE больше не молчит на «подготовке»: скрипт ~200 строк одним залпом переполнял входную очередь serial-tty гостя (~4 КБ), строки молча терялись, пока apk держал оболочку (гость молчал 243 с на устройстве); теперь порции ≤2,6 КБ, следующая только после подтверждения гостя, heredoc Ubuntu-обёрток разрезан на append-части, долгое молчание честно подписано «сеть/apk в TCI или консоль». Doctor контракт compact-panel-keyboard-setup-1.5.88 |
 | **1.5.87** | 🧑‍💻 Backend-классика Ubuntu→Alpine: nginx, apache2, mysql-server→mariadb, postgresql, redis-server→redis, docker.io→docker, nodejs/npm, python3-venv→py3-virtualenv, pip, composer, php, golang→go, rustc/cargo, openjdk17/21, certbot, fail2ban, supervisor, cron, rsync, ffmpeg, imagemagick, sqlite3, mongodb, rabbitmq, memcached; сервисы systemctl переводятся так же, базовая backend-классика ставится автоматически. Doctor контракт ubuntu-habits-1.5.86 расширен |
 | **1.5.86** | 🐧 Привычки Ubuntu в госте автоматически: apt/apt-get/dpkg/snap/systemctl/service/journalctl/ufw/sudo/lsb_release/hostnamectl/usermod/adduser переводятся на apk/OpenRC/doas, имена пакетов ssh→openssh, python3-pip→py3-pip, build-essential→build-base; классический набор Ubuntu Server ставится сам при первой установке (git, openssh, python3, pip, curl, wget, bash, nano, htop и сеть); prompt/motd/os-release Ubuntu-вид, Alpine честно под капотом. Doctor контракт ubuntu-habits-1.5.86 |
 | **1.5.85** | 🖥️ Графический Linux сам: первая установка XFCE больше не ждёт ручной кнопки — ставится автоматически при входе гостя, пока рабочий стол не доказан на телефоне; до доказанного XFCE запуск в TCI (с LocalDevVPN JIT висел на 4/7, чужой VPN случайно спасал уходом в TCI); apk update/установка XFCE повторяют при обрыве сети; integer scaling больше не урезает кадр в ландшафте до половины экрана. Doctor контракт auto-xfce-graphical-1.5.85 |
