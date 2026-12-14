@@ -38,8 +38,18 @@ final class VNCClient: ObservableObject {
     /// nobody interacts with the guest.
     var idleThrottled = false
     /// Wide settings: clipboard sync iOS ↔ guest (both ways).
-    /// Off = cut-text is consumed but never applied/sent.
-    var clipboardEnabled = true
+    /// Off = cut-text is consumed but never applied/sent,
+    /// and any pending desired text is dropped so turning
+    /// sync back on cannot deliver a stale paste.
+    var clipboardEnabled = true {
+        didSet {
+            guard !clipboardEnabled else { return }
+            inputLock.lock()
+            desiredClipboard = nil
+            sentClipboard = nil
+            inputLock.unlock()
+        }
+    }
 
     /// Stability caps for guest-controlled sizes. RFB rect and
     /// DesktopSize fields are 16-bit: a broken/hostile guest can
@@ -193,6 +203,22 @@ final class VNCClient: ObservableObject {
     private var heldKeys: Set<UInt32> = []
     private var heldPointerButtons: UInt8 = 0
     private var lastPointerPos = (x: 0, y: 0)
+    /// Clipboard desired vs sent, same disease as held
+    /// input: sendClipboard used to drop silently when the
+    /// gate was closed (pause) or fd was unpublished
+    /// (handshake/reconnect), and the async recheck dropped
+    /// it again — the user tapped "Вставить из буфера",
+    /// nothing recorded the intent, paste in the guest
+    /// quietly used whatever was there before. Desired is
+    /// recorded regardless of gate/fd and delivered on
+    /// gate-open/handshake; sent is only what this session
+    /// actually wrote and dies with it, so a reconnect
+    /// re-asserts. A guest ServerCutText is the newest
+    /// writer: it moves desired too, or the reconnect
+    /// replay would push stale iOS text over the guest's
+    /// fresher copy. Guarded by inputLock.
+    private var desiredClipboard: String?
+    private var sentClipboard: String?
 
     private func currentFD() -> Int32 {
         fdLock.lock()
@@ -214,6 +240,9 @@ final class VNCClient: ObservableObject {
     /// and send() FIFO keeps releases queued earlier ahead
     /// of these downs.
     private func replayDesiredInput() {
+        // Clipboard has its own gate/fd guards; deliver it
+        // on the same two doors (gate-open, handshake).
+        deliverDesiredClipboard()
         let socketFD = currentFD()
         inputLock.lock()
         guard inputGateOpen, socketFD >= 0 else {
@@ -337,6 +366,7 @@ final class VNCClient: ObservableObject {
         heldKeys.removeAll()
         heldPointerButtons = 0
         lastPointerButtons = 0
+        sentClipboard = nil
         inputLock.unlock()
         publishLock.lock()
         frameDirty = false
@@ -606,24 +636,62 @@ final class VNCClient: ObservableObject {
     static let typeTextCap = 65_536
 
     /// iOS clipboard -> guest clipboard (RFB ClientCutText).
-    /// Only the pasteboard read stays on the caller (main);
-    /// building the up-to-1 MB message used to copy the whole
-    /// text twice on main (Array(utf8) + header concat) and
-    /// froze the UI on a big paste. Construction now runs on
-    /// sendQueue, in order with every other send() block.
+    /// Only the pasteboard read stays on the caller (main).
+    /// The intent is recorded as desired even while paused
+    /// or mid-handshake; deliverDesiredClipboard sends it
+    /// when the guest can actually receive it.
     func sendClipboard() {
-        inputLock.lock()
-        let gateOpen = inputGateOpen
-        inputLock.unlock()
-        guard gateOpen, clipboardEnabled,
+        guard clipboardEnabled,
               let text = UIPasteboard.general.string else { return }
-        fdLock.lock()
-        let socketFD = fd
-        fdLock.unlock()
-        guard socketFD >= 0 else { return }
+        inputLock.lock()
+        desiredClipboard = text
+        inputLock.unlock()
+        deliverDesiredClipboard()
+    }
+
+    /// Send desired clipboard the guest does not have yet.
+    /// Construction runs on sendQueue, in order with every
+    /// other send() block: building the up-to-1 MB message
+    /// used to copy the whole text twice on main and froze
+    /// the UI on a big paste. Sent is claimed under
+    /// inputLock before queueing (idempotent replays), and
+    /// unclaimed if the async recheck finds the gate shut
+    /// or the session replaced, so the next door retries
+    /// instead of the paste vanishing.
+    private func deliverDesiredClipboard() {
+        guard clipboardEnabled else { return }
+        let socketFD = currentFD()
+        inputLock.lock()
+        guard inputGateOpen, socketFD >= 0,
+              let text = desiredClipboard,
+              text != sentClipboard else {
+            inputLock.unlock(); return
+        }
+        sentClipboard = text
+        inputLock.unlock()
         sendQueue.async { [weak self] in
             guard let self else { return }
-            let bytes = Array(text.utf8.prefix(Self.clipboardCap))
+            var bytes = Array(text.utf8.prefix(Self.clipboardCap))
+            if bytes.count == Self.clipboardCap {
+                // The cap can split a multi-byte scalar;
+                // a truncated tail is invalid UTF-8 for
+                // the guest. Drop the partial scalar.
+                var i = bytes.count - 1
+                var cont = 0
+                while i >= 0, cont < 3,
+                      (bytes[i] & 0xC0) == 0x80 {
+                    i -= 1; cont += 1
+                }
+                if i >= 0 {
+                    let lead = bytes[i]
+                    let need = lead < 0x80 ? 1
+                        : lead < 0xE0 ? 2
+                        : lead < 0xF0 ? 3 : 4
+                    if bytes.count - i < need {
+                        bytes.removeLast(bytes.count - i)
+                    }
+                }
+            }
             var msg: [UInt8] = [6, 0, 0, 0,
                                 UInt8((bytes.count >> 24) & 0xff),
                                 UInt8((bytes.count >> 16) & 0xff),
@@ -637,6 +705,14 @@ final class VNCClient: ObservableObject {
             self.fdLock.unlock()
             if gateOpen && stillCurrent {
                 self.send(&msg, to: socketFD)
+            } else {
+                // Unclaim only our own claim: a newer
+                // desired may already have replaced it.
+                self.inputLock.lock()
+                if self.sentClipboard == text {
+                    self.sentClipboard = nil
+                }
+                self.inputLock.unlock()
             }
         }
     }
@@ -804,6 +880,7 @@ final class VNCClient: ObservableObject {
             heldKeys.removeAll()
             heldPointerButtons = 0
             lastPointerButtons = 0
+            sentClipboard = nil
             inputLock.unlock()
         }
         shutdown(socketFD, Int32(SHUT_RDWR))
@@ -1056,8 +1133,25 @@ final class VNCClient: ObservableObject {
                 } else if len > 0 {
                     guard let data = recvExact(socketFD, generation: gen, len) else { return }
                     if clipboardEnabled,
-                   let text = String(bytes: data, encoding: .utf8) {
-                    DispatchQueue.main.async { UIPasteboard.general.string = text }
+                       let text = String(bytes: data, encoding: .utf8) {
+                        inputLock.lock()
+                        // Echo of our own ClientCutText:
+                        // the pasteboard already holds it,
+                        // rewriting only bumps changeCount.
+                        let echo = text == sentClipboard
+                            || text == desiredClipboard
+                        // Guest is the newest writer:
+                        // desired follows it, or a
+                        // reconnect replay would push
+                        // stale iOS text over this copy.
+                        desiredClipboard = text
+                        sentClipboard = text
+                        inputLock.unlock()
+                        if !echo {
+                            DispatchQueue.main.async {
+                                UIPasteboard.general.string = text
+                            }
+                        }
                     }
                 }
             default:

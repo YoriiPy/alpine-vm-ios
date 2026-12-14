@@ -266,10 +266,11 @@ struct SettingsView: View {
                     .foregroundStyle(.orange)
                 Button("🎮 Профиль «Игры GPU»: 960×540, динамическое разрешение") {
                     let mode = vm.config.graphicsMode
-                    vm.config.apply(.games)
-                    vm.config.graphicsMode = mode
-                    vm.config.resolution = .r960
-                    vm.config.dynamicResolution = true
+                    vm.applyProfile(.games) { cfg in
+                        cfg.graphicsMode = mode
+                        cfg.resolution = .r960
+                        cfg.dynamicResolution = true
+                    }
                 }
             }
             Text("Сейчас: \(vm.config.displayWidth)×\(vm.config.displayHeight). Динамическое разрешение — потолок выбранное, вниз по лестнице при просадке FPS и обратно при запасе, в любом профиле. Рендер — Metal.")
@@ -1024,8 +1025,8 @@ struct SettingsView: View {
             let data = (try? FileHandle(forReadingFrom: url))
                 .flatMap { try? $0.read(upToCount: 1_000_001) }
             if let data, data.count <= 1_000_000,
-               let name = vm.importProfile(data: data) {
-                importStatus = "Импортирован профиль «\(name)»"
+               let message = vm.importProfile(data: data) {
+                importStatus = message
             } else {
                 importStatus = "Не удалось импортировать: не файл профиля LinovaVM"
             }
@@ -1171,19 +1172,23 @@ private struct ProfilesSection: View {
                       spacing: 10) {
                 ForEach(Profile.optimizationCases, id: \.self) { p in
                     Button {
-                        if p == .custom {
-                            vm.applyCustomProfile()
-                        } else {
-                            vm.config.apply(p)
-                        }
+                        vm.applyProfile(p)
                     } label: {
                         VStack(alignment: .leading, spacing: 4) {
                             HStack {
                                 Image(systemName: p.icon)
                                 Spacer()
                                 if vm.config.profile == p {
-                                    Image(systemName: "checkmark.circle.fill")
-                                        .foregroundStyle(.green)
+                                    // Saved ≠ running: launch-bound
+                                    // fields of a profile picked
+                                    // mid-session wait for the
+                                    // next launch (clock), only
+                                    // the live half is active.
+                                    Image(systemName: vm.profilePendingNextLaunch
+                                          ? "clock.circle.fill"
+                                          : "checkmark.circle.fill")
+                                        .foregroundStyle(vm.profilePendingNextLaunch
+                                                         ? .orange : .green)
                                 }
                             }
                             Text(profileTitle(p))
@@ -1204,9 +1209,12 @@ private struct ProfilesSection: View {
             }
             .listRowInsets(EdgeInsets())
             .listRowBackground(Color.clear)
-            Text("Один тап.")
+            Text(vm.profilePendingNextLaunch
+                 ? "🟠 «\(vm.config.profileDisplayName)» сохранён: FPS, тепло и губернатор уже действуют, CPU/память/диск/JIT-кэш — после перезапуска приложения и Linux. Сейчас работает: \(vm.runningProfileText)."
+                 : "Один тап. Пока Linux работает, FPS/тепло/губернатор профиля действуют сразу, а CPU/память/диск/JIT-кэш — со следующего запуска.")
                 .font(.footnote)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(vm.profilePendingNextLaunch
+                                 ? .orange : .secondary)
         }
     }
 }

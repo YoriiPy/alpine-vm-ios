@@ -11,6 +11,7 @@ struct InboxView: View {
     @State private var showHistory = false
     @State private var showGuestFiles = false
     @State private var notice = ""
+    @State private var sending = false
 
     var body: some View {
         NavigationStack {
@@ -31,7 +32,7 @@ struct InboxView: View {
                         Button("🐧 В Linux") { send(item) }
                             .tint(.green)
                             .buttonStyle(.borderedProminent)
-                            .disabled(vm.state != .running)
+                            .disabled(vm.state != .running || sending)
                         ShareLink(item: item.url) {
                             Image(systemName: "square.and.arrow.up")
                         }
@@ -57,7 +58,7 @@ struct InboxView: View {
                     Text("История файлов: каждая версия до 10 МБ сохраняется автоматически (до 20 на файл), удаление и откат обратимы — кнопка часов сверху.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
-                    Text("Файлы до 2 МБ уходят в гостя через консоль в ~/Inbox без сети и SSH. Больше — через SCP после установки SSH-пресета.")
+                    Text("Файлы до 2 МБ уходят в гостя через консоль в /root/Inbox без сети и SSH, гость подтверждает размер и sha256. Больше — через SCP после установки SSH-пресета.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
@@ -95,18 +96,36 @@ struct InboxView: View {
     }
 
     private func send(_ item: InboxStore.Item) {
-        guard let lines = inbox.guestTransferLines(for: item) else {
+        guard !sending else { return }
+        guard let data = inbox.guestTransferData(for: item) else {
             notice = "Файл больше 2 МБ — передай через SCP: scp -P \(vm.config.sshPort) файл root@localhost:/root/Inbox/"
             return
         }
-        guard vm.sendLines(lines) else {
-            notice = vm.state == .running
-                ? vm.commandDoorRefusal
-                : "Linux не работает — сначала запусти VM."
-            return
+        // No dismiss-and-hope: the sheet stays until the
+        // guest itself confirms size+sha256 (or honestly
+        // says it could not). ✅ only on a guest verdict.
+        sending = true
+        notice = "Отправляю «\(item.name)» в /root/Inbox гостя…"
+        Task { @MainActor in
+            let outcome = await GuestFiles.transfer(
+                data: data, name: item.name,
+                toDir: InboxStore.guestDir, vm: vm) { phase in
+                notice = phase
+            }
+            sending = false
+            switch outcome {
+            case .confirmedSHA:
+                notice = "✅ «\(item.name)» в Linux (/root/Inbox), sha256 совпал."
+            case .confirmedSize:
+                notice = "✅ «\(item.name)» в Linux (/root/Inbox), подтверждён по размеру."
+            case .failed:
+                notice = "❌ «\(item.name)» не дошёл: гость не подтвердил файл."
+            case .unconfirmed(let reason):
+                notice = "⚠️ «\(item.name)»: \(reason)"
+            case .refused(let reason):
+                notice = reason
+            }
         }
-        notice = "Отправляю «\(item.name)» в ~/Inbox гостя…"
-        dismiss()
     }
 }
 

@@ -400,6 +400,33 @@ struct VMConfig: Codable, Equatable {
         return probe.presetSignature == presetSignature
     }
 
+    /// Fields frozen into the QEMU command line / pre-start
+    /// work at launch: changing them while the guest runs
+    /// changes nothing until the next launch (app restart —
+    /// one qemu_init per process). Everything else a profile
+    /// owns (FPS, governor, thermal, clipboard, mouse,
+    /// integer scaling, dynamic resolution, idle, auto-pause,
+    /// auto-snapshot-on-stop) is read live. Profile name is
+    /// excluded on purpose: a rename-only difference is not
+    /// a pending change. VMController compares the saved
+    /// config against the snapshot taken at launch so the UI
+    /// never claims a profile is running when only its live
+    /// half took effect.
+    var launchBoundSignature: String {
+        [String(cpuCores), String(memoryMB), String(diskGB),
+         String(jitCacheMB), String(enableNetwork),
+         String(sshForwarding), String(sshPort),
+         String(vncPort), String(enableGraphics),
+         graphicsMode.rawValue, resolution.rawValue,
+         String(enableSharedFolder), String(soundEnabled),
+         String(ghostMode), String(safeMode),
+         String(allowNoJITLaunch)].joined(separator: "|")
+    }
+
+    func launchBoundDiffers(from other: VMConfig) -> Bool {
+        launchBoundSignature != other.launchBoundSignature
+    }
+
     /// One tap = the whole detailed setup below. Never touches
     /// hardware graphics, sound experiment stays off, safe mode
     /// and ghost mode are left as the user set them.
@@ -639,7 +666,11 @@ enum Preset: String, CaseIterable {
         case .devTools:
             return "apk add build-base git curl wget nano htop"
         case .codeServer:
-            return "apk add code-server && code-server --bind-addr 127.0.0.1:8080 --auth none &"
+            // Braces: bare `apk add ... && code-server ... &`
+            // backgrounds the whole list, so the preset rc
+            // was 0 before apk even ran and lbu saved a
+            // half-installed preset as «установлен».
+            return "apk add code-server && { code-server --bind-addr 127.0.0.1:8080 --auth none >/dev/null 2>&1 & }"
         case .ssh:
             return "apk add openssh && rc-update add sshd && rc-service sshd start"
         case .office:

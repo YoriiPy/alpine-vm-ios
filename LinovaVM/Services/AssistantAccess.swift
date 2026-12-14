@@ -172,8 +172,7 @@ enum AssistantAccess {
             return "Первая установка запущена в госте."
         }
         if text.contains("спасение") {
-            await vm.rescue()
-            return "Спасение выполнено по состоянию VM."
+            return await vm.rescue()
         }
         if text.contains("капсула сессии") {
             return vm.sessionCapsule() != nil
@@ -200,7 +199,7 @@ enum AssistantAccess {
                 cfg.diskGB = n
                 cfg.sanitize()
                 vm.config = cfg
-                return "Диск: \(vm.config.diskGB) ГБ."
+                return "Диск: \(vm.config.diskGB) ГБ. Применится при запуске."
             }
             if text.contains("fps") || text.contains("фпс") {
                 cfg.fpsLimit = n
@@ -213,7 +212,7 @@ enum AssistantAccess {
                 cfg.jitCacheMB = n
                 cfg.sanitize()
                 vm.config = cfg
-                return "Кэш кода: \(vm.config.jitCacheMB) МБ."
+                return "Кэш кода: \(vm.config.jitCacheMB) МБ. Применится при запуске."
             }
         }
         if text.contains("разрешение") {
@@ -224,7 +223,7 @@ enum AssistantAccess {
             ]
             if let hit = presets.first(where: { text.contains($0.0) }) {
                 vm.config.resolution = hit.1
-                return "Разрешение: \(hit.1.rawValue)."
+                return "Разрешение: \(hit.1.rawValue). Потолок экрана применится при запуске; динамическое разрешение и полный экран ходят внутри запущенного."
             }
             return "Разрешение сейчас: \(vm.config.resolution.rawValue). Скажи, например, «разрешение 960»."
         }
@@ -289,9 +288,11 @@ enum AssistantAccess {
                 return "Пресет ставится в работающем Linux. Сначала запусти VM."
             }
             guard vm.installPreset(hit.1) else {
-                return vm.commandDoorRefusal
+                return vm.guestAcceptsCommands
+                    ? "Консоль гостя недоступна — пресет не отправлен."
+                    : vm.commandDoorRefusal
             }
-            return "Устанавливаю пресет «\(hit.1.rawValue)» в госте."
+            return "Устанавливаю пресет «\(hit.1.rawValue)» в госте, вердикт — в консоли."
         }
         if text.contains("ярлык") {
             if text.contains("добавь") {
@@ -301,11 +302,14 @@ enum AssistantAccess {
                 guard parts.count == 2 else {
                     return "Скажи: «добавь ярлык Терминал = xfce4-terminal»."
                 }
+                let before = vm.guestShortcuts.count
                 vm.addShortcut(name: String(parts[0])
                     .trimmingCharacters(in: .whitespaces),
                                command: String(parts[1])
                     .trimmingCharacters(in: .whitespaces))
-                return "Ярлык добавлен."
+                return vm.guestShortcuts.count > before
+                    ? "Ярлык добавлен."
+                    : "Ярлык не добавлен: пустое имя/команда или уже 50 ярлыков."
             }
             let all = GuestShortcut.builtins + vm.guestShortcuts
             if text.contains("удали") || text.contains("запусти") {
@@ -326,8 +330,12 @@ enum AssistantAccess {
                 guard vm.state == .running else {
                     return "Linux не работает. Ярлык не запущен."
                 }
-                vm.launchShortcut(hit)
-                return "Запускаю ярлык «\(hit.name)»."
+                guard vm.launchShortcut(hit) else {
+                    return vm.guestAcceptsCommands
+                        ? "Консоль гостя недоступна — ярлык не запущен."
+                        : vm.commandDoorRefusal
+                }
+                return "Команда ярлыка «\(hit.name)» отправлена в гость. Окно не подтверждено — смотри экран Linux и консоль."
             }
             return "Ярлыки: " + all.map(\.name).joined(separator: ", ") + "."
         }

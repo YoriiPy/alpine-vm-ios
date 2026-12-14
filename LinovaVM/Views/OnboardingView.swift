@@ -26,7 +26,7 @@ struct OnboardingView: View {
                         Text("Выбери профиль").font(.headline)
                         ForEach(Profile.onboardingCases, id: \.self) { p in
                             Button {
-                                vm.config.apply(p)
+                                vm.applyProfile(p)
                             } label: {
                                 HStack {
                                     VStack(alignment: .leading) {

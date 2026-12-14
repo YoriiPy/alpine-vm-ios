@@ -274,10 +274,45 @@ enum GuestControl {
             }
             let app = shellSafe(word(after: "в госте", in: text))
             guard !app.isEmpty else { return "Что открыть?" }
-            guard vm.send("runuser -u gasan -- env DISPLAY=:0 XDG_RUNTIME_DIR=/run/user/1000 \(app) >/dev/null 2>&1 &") else {
-                return vm.commandDoorRefusal
+            // Confirmed dispatch, not a claimed window:
+            // the guest checks the program and the desktop
+            // session exist before anything is launched,
+            // markers built by concatenation so the echoed
+            // command cannot fake them.
+            let output = await run(
+                "if ! command -v '\(app)' >/dev/null 2>&1; then "
+                + "echo LINOVA_OPEN_\"\"NOAPP; "
+                + "elif ! id gasan >/dev/null 2>&1; then "
+                + "echo LINOVA_OPEN_\"\"NOUSER; "
+                + "elif [ ! -S /tmp/.X11-unix/X0 ]; then "
+                + "echo LINOVA_OPEN_\"\"NODISPLAY; "
+                + "else runuser -u gasan -- env DISPLAY=:0 "
+                + "XDG_RUNTIME_DIR=/run/user/1000 '\(app)' "
+                + ">/dev/null 2>&1 & echo LINOVA_OPEN_\"\"SENT; fi",
+                vm: vm, timeout: 20, maxLines: 5, pollMs: 150)
+            if output.contains("LINOVA_OPEN_SENT") {
+                return "📤 Команда запуска отправлена гостю: "
+                    + "\(app). Окно не подтверждено — смотри "
+                    + "экран Linux."
             }
-            return "Открываю в госте: \(app)."
+            if output.contains("LINOVA_OPEN_NOAPP") {
+                return "В госте нет программы \(app). "
+                    + "Установи пакет: «установи пакет \(app)»."
+            }
+            if output.contains("LINOVA_OPEN_NOUSER") {
+                return "В госте нет пользователя gasan — первая "
+                    + "установка ещё не завершилась."
+            }
+            if output.contains("LINOVA_OPEN_NODISPLAY") {
+                return "Рабочий стол Linux ещё не запущен — "
+                    + "запускать негде. Дождись XFCE на экране."
+            }
+            if output.hasPrefix("Linux не работает")
+                || output.hasPrefix("Linux на паузе")
+                || output.hasPrefix("Linux выключается") {
+                return output
+            }
+            return "Не подтверждено гостем: " + output
         }
         return "Не поняла команду гостю. Спроси «все команды»."
     }

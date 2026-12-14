@@ -190,6 +190,10 @@ def load_texts(root):
         "LinovaVM/Services/JITManager.swift",
         "LinovaVM/Services/Stability.swift",
         "LinovaVM/Services/GuestControl.swift",
+        "LinovaVM/Services/GuestFiles.swift",
+        "LinovaVM/Services/InboxStore.swift",
+        "LinovaVM/Views/GuestFilesView.swift",
+        "LinovaVM/Views/InboxView.swift",
         "LinovaVM/Services/AssistantAccess.swift",
         "LinovaVM/Services/LocalAssistant.swift",
         "LinovaVM/Services/ShopiErrorReport.swift",
@@ -212,8 +216,11 @@ def load_texts(root):
         "LinovaVM/Services/LocalAI.swift",
         "LinovaVM/Views/AssistantChatView.swift",
         "LinovaVM/Views/CommandPaletteView.swift",
+        "LinovaVM/Views/LessonsView.swift",
         "LinovaVM/Services/VMReadiness.swift",
         "LinovaVM/Services/VNCClient.swift",
+        "LinovaVM/Services/GuestAudio.swift",
+        "LinovaVM/Services/DiskGrow.swift",
         "LinovaVM/Views/Glass.swift",
         "tests/doctor.py",
     ]
@@ -1377,6 +1384,409 @@ def contract_results(texts):
         and vm.count("retryPendingFirstSetup()") >= 4
         and vm.count("pendingFirstSetup = true") >= 4,
         "pending first setup survives pause at login; retried on every resume door")
+    # Guest resolution was three fire-and-forget xrandr
+    # lines: dynResIndex/fullscreenTarget committed before
+    # the guest resized, send Bool dropped, and one 10 s
+    # mismatch check disabled dynamic resolution for the
+    # session on transient causes (paused guest, X not up,
+    # getty eating the line, stale guestWidth on a dead
+    # VNC link, fullscreen superseding the pending step).
+    # One desired owner now: held until login + command
+    # door, judged only while the guest can answer,
+    # bounded re-assert, honest journal, index rollback.
+    add("resolution-desired-state",
+        "desiredResolution: (w: Int, h: Int)?" in vm
+        and "func setDesiredResolution" in vm
+        and "func deliverDesiredResolution" in vm
+        and "func verifyDesiredResolution" in vm
+        and "held: guest not ready" in vm
+        and "unconfirmed, re-assert" in vm
+        and "desiredResolutionAttempts < 3" in vm
+        and "после 3 попыток" in vm
+        and "dynResPending" not in vm
+        and vm.count("reassertDesiredResolution()") >= 6
+        and vm.count('desiredResolutionSource != "dyn"') >= 2
+        and 'setDesiredResolution(target, source: "fullscreen")' in vm
+        and 'setDesiredResolution(back, source: "restore")' in vm
+        and 'setDesiredResolution(mode, source: "dyn")' in vm
+        and "guard guestAcceptsCommands,\n              bootMilestones.contains(\"login\"),\n              vnc.connected else { return }" in vm,
+        "resolution desired until VNC proves resize; held pre-login/pause, judged only answerable, 3 attempts, rollback")
+    # Clipboard was fire-and-forget: sendClipboard dropped
+    # silently on closed gate / unpublished fd and again
+    # in the async recheck, so a paste tapped during pause
+    # or reconnect vanished with no record. Desired vs
+    # sent now, delivered on gate-open/handshake, sent
+    # dies with the session, guest ServerCutText moves
+    # desired (newest writer) and its echo does not
+    # rewrite the iOS pasteboard, disabling sync clears
+    # pending, the 1 MB cap never splits a scalar.
+    add("clipboard-desired-state",
+        "private var desiredClipboard: String?" in vnc
+        and "private var sentClipboard: String?" in vnc
+        and "desiredClipboard = text\n        inputLock.unlock()\n        deliverDesiredClipboard()" in vnc
+        and "desiredClipboard = text\n                        sentClipboard = text" in vnc
+        and "func deliverDesiredClipboard()" in vnc
+        and vnc.count("deliverDesiredClipboard()") >= 3
+        and "text != sentClipboard" in vnc
+        and "if self.sentClipboard == text" in vnc
+        and vnc.count("sentClipboard = nil") >= 3
+        and "let echo = text == sentClipboard" in vnc
+        and "if !echo" in vnc
+        and "guard !clipboardEnabled else { return }" in vnc,
+        "clipboard desired survives pause/handshake/reconnect; guest newest wins, echo suppressed, disable clears pending")
+    # Guest audio had no desired state: only interruption-
+    # ended was observed (route change promised in a comment
+    # only), engine was a let that a media-services reset
+    # killed forever, a failed restart was swallowed by try?,
+    # and a dead FIFO reader broke its loop silently while
+    # status claimed sound. Desired vs actual now: route /
+    # media-reset / engine-config observers, bounded recovery
+    # with full rebuild, bounded reader reopen, stop clears
+    # desired first so recovery cannot resurrect sound.
+    audio = strip_comments(texts.get(
+        "LinovaVM/Services/GuestAudio.swift", ""))
+    add("audio-desired-state",
+        "private var desiredPlaying = false" in audio
+        and "private var engine = AVAudioEngine()" in audio
+        and "desiredPlaying = false\n        stopFlag = true" in audio
+        and "desiredPlaying = true" in audio
+        and "AVAudioSession.routeChangeNotification" in audio
+        and ".oldDeviceUnavailable, .newDeviceAvailable" in audio
+        and "mediaServicesWereResetNotification" in audio
+        and 'reason: "media-reset", forceRebuild: true' in audio
+        and ".AVAudioEngineConfigurationChange" in audio
+        and "case .began:" in audio
+        and ".contains(.shouldResume)" in audio
+        and "func scheduleRecovery(reason: String" in audio
+        and "guard isDesired(gen: gen), ring != nil" in audio
+        and "recoveryAttempts < Self.maxRecoveryAttempts" in audio
+        and "recovered = buildEngine(ring: ring)" in audio
+        and "audio unrecovered reason=" in audio
+        and "reopens > Self.maxReaderReopens" in audio
+        and "audio reader died, reopen" in audio
+        and "try? self.engine.start()" not in audio
+        and "let engine = AVAudioEngine()" not in audio,
+        "audio desired survives route/media-reset/interruption; bounded rebuild+reader reopen, stop clears desired, honest Без звука")
+    # Raising diskGB only truncated the image file: MBR
+    # partition + FAT32 volume kept the old size forever
+    # (SetupScript creates /dev/vda1 once, Alpine has no
+    # fatresize), settings claimed capacity the guest never
+    # saw. DiskGrow grows both offline before QEMU, with an
+    # APFS pregrow clone + marker so a kill mid data-move
+    # restores and retries; validation/space skips boot
+    # old-size with a visible reason. SetupScript mkfs now
+    # only on just-created/blank partitions (old blkid-grep
+    # reformatted on transient blkid failure).
+    dg = strip_comments(texts.get(
+        "LinovaVM/Services/DiskGrow.swift", ""))
+    setup_txt = texts.get(
+        "LinovaVM/Services/SetupScript.swift", "")
+    add("disk-grow-honesty",
+        "DiskGrow.growIfNeeded(disk: paths.disk" in eng
+        and "onDiskStatus" in eng and "onDiskStatus" in vm
+        and "Диск не вырос" in eng
+        and ".pregrow" in dg and ".grow-pending" in dg
+        and "pregrow clone restored" in dg
+        and "orphan clone removed" in dg
+        and "try fm.copyItem(at: disk, to: pregrow)" in dg
+        and dg.index("copyItem(at: disk, to: pregrow)")
+            < dg.index("while pos > 0")
+        and "нет свободного места для безопасного роста диска" in dg
+        and "oldClusters >= 65525" in dg
+        and "extFlags & 0x0080 == 0" in dg
+        and "на диске несколько разделов" in dg
+        and "put32(&mbr, p0 + 12, UInt32(newCount))" in dg
+        and dg.index("try fh.synchronize()")
+            < dg.rindex("removeItem(at: marker)")
+        and "blkid -o value -s TYPE /dev/vda1" in setup_txt
+        and "grep -qi vfat || mkfs" not in setup_txt
+        and "не FAT, не форматирую" in setup_txt,
+        "diskGB grow reaches partition+FAT32 offline, clone+marker kill recovery, honest skip, mkfs only blank")
+    # Ghost/auto-snapshot failure was journal-only: start()
+    # discarded makeSnapshot's Bool and makeGhostBackup
+    # returned Void, so a failed pre-start clone (ENOSPC)
+    # booted the guest unprotected under settings that
+    # claimed a backup. And ghost state was memory-only:
+    # a kill mid-session or at the rollback alert orphaned
+    # the multi-GB backup forever (no offer next launch,
+    # next ghost start silently overwrote it; a start with
+    # the offer still pending overwrote it in-process too),
+    # rollback cloned the backup unverified. Now: outcome
+    # .ready/.noDisk/.failed, failure aborts start like
+    # restoreSnapshot's safety backup, armed+bytes+CRC
+    # persisted before boot, launch recovery re-offers /
+    # reclaims orphan / disarms missing, pending blocks
+    # start, reboot discards instead of resurrecting,
+    # rollback integrity gate like snapshots.
+    add("ghost-backup-honesty",
+        "private enum GhostBackupOutcome" in vm
+        and "func makeGhostBackup() async -> GhostBackupOutcome" in vm
+        and "outcome == .failed" in vm
+        and "Ghost-копия не сделана. Запуск отменён." in vm
+        and "Авто-бэкап не сделан. Запуск отменён." in vm
+        and 'let ok = await makeSnapshot(\n                named: "Авто перед запуском", autoBackup: true)' in vm
+        and "func persistGhostState()" in vm
+        and "d.set(ghostBackupReady, forKey: ghostArmedKey)" in vm
+        and vm.count("persistGhostState()") >= 5
+        and "func recoverGhostBackup()" in vm
+        and vm.count("recoverGhostBackup()") >= 2
+        and "guard !ghostRollbackPending else {" in vm
+        and "Сначала реши по ghost-откату." in vm
+        and "self?.ghostDiscardLocked()" in vm
+        and "expectedFP" in vm
+        and "резервная копия повреждена" in vm,
+        "ghost/autosnap failure aborts start; armed state persisted, kill re-offers, orphan reclaimed, pending blocks start, rollback CRC gate")
+    # Applying a profile while the guest ran relabelled the
+    # UI, moved the green checkmark and logged «применён»
+    # while CPU/RAM/disk/JIT-cache of the live guest never
+    # moved (only FPS/governor/thermal are live); the status
+    # bar showed the saved profile's CPU/RAM as running.
+    # Now one applyProfile door for every entry point,
+    # configAtLaunch snapshot (pre-planner, so shrink does
+    # not claim pending forever), pending = launch-bound
+    # signature differs while booting/running, clock icon
+    # instead of green check, honest message per state
+    # (download/JIT-wait joins this launch; stopped after
+    # the engine ran needs an app restart).
+    content = strip_comments(texts.get(
+        "LinovaVM/Views/ContentView.swift", ""))
+    palette = strip_comments(texts.get(
+        "LinovaVM/Views/CommandPaletteView.swift", ""))
+    chat = strip_comments(texts.get(
+        "LinovaVM/Views/AssistantChatView.swift", ""))
+    add("profile-apply-honesty",
+        "var launchBoundSignature" in cfg
+        and "func launchBoundDiffers(from other: VMConfig)" in cfg
+        and "String(cpuCores), String(memoryMB), String(diskGB)" in cfg
+        and "@Published private(set) var configAtLaunch" in vm
+        and "configAtLaunch = config" in vm
+        and vm.count("configAtLaunch = nil") >= 2
+        and "var profilePendingNextLaunch" in vm
+        and "config.launchBoundDiffers(from: atLaunch)" in vm
+        and "func applyProfile(_ p: Profile" in vm
+        and "только после перезапуска приложения и Linux" in vm
+        and "подхватится этим запуском Linux" in vm
+        and "Движок уже отработал в этом процессе" in vm
+        and "func applyCustomProfile() -> String" in vm
+        and "profileApplyMessage(name: config.profileDisplayName)" in vm
+        and "vm.config.apply(" not in settings
+        and "vm.config.apply(" not in palette
+        and "vm.config.apply(" not in chat
+        and "vm.applyProfile(p)" in settings
+        and "vm.applyProfile(profile)" in palette
+        and "appendResult(vm.applyProfile(profile))" in chat
+        and "clock.circle.fill" in settings
+        and "vm.profilePendingNextLaunch" in settings
+        and "Text(vm.runningProfileText)" in content
+        and "при запуске" in vm,
+        "profile apply while running: live half now, launch-bound pending with clock + honest message, status bar shows running profile")
+    # Inbox transfer was fire-and-forget (sendLines ok ->
+    # «Отправляю…» + dismiss, guest verdict never read:
+    # shell busy/disk full/decode failure all looked sent),
+    # GuestFiles check was `ls -l` output containing the
+    # name (pre-existing or truncated-to-zero same-name
+    # file passed, slow TCI timeout failed a landing
+    # file), and `base64 -d > dest` truncated the previous
+    # file before any check. Now one GuestFiles.transfer
+    # for both doors: token-unique .b64/.part + heredoc
+    # delimiter, guest decodes to .part, compares
+    # size+sha256 itself, mv into place only on match
+    # (same-name directory rejected), concatenation-built
+    # verdict markers, pause waits for the command door
+    # instead of burning the verify timeout, timeout =
+    # unconfirmed (never retried: a second verify would
+    # false-fail after a real mv), partial send re-sends
+    # the delimiter so the shell is not poisoned, inbox
+    # sheet stays for the verdict instead of dismissing.
+    gf = strip_comments(texts.get(
+        "LinovaVM/Services/GuestFiles.swift", ""))
+    inbox_store = strip_comments(texts.get(
+        "LinovaVM/Services/InboxStore.swift", ""))
+    gf_view = strip_comments(texts.get(
+        "LinovaVM/Views/GuestFilesView.swift", ""))
+    inbox_view = strip_comments(texts.get(
+        "LinovaVM/Views/InboxView.swift", ""))
+    inbox_send = func_body(inbox_view,
+                           "private func send(_ item") or ""
+    add("transfer-confirmation-honesty",
+        "enum TransferOutcome" in gf
+        and "case unconfirmed(String)" in gf
+        and "case refused(String)" in gf
+        and '".b64-" + token' in gf
+        and '".part-" + token' in gf
+        and '"ALPINE_EOF_" + token.uppercased()' in gf
+        and "SHA256.hash(data: data)" in gf
+        and '[ \\"$h\\" = \\"\\(sha)\\" ]' in gf
+        and '[ -d \\(quote(dest)) ]' in gf
+        and 'echo LINOVA_XFER_\\"\\"OK_SHA' in gf
+        and 'echo LINOVA_XFER_\\"\\"OK_SIZE' in gf
+        and 'echo LINOVA_XFER_\\"\\"FAIL' in gf
+        and "func transferVerdict(fromGuestOutput" in gf
+        and "vm.send(plan.delimiter)" in gf
+        and "передача не подтверждена" in gf
+        and 'output.hasPrefix("Linux на паузе")' in gf
+        and "60.0 + Double(plan.size) / 16384.0" in gf
+        and "guestTransferLines" not in inbox_store
+        and "guestTransferLines" not in inbox_view
+        and "uploadLines" not in gf
+        and "uploadLines" not in gf_view
+        and "GuestFiles.transfer(" in gf_view
+        and "ls -l" not in gf_view
+        and "GuestFiles.transfer(" in inbox_send
+        and "dismiss()" not in inbox_send
+        and "sha256 совпал" in inbox_send
+        and "Не подтверждено гостем" in gf_view,
+        "transfer check only on guest size+sha256 verdict; .part+mv, token temps/delimiter, pause waits, timeout unconfirmed, inbox waits for verdict")
+    # GuestFiles folder/delete judged by contains("OK"):
+    # mkdir of an existing folder named OK (or any error
+    # naming OK) passed as created, a failing rm likewise;
+    # download trusted the stale listing size only (same-
+    # size rewrite mid-download saved as whole); open-in-
+    # guest and the assistant launch were fire-and-forget
+    # vm.send with «Открываю…» even with no file, no
+    # xdg-open, no desktop. Now rc+postcondition verdict
+    # markers (concatenation-built, exact line), download
+    # probes fresh guest size+sha256 before chunks and
+    # saves nothing on mismatch, open checks file/xdg-
+    # open/user/X socket in the guest and claims only
+    # confirmed dispatch, never a window.
+    add("guest-files-honesty",
+        'contains("OK")' not in gf
+        and "func fsVerdict(fromGuestOutput" in gf
+        and 'line == "LINOVA_FS_OK"' in gf
+        and 'echo LINOVA_FS_\\"\\"OK' in gf
+        and 'echo LINOVA_FS_\\"\\"FAIL_$rc' in gf
+        and "[ -d \\(path) ]" in gf
+        and "[ ! -e \\(path) ]" in gf
+        and "[ ! -L \\(path) ]" in gf
+        and "Не подтверждено гостем" in gf
+        and "func downloadProbe(fromGuestOutput" in gf
+        and "LINOVA_DL_META" in gf
+        and "probe.size == entry.size" in gf
+        and "localSHA != probe.sha256" in gf
+        and "shaVerified" in gf
+        and "sha256 совпал" in gf_view
+        and "await GuestFiles" in gf_view
+        and "Открываю «" not in gf_view
+        and "LINOVA_OPEN_NODISPLAY" in gf
+        and "LINOVA_OPEN_NOXDG" in gf
+        and "Команда открытия" in gf
+        and "LINOVA_OPEN_NOAPP" in guest
+        and "Команда запуска отправлена гостю" in guest
+        and "Открываю в госте" not in guest,
+        "folder/delete on rc+postcondition verdict, download guest sha256 probe, open confirmed dispatch only")
+    # Remaining fire-and-forget doors promised results
+    # with no guest verdict: lessons checked expect
+    # against the whole console history (the echoed
+    # command and boot text pass them unrun), GuestFiles
+    # .list rendered a missing/unreadable folder and a
+    # pause refusal as «папка пустая» (glob over nothing
+    # == empty, error sniffed only in the first line),
+    # preset/rescue/phone-profile printed «установлен и
+    # сохранён»/«сохранена»/«применён» unconditionally
+    # (code-server preset rc was 0 before apk ran: bare
+    # `a && b &` backgrounds the list), shortcut launch
+    # claimed «Запускаю» on pause with no program/desktop
+    # check, assistant claimed rescue done on refusal.
+    # Now: lessons judge only fresh GuestControl output,
+    # list needs LINOVA_LIST_OK (NODIR/DENIED named, no
+    # marker = unconfirmed), preset/rescue verdicts are
+    # conditional on rc/lbu in the guest, shortcut checks
+    # X0+program in the guest and returns sent-or-not,
+    # phone profile judges config-file postcondition.
+    lessons = strip_comments(texts.get(
+        "LinovaVM/Views/LessonsView.swift", ""))
+    setup_raw = strip_comments(texts.get(
+        "LinovaVM/Services/SetupScript.swift", ""))
+    add("fire-and-forget-honesty",
+        "GuestControl.run(" in lessons
+        and "freshOutput[lesson.id] = output" in lessons
+        and "consoleStore" not in lessons
+        and "Команда отправлена. Подожди" not in lessons
+        and 'echo LINOVA_LIST_\\"\\"NODIR' in gf
+        and 'echo LINOVA_LIST_\\"\\"DENIED' in gf
+        and 'echo LINOVA_LIST_\\"\\"OK' in gf
+        and 'lines.contains("LINOVA_LIST_OK")' in gf
+        and "Список не подтверждён гостем" in gf
+        and 'first.contains("denied")' not in gf
+        and "__linova_preset_rc=$?" in vm
+        and "пресет НЕ установлен" in vm
+        and "echo [пресет установлен и сохранён]" not in vm
+        and "func rescue() async -> String" in vm
+        and "echo [контрольная точка сохранена]" not in vm
+        and "func launchShortcut(_ shortcut: GuestShortcut) -> Bool" in vm
+        and "elif ! command -v \\(quoted)" in vm
+        and "[ ! -S /tmp/.X11-unix/X0 ]" in vm
+        and "окно не подтверждено" in vm
+        and "{ code-server --bind-addr" in cfg
+        and "--auth none &" not in cfg
+        and "return await vm.rescue()" in assistant
+        and "Спасение выполнено" not in assistant
+        and "guard vm.launchShortcut(hit)" in assistant
+        and "Запускаю ярлык" not in assistant
+        and "guestShortcuts.count > before" in assistant
+        and 'if vm.send(input) { input = "" }' in content
+        and "Телефонный режим XFCE НЕ" in setup_raw
+        and "[ -f /home/gasan/.config/xfce4/xfconf/xfce-perchannel-xml/xsettings.xml ]" in setup_raw,
+        "lessons fresh-output only, list OK/NODIR/DENIED verdict, preset/rescue/shortcut/phone conditional guest verdicts, assistant claims only sent/confirmed")
+    # GuestFiles.list size 0 was two lies in one: wc
+    # failure (vanished mid-listing, read error) fell
+    # back to `|| echo 0`, indistinguishable from an
+    # empty file, and download compared the fresh probe
+    # against that fake 0 — «обнови список» looped
+    # forever. Now wc failure is "?" -> sizeKnown=false
+    # -> «размер неизвестен», download defers to the
+    # probe as first truth (same 256K limit on it), and
+    # a failing probe wc is LINOVA_DL_UNREADABLE, not a
+    # blind download or a vague unconfirmed.
+    add("guest-file-unknown-size",
+        "var sizeKnown: Bool = true" in gf
+        and "размер неизвестен" in gf
+        and "|| echo 0" not in gf
+        and "|| s='?'" in gf
+        and "sizeKnown: size != nil" in gf
+        and "guard !entry.sizeKnown" in gf
+        and "let effectiveSize = probe.size" in gf
+        and "guard probe.size <= downloadLimit" in gf
+        and "LINOVA_DL_UNREADABLE" in gf
+        and "size >= 0 else { continue }" in gf,
+        "wc failure is unknown size, never fake empty; download probe is truth with limit, unreadable named")
+    # Assistant pause/resume/stop claimed results the
+    # VMController guards could silently refuse: state
+    # stays .running through pause and shutdown, so
+    # «Linux на паузе»/«продолжил»/«Выключаю» printed
+    # for a dead guest, a shutting-down guest, a resume
+    # the dead JIT tunnel immediately re-paused, and a
+    # resume with no pause at all. Now pause/resume/
+    # stop return outcomes, the chat judges by outcome,
+    # and LocalAssistant sees guestPaused/shuttingDown
+    # before promising anything.
+    chat = strip_comments(texts.get(
+        "LinovaVM/Views/AssistantChatView.swift", ""))
+    local = strip_comments(texts.get(
+        "LinovaVM/Services/LocalAssistant.swift", ""))
+    add("pause-resume-stop-honesty",
+        "enum StopOutcome" in vm
+        and "func stop() -> StopOutcome" in vm
+        and "enum PauseOutcome" in vm
+        and "func pause() -> PauseOutcome" in vm
+        and "enum ResumeOutcome" in vm
+        and "func resume() -> ResumeOutcome" in vm
+        and "return .heldByTunnel" in vm
+        and "return wasPaused ? .resumed : .wasNotPaused" in vm
+        and "var guestPaused: Bool" in vm
+        and "var guestPaused: Bool = false" in local
+        and "var shuttingDown: Bool = false" in local
+        and "Linux и так работает, паузы нет" in local
+        and "Linux уже выключается" in local
+        and "guestPaused: vm.guestPaused" in chat
+        and "switch vm.stop()" in chat
+        and "switch vm.pause()" in chat
+        and "switch vm.resume()" in chat
+        and "Паузу не снял: JIT-туннель не стабилен" in chat
+        and 'appendResult("Linux продолжил работу.")' in chat
+        and "vm.pause()\n            appendResult" not in chat,
+        "pause/resume/stop outcomes judged in chat, assistant context carries pause/shutdown truth")
     return out
 
 def mutant_results(texts):
@@ -1675,7 +2085,7 @@ def mutant_results(texts):
          "ghost-atomic-clone"),
         ("ghost backup failure keeps stale ready flag",
          "LinovaVM/Services/VMController.swift",
-         "ghostBackupReady = false\n            append(\"[Ghost: не удалось",
+         "ghostBackupReady = false\n            ghostBackupBytes = 0\n            ghostBackupFingerprint = nil\n            persistGhostState()\n            append(\"[Ghost: не удалось",
          "append(\"[Ghost: не удалось",
          "ghost-atomic-clone"),
         ("seed manifest rehashes landed mix again",
@@ -1808,6 +2218,271 @@ def mutant_results(texts):
          "vm.stop()",
          'vm.send("poweroff")',
          "poweroff-single-door"),
+        ("resolution judge gate removed again",
+         "LinovaVM/Services/VMController.swift",
+         "guard guestAcceptsCommands,\n              bootMilestones.contains(\"login\"),\n              vnc.connected else { return }",
+         "guard true else { return }",
+         "resolution-desired-state"),
+        ("resolution retry unbounded again",
+         "LinovaVM/Services/VMController.swift",
+         "desiredResolutionAttempts < 3",
+         "desiredResolutionAttempts < 99",
+         "resolution-desired-state"),
+        ("fullscreen desired commit back",
+         "LinovaVM/Services/VMController.swift",
+         'setDesiredResolution(target, source: "fullscreen")',
+         "sendGuestResolution(target)",
+         "resolution-desired-state"),
+        ("clipboard desired record removed",
+         "LinovaVM/Services/VNCClient.swift",
+         "        desiredClipboard = text\n        inputLock.unlock()\n        deliverDesiredClipboard()",
+         "        inputLock.unlock()\n        deliverDesiredClipboard()",
+         "clipboard-desired-state"),
+        ("clipboard guest-newest removed",
+         "LinovaVM/Services/VNCClient.swift",
+         "                        desiredClipboard = text\n                        sentClipboard = text",
+         "                        sentClipboard = text",
+         "clipboard-desired-state"),
+        ("clipboard echo suppression removed",
+         "LinovaVM/Services/VNCClient.swift",
+         "                        if !echo {",
+         "                        if true {",
+         "clipboard-desired-state"),
+        ("audio route observer removed",
+         "LinovaVM/Services/GuestAudio.swift",
+         "AVAudioSession.routeChangeNotification",
+         "AVAudioSession.silenceSecondaryAudioHintNotification",
+         "audio-desired-state"),
+        ("audio media-reset rebuild removed",
+         "LinovaVM/Services/GuestAudio.swift",
+         'reason: "media-reset", forceRebuild: true',
+         'reason: "media-reset", forceRebuild: false',
+         "audio-desired-state"),
+        ("audio stop keeps desired",
+         "LinovaVM/Services/GuestAudio.swift",
+         "        desiredPlaying = false\n        stopFlag = true",
+         "        stopFlag = true",
+         "audio-desired-state"),
+        ("audio recovery unbounded again",
+         "LinovaVM/Services/GuestAudio.swift",
+         "recoveryAttempts < Self.maxRecoveryAttempts",
+         "recoveryAttempts < 99",
+         "audio-desired-state"),
+        ("audio reader reopen unbounded again",
+         "LinovaVM/Services/GuestAudio.swift",
+         "reopens > Self.maxReaderReopens",
+         "reopens > 9999",
+         "audio-desired-state"),
+        ("ghost failure boots anyway again",
+         "LinovaVM/Services/VMController.swift",
+         "if outcome == .failed {",
+         "if outcome == .noDisk {",
+         "ghost-backup-honesty"),
+        ("autosnap failure boots anyway again",
+         "LinovaVM/Services/VMController.swift",
+         "Авто-бэкап не сделан. Запуск отменён.",
+         "Авто-бэкап не сделан.",
+         "ghost-backup-honesty"),
+        ("ghost armed state not persisted again",
+         "LinovaVM/Services/VMController.swift",
+         "d.set(ghostBackupReady, forKey: ghostArmedKey)",
+         "d.set(false, forKey: ghostArmedKey)",
+         "ghost-backup-honesty"),
+        ("ghost recovery not called at launch again",
+         "LinovaVM/Services/VMController.swift",
+         "        recoverGhostBackup()\n        startJITMonitor()",
+         "        startJITMonitor()",
+         "ghost-backup-honesty"),
+        ("pending ghost offer overwritten by start again",
+         "LinovaVM/Services/VMController.swift",
+         "guard !ghostRollbackPending else {",
+         "guard true else {",
+         "ghost-backup-honesty"),
+        ("disk grow not called again",
+         "LinovaVM/Services/Engine.swift",
+         "DiskGrow.growIfNeeded(disk: paths.disk",
+         "DiskGrow.growIfNeeded(disk: paths.serialSocket",
+         "disk-grow-honesty"),
+        ("disk grow skip silent again",
+         "LinovaVM/Services/Engine.swift",
+         "Диск не вырос",
+         "Диск вырос",
+         "disk-grow-honesty"),
+        ("pregrow clone removed",
+         "LinovaVM/Services/DiskGrow.swift",
+         "try fm.copyItem(at: disk, to: pregrow)",
+         "try fm.copyItem(at: disk, to: marker)",
+         "disk-grow-honesty"),
+        ("disk grow space check removed",
+         "LinovaVM/Services/DiskGrow.swift",
+         "нет свободного места для безопасного роста диска",
+         "места хватит",
+         "disk-grow-honesty"),
+        ("setup mkfs on blkid failure again",
+         "LinovaVM/Services/SetupScript.swift",
+         "не FAT, не форматирую",
+         "не FAT, форматирую",
+         "disk-grow-honesty"),
+        ("ghost rollback integrity gate removed",
+         "LinovaVM/Services/VMController.swift",
+         "резервная копия повреждена",
+         "резервная копия проверена",
+         "ghost-backup-honesty"),
+        ("profile pending compares planner output again",
+         "LinovaVM/Services/VMController.swift",
+         "config.launchBoundDiffers(from: atLaunch)",
+         "config.launchBoundDiffers(from: launchedConfig ?? atLaunch)",
+         "profile-apply-honesty"),
+        ("profile apply claims live again",
+         "LinovaVM/Services/VMController.swift",
+         "только после перезапуска приложения и Linux",
+         "уже действует на работающем госте",
+         "profile-apply-honesty"),
+        ("settings profile bypasses applyProfile again",
+         "LinovaVM/Views/SettingsView.swift",
+         "vm.applyProfile(p)",
+         "vm.config.apply(p)",
+         "profile-apply-honesty"),
+        ("pending clock icon removed",
+         "LinovaVM/Views/SettingsView.swift",
+         "clock.circle.fill",
+         "checkmark.circle.fill",
+         "profile-apply-honesty"),
+        ("launch snapshot not taken again",
+         "LinovaVM/Services/VMController.swift",
+         "configAtLaunch = config",
+         "configAtLaunch = nil",
+         "profile-apply-honesty"),
+        ("transfer sha compare removed",
+         "LinovaVM/Services/GuestFiles.swift",
+         '[ \\"$h\\" = \\"\\(sha)\\" ]',
+         '[ \\"$h\\" = \\"x\\" ]',
+         "transfer-confirmation-honesty"),
+        ("transfer part file removed",
+         "LinovaVM/Services/GuestFiles.swift",
+         '".part-" + token',
+         '".tmp-" + token',
+         "transfer-confirmation-honesty"),
+        ("transfer delimiter not unique again",
+         "LinovaVM/Services/GuestFiles.swift",
+         '"ALPINE_EOF_" + token.uppercased()',
+         '"ALPINE_EOF"',
+         "transfer-confirmation-honesty"),
+        ("transfer unconfirmed collapsed to failure",
+         "LinovaVM/Services/GuestFiles.swift",
+         "передача не подтверждена",
+         "передача не удалась",
+         "transfer-confirmation-honesty"),
+        ("inbox fire-and-forget again",
+         "LinovaVM/Views/InboxView.swift",
+         "GuestFiles.transfer(",
+         "vm.sendLines(",
+         "transfer-confirmation-honesty"),
+        ("guest files ls-name check again",
+         "LinovaVM/Views/GuestFilesView.swift",
+         "GuestFiles.transfer(",
+         "vm.sendLines(",
+         "transfer-confirmation-honesty"),
+        ("folder contains OK again",
+         "LinovaVM/Services/GuestFiles.swift",
+         'line == "LINOVA_FS_OK"',
+         'line.contains("OK")',
+         "guest-files-honesty"),
+        ("delete postcondition removed",
+         "LinovaVM/Services/GuestFiles.swift",
+         "[ ! -e \\(path) ]",
+         "[ -e \\(path) ]",
+         "guest-files-honesty"),
+        ("download sha compare removed",
+         "LinovaVM/Services/GuestFiles.swift",
+         "localSHA != probe.sha256",
+         "localSHA != localSHA",
+         "guest-files-honesty"),
+        ("download stale size trusted again",
+         "LinovaVM/Services/GuestFiles.swift",
+         "probe.size == entry.size",
+         "probe.size == probe.size",
+         "guest-files-honesty"),
+        ("open display check removed",
+         "LinovaVM/Services/GuestFiles.swift",
+         "LINOVA_OPEN_NODISPLAY",
+         "LINOVA_OPEN_SENT",
+         "guest-files-honesty"),
+        ("assistant claims window again",
+         "LinovaVM/Services/GuestControl.swift",
+         "Команда запуска отправлена гостю",
+         "Открываю в госте",
+         "guest-files-honesty"),
+        ("lesson checks whole console again",
+         "LinovaVM/Views/LessonsView.swift",
+         "freshOutput[lesson.id] = output",
+         "freshOutput[lesson.id] = vm.consoleStore.text",
+         "fire-and-forget-honesty"),
+        ("list OK verdict removed",
+         "LinovaVM/Services/GuestFiles.swift",
+         'lines.contains("LINOVA_LIST_OK")',
+         'lines.contains("LINOVA_LIST_OKK")',
+         "fire-and-forget-honesty"),
+        ("preset rc ignored again",
+         "LinovaVM/Services/VMController.swift",
+         "__linova_preset_rc=$?",
+         "__linova_preset_rc=0",
+         "fire-and-forget-honesty"),
+        ("rescue verdict dropped again",
+         "LinovaVM/Services/VMController.swift",
+         "func rescue() async -> String",
+         "func rescue() async",
+         "fire-and-forget-honesty"),
+        ("shortcut program check removed",
+         "LinovaVM/Services/VMController.swift",
+         "elif ! command -v \\(quoted)",
+         "elif false && ! command -v \\(quoted)",
+         "fire-and-forget-honesty"),
+        ("assistant claims rescue again",
+         "LinovaVM/Services/AssistantAccess.swift",
+         "return await vm.rescue()",
+         "_ = await vm.rescue(); return \"Спасение выполнено\"",
+         "fire-and-forget-honesty"),
+        ("code-server preset backgrounds apk again",
+         "LinovaVM/Models/VMConfig.swift",
+         "{ code-server --bind-addr",
+         "code-server --bind-addr",
+         "fire-and-forget-honesty"),
+        ("list wc failure fake empty again",
+         "LinovaVM/Services/GuestFiles.swift",
+         "|| s='?'", "|| s=0",
+         "guest-file-unknown-size"),
+        ("unknown size rendered as bytes again",
+         "LinovaVM/Services/GuestFiles.swift",
+         "размер неизвестен", "0 байт",
+         "guest-file-unknown-size"),
+        ("download probe limit removed",
+         "LinovaVM/Services/GuestFiles.swift",
+         "guard probe.size <= downloadLimit",
+         "guard probe.size <= probe.size",
+         "guest-file-unknown-size"),
+        ("probe unreadable marker removed",
+         "LinovaVM/Services/GuestFiles.swift",
+         "LINOVA_DL_UNREADABLE", "LINOVA_DL_META",
+         "guest-file-unknown-size"),
+        ("resume tunnel hold claimed resumed again",
+         "LinovaVM/Services/VMController.swift",
+         "return .heldByTunnel", "return .resumed",
+         "pause-resume-stop-honesty"),
+        ("chat pause outcome dropped again",
+         "LinovaVM/Views/AssistantChatView.swift",
+         "switch vm.pause() {", "switch vm.resume() {",
+         "pause-resume-stop-honesty"),
+        ("assistant pause context removed",
+         "LinovaVM/Services/LocalAssistant.swift",
+         "var guestPaused: Bool = false",
+         "var guestPaused: Bool = true",
+         "pause-resume-stop-honesty"),
+        ("phone profile postcondition removed",
+         "LinovaVM/Services/SetupScript.swift",
+         "Телефонный режим XFCE НЕ",
+         "Телефонный режим XFCE",
+         "fire-and-forget-honesty"),
     ]
     for name, rel, old, new, contract in mutants:
         mutated = dict(texts)
@@ -1928,7 +2603,7 @@ USER_ACTIONS = [
      "scripts/ci-build-ipa.sh", "unsafe framework names",
      "имена фреймворков валидируются перед project.yml"),
     ("повторный старт со звуком после JIT-гейта", "common",
-     "LinovaVM/Services/GuestAudio.swift", "engine.detach(node)",
+     "LinovaVM/Services/GuestAudio.swift", "fresh.detach(node)",
      "один reader/node, нет UAF кольца"),
     ("гость не читает serial, передача файла", "common",
      "LinovaVM/Services/Engine.swift", "sendPendingBytes",

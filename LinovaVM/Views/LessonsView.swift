@@ -51,6 +51,14 @@ struct LessonsView: View {
     @Environment(\.dismiss) var dismiss
     @AppStorage("lessonsDone") private var doneRaw = ""
     @State private var notice = ""
+    /// Fresh guest output per lesson, captured between
+    /// GuestControl's markers for THIS run only. Checking
+    /// the whole console history passed lessons nobody ran:
+    /// the echoed command itself contains expect («echo
+    /// privet-alpine»), and boot output contains «/»,
+    /// «root», «Filesystem» before any lesson starts.
+    @State private var freshOutput: [String: String] = [:]
+    @State private var runningId: String?
 
     private var done: Set<String> {
         Set(doneRaw.split(separator: ",").map(String.init))
@@ -83,14 +91,16 @@ struct LessonsView: View {
                             .padding(6)
                             .liquidGlass(cornerRadius: 8)
                         HStack {
-                            Button("▶️ Выполнить") {
-                                vm.send(lesson.command)
-                                notice = "Команда отправлена. Подожди секунду и нажми «Проверить»."
+                            Button(runningId == lesson.id
+                                   ? "⏳ Выполняю…" : "▶️ Выполнить") {
+                                run(lesson)
                             }
                             .buttonStyle(.borderedProminent)
-                            .disabled(vm.state != .running)
+                            .disabled(vm.state != .running
+                                      || runningId != nil)
                             Button("✅ Проверить") { check(lesson) }
                                 .buttonStyle(.bordered)
+                                .disabled(runningId != nil)
                         }
                     }
                     .padding(.vertical, 4)
@@ -105,15 +115,44 @@ struct LessonsView: View {
         }
     }
 
+    private func run(_ lesson: Lesson) {
+        runningId = lesson.id
+        notice = "Выполняю «\(lesson.title)» в госте…"
+        Task { @MainActor in
+            let output = await GuestControl.run(
+                lesson.command, vm: vm, timeout: 30,
+                maxLines: 60, pollMs: 150)
+            runningId = nil
+            // Refusal/timeout is not a checkable answer:
+            // the command was not sent, or may still be
+            // running — neither «отправлена» nor a pass.
+            if output.hasPrefix("Linux не работает")
+                || output.hasPrefix("Linux на паузе")
+                || output.hasPrefix("Linux выключается")
+                || output.hasPrefix("Гость не ответил")
+                || output.hasPrefix("Команда отменена") {
+                freshOutput[lesson.id] = nil
+                notice = output
+                return
+            }
+            freshOutput[lesson.id] = output
+            notice = "Гость ответил. Нажми «Проверить»."
+        }
+    }
+
     private func check(_ lesson: Lesson) {
-        if vm.consoleStore.text.contains(lesson.expect) {
+        guard let output = freshOutput[lesson.id] else {
+            notice = "Сначала нажми «Выполнить»: проверяю только свежий ответ гостя, а не старую консоль."
+            return
+        }
+        if output.contains(lesson.expect) {
             var set = done
             set.insert(lesson.id)
             doneRaw = set.sorted().joined(separator: ",")
             notice = "✅ «\(lesson.title)» пройден."
             vm.usage.recordAction()
         } else {
-            notice = "Пока не вижу ожидаемый вывод. Linux запущен? Нажми «Выполнить» ещё раз."
+            notice = "В свежем ответе гостя нет ожидаемого вывода. Нажми «Выполнить» ещё раз."
         }
     }
 }

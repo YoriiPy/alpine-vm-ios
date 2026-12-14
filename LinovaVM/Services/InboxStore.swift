@@ -90,29 +90,22 @@ final class InboxStore: ObservableObject {
         reload()
     }
 
-    /// Shell lines that recreate the file in ~/Inbox inside the
-    /// guest. Base64 in 512-char chunks over serial; the guest
-    /// only needs coreutils/busybox base64, present in Alpine.
-    func guestTransferLines(for item: Item) -> [String]? {
-        // Capped read: metadata size can lie (file grew, symlink),
-        // so never allocate the whole file before checking length.
+    /// Guest folder inbox transfers land in. The serial
+    /// shell is root, so this is the old ~/Inbox, spelled
+    /// absolute so quoting never eats the tilde.
+    static let guestDir = "/root/Inbox"
+
+    /// Capped read for a guest transfer (GuestFiles.transfer
+    /// does the sending and the guest-side verification).
+    /// Metadata size can lie (file grew, symlink), so never
+    /// allocate the whole file before checking length.
+    func guestTransferData(for item: Item) -> Data? {
         guard item.size <= Self.serialLimit,
               !item.name.contains("\n"), !item.name.contains("\r"),
               let handle = try? FileHandle(forReadingFrom: item.url),
               let data = try? handle.read(
                   upToCount: Int(Self.serialLimit) + 1),
               Int64(data.count) <= Self.serialLimit else { return nil }
-        let b64 = data.base64EncodedString()
-        let safeName = item.name.replacingOccurrences(of: "'", with: "_")
-        var lines = ["mkdir -p ~/Inbox && cat > ~/Inbox/'\(safeName)'.b64 <<'ALPINE_EOF'"]
-        var idx = b64.startIndex
-        while idx < b64.endIndex {
-            let end = b64.index(idx, offsetBy: 512, limitedBy: b64.endIndex) ?? b64.endIndex
-            lines.append(String(b64[idx..<end]))
-            idx = end
-        }
-        lines.append("ALPINE_EOF")
-        lines.append("base64 -d ~/Inbox/'\(safeName)'.b64 > ~/Inbox/'\(safeName)' && rm ~/Inbox/'\(safeName)'.b64 && ls -l ~/Inbox/'\(safeName)'")
-        return lines
+        return data
     }
 }

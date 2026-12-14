@@ -111,7 +111,39 @@ final class VMController: ObservableObject {
     /// downgrade/normalization): dynRes ceiling and
     /// fullscreen pixel budget read this, not the saved
     /// profile, so thermal/TCI/safe shrink cannot be undone.
-    private(set) var launchedConfig: VMConfig?
+    @Published private(set) var launchedConfig: VMConfig?
+    /// Saved config exactly as the launch plan captured it
+    /// (before planner shrink). Applying a profile while
+    /// the guest runs used to relabel the UI and log
+    /// «применён» while CPU/RAM/disk/JIT-cache of the live
+    /// guest never moved — only the live half (FPS,
+    /// governor, thermal) did. Pending = launch-bound
+    /// fields of the saved config differ from this snapshot
+    /// while booting/running. Comparing against
+    /// launchedConfig instead would claim pending forever
+    /// whenever the planner shrank the launch. Cleared on
+    /// exit/error: after that the saved config is simply
+    /// what the next launch (app restart) will use.
+    @Published private(set) var configAtLaunch: VMConfig?
+    var profilePendingNextLaunch: Bool {
+        guard state == .running || state == .booting,
+              let atLaunch = configAtLaunch else { return false }
+        return config.launchBoundDiffers(from: atLaunch)
+    }
+    /// Status-bar truth while the guest is up: the profile
+    /// and resources actually running, plus the saved one
+    /// waiting for the next launch when they differ.
+    var runningProfileText: String {
+        guard state == .running || state == .booting,
+              let atLaunch = configAtLaunch else {
+            return "\(config.profileDisplayName) · \(config.cpuCores) CPU · \(config.memoryMB) МБ"
+        }
+        let actual = launchedConfig ?? atLaunch
+        let base = "\(atLaunch.profileDisplayName) · \(actual.cpuCores) CPU · \(actual.memoryMB) МБ"
+        return profilePendingNextLaunch
+            ? base + " · «\(config.profileDisplayName)» при запуске"
+            : base
+    }
     /// One-shot "Без JIT" button: force TCI for the next
     /// launch only, without flipping the persisted toggle.
     private var forceTCINextLaunch = false
@@ -252,6 +284,12 @@ final class VMController: ObservableObject {
     @Published var imageBusy = false
     @Published var imageStatus = ""
     private var ghostBackupReady = false
+    /// Recorded at backup time for the rollback integrity
+    /// gate (same size + sampled-CRC check snapshots get;
+    /// ghost rollback used to clone whatever file sat
+    /// there, unverified).
+    private var ghostBackupBytes: Int64 = 0
+    private var ghostBackupFingerprint: UInt32?
     private var startInProgress = false
     private var engineFailed = false
     private var autoPaused = false {
@@ -288,9 +326,17 @@ final class VMController: ObservableObject {
     /// file transfer the UI already called done). During
     /// shutdown they race the poweroff. Refuse honestly
     /// instead of queueing a delayed surprise. Internal
-    /// idempotent state commands (thermal ladder, xrandr)
-    /// bypass this on purpose: applying them on wake is
-    /// exactly right.
+    /// idempotent thermal ladder bypasses this on purpose:
+    /// applying it on wake is exactly right. Guest
+    /// resolution (xrandr) is desired state instead: held
+    /// while this door is shut, delivered when it opens,
+    /// judged only while the guest can answer.
+    /// Any pause owner holds the guest right now.
+    var guestPaused: Bool {
+        manualPaused || autoPaused || memoryPaused
+            || jitPausedForTunnel
+    }
+    var isShuttingDown: Bool { shuttingDown }
     var guestAcceptsCommands: Bool {
         state == .running && !shuttingDown
             && !manualPaused && !autoPaused
@@ -337,9 +383,25 @@ final class VMController: ObservableObject {
     private var dynResDownStreak = 0
     private var dynResUpStreak = 0
     private var dynResCooldownUntil = Date.distantPast
-    private var dynResPending: (w: Int, h: Int)?
-    private var dynResPendingAt = Date.distantPast
     private var dynResDisabled = false
+    /// Desired guest resolution, one owner for the dynamic
+    /// ladder, fullscreen and the exit-fullscreen restore.
+    /// It used to be three fire-and-forget xrandr lines:
+    /// dynResIndex/fullscreenTarget committed before the
+    /// guest resized, the send Bool was dropped, and one
+    /// 10 s check disabled dynamic resolution for the
+    /// whole session when the mismatch was transient
+    /// (guest paused, X not up yet, line eaten by getty,
+    /// VNC down so guestWidth was stale, fullscreen had
+    /// superseded the pending ladder step). Now the target
+    /// stays desired until VNC proves the guest resized:
+    /// delivery held until login + command door, judging
+    /// only while the guest can answer, bounded retries,
+    /// honest journal instead of a silent latch.
+    private var desiredResolution: (w: Int, h: Int)?
+    private var desiredResolutionSource = ""
+    private var desiredResolutionAttempts = 0
+    private var desiredResolutionSentAt = Date.distantPast
     private var vncWatchdog: Timer?
     private var vncReconnects = 0
     /// First-frame wait (1.5.40 video: qemu_init passed, 42%
@@ -436,6 +498,15 @@ final class VMController: ObservableObject {
     private let snapshotsKey = "snapshots"
     private let customProfileKey = "customProfile"
     private let guestShortcutsKey = "guestShortcuts"
+    /// Ghost state is persisted, not just in memory: the
+    /// ready flag used to die with the process, so a kill
+    /// mid-session (jetsam, crash, swipe) or at the
+    /// rollback alert orphaned the multi-GB backup in
+    /// Documents forever — no offer on next launch, the
+    /// next ghost start silently overwrote it.
+    private let ghostArmedKey = "ghostBackupArmed"
+    private let ghostBytesKey = "ghostBackupBytes"
+    private let ghostFingerprintKey = "ghostBackupFingerprint"
 
     init() {
         if let data = UserDefaults.standard.data(forKey: configKey),
@@ -487,6 +558,9 @@ final class VMController: ObservableObject {
             }
         }
         engine.onAudioStatus = { [weak self] text in
+            Task { @MainActor in self?.append("[\(text)]\n") }
+        }
+        engine.onDiskStatus = { [weak self] text in
             Task { @MainActor in self?.append("[\(text)]\n") }
         }
         engine.onOutput = { [weak self] text in
@@ -629,6 +703,7 @@ final class VMController: ObservableObject {
                 // exits: do not overwrite .error with .stopped or
                 // run auto-snapshot/ghost offers for a VM that
                 // never booted.
+                self?.configAtLaunch = nil
                 self?.waitingFirstFrame = false
                 self?.firstFrameTimedOut = false
                 self?.firstFrameDeadline = nil
@@ -655,11 +730,25 @@ final class VMController: ObservableObject {
                 self?.state = .stopped
                 if let self, self.config.autoSnapshotMode == .onStop
                     || self.config.autoSnapshotMode == .onStartAndStop {
-                    Task { await self.makeSnapshot(
-                        named: "Авто после выключения", autoBackup: true) }
+                    Task {
+                        let ok = await self.makeSnapshot(
+                            named: "Авто после выключения",
+                            autoBackup: true)
+                        if !ok {
+                            self.bootStatus = "Авто-бэкап не сделан."
+                        }
+                    }
                 }
-                if self?.ghostBackupReady == true, !wasReboot {
-                    self?.ghostRollbackPending = true
+                if self?.ghostBackupReady == true {
+                    if wasReboot {
+                        // Reboot = keep the changes. Discard
+                        // now: merely suppressing the offer
+                        // would let the persisted armed state
+                        // resurrect it on next launch.
+                        self?.ghostDiscardLocked()
+                    } else {
+                        self?.ghostRollbackPending = true
+                    }
                 }
             }
         }
@@ -667,6 +756,7 @@ final class VMController: ObservableObject {
             Stability.journal("engine error: \(message)")
             Task { @MainActor in
                 guard let self else { return }
+                self.configAtLaunch = nil
                 self.engineFailed = true
                 // Before vnc.disconnect(): Instant Replay
                 // auto-clip must start its export while the
@@ -697,6 +787,7 @@ final class VMController: ObservableObject {
                 self?.applyThermalLadder()
             }
         }
+        recoverGhostBackup()
         startJITMonitor()
     }
 
@@ -800,6 +891,7 @@ final class VMController: ObservableObject {
                 append("\n[JIT включён.]\n")
             }
             retryPendingFirstSetup()
+            reassertDesiredResolution()
         }
     }
 
@@ -915,6 +1007,20 @@ final class VMController: ObservableObject {
             bootStatus = lastError
             append("[\(lastError)]\n")
             state = .error
+            return
+        }
+        // An unresolved ghost offer owns the backup file:
+        // starting anyway would let makeGhostBackup clone
+        // over it (previous session becomes un-rollbackable
+        // with no word) or, ghost off, run a session whose
+        // disk a later rollback would revert two sessions
+        // deep. The alert is already up; App Intent starts
+        // get the same refusal.
+        guard !ghostRollbackPending else {
+            bootStatus = "Сначала реши по ghost-откату."
+            append("[\(bootStatus)]\n")
+            forceTCINextLaunch = false
+            forceJITNextLaunch = false
             return
         }
         let continuingAfterJITWait = state == .waitingJIT
@@ -1057,13 +1163,38 @@ final class VMController: ObservableObject {
         UserDefaults.standard.removeObject(forKey: "imageJustDownloaded")
         jitWaitManualOnly = false
         jitWaitCountdown = 0
+        // Pre-start protection the user explicitly enabled
+        // must exist before the guest boots: a failed
+        // auto-snapshot/ghost clone used to be journal-only
+        // and start() booted unprotected while the settings
+        // implied a backup. restoreSnapshot already aborts
+        // the same way when its safety backup fails.
         if config.autoSnapshotMode == .onStart
             || config.autoSnapshotMode == .onStartAndStop,
            FileManager.default.fileExists(atPath: await store.diskPath.path) {
-            await makeSnapshot(named: "Авто перед запуском", autoBackup: true)
+            let ok = await makeSnapshot(
+                named: "Авто перед запуском", autoBackup: true)
+            guard ok else {
+                lastError = "Авто-бэкап не сделан. Запуск отменён."
+                bootStatus = lastError
+                append("[\(lastError)]\n")
+                state = .stopped
+                forceTCINextLaunch = false
+                forceJITNextLaunch = false
+                return
+            }
         }
         if config.ghostMode {
-            await makeGhostBackup()
+            let outcome = await makeGhostBackup()
+            if outcome == .failed {
+                lastError = "Ghost-копия не сделана. Запуск отменён."
+                bootStatus = lastError
+                append("[\(lastError)]\n")
+                state = .stopped
+                forceTCINextLaunch = false
+                forceJITNextLaunch = false
+                return
+            }
         }
         // Engine choice LAST, after every await above,
         // from a fresh TunnelMonitor snapshot via the same
@@ -1160,6 +1291,9 @@ final class VMController: ObservableObject {
         // 🧩 One resource pipeline (ResourcePlanner):
         // governor -> AutoPilot -> safe -> TCI -> ladder
         // -> fitMemory, order is the safety contract.
+        // From here the launch is frozen: later profile
+        // edits are pending-next-launch, not live.
+        configAtLaunch = config
         let planned = ResourcePlanner.launchPlan(
             config: config, mode: mode)
         for note in planned.notes { append(note + "\n") }
@@ -1484,8 +1618,20 @@ final class VMController: ObservableObject {
     /// Simulation (SIMULATION.md) proved the Alpine virt kernel has
     /// ACPI disabled, so the guest may never answer powerdown:
     /// fall back to QMP quit after 15 s instead of hanging forever.
-    func stop() {
-        guard state == .running, !shuttingDown else { return }
+    /// Honest stop outcome: the assistant used to claim
+    /// «Выключаю Linux» even when this guard refused
+    /// (confirmation tapped after the guest already
+    /// exited, or a second stop during shutdown).
+    enum StopOutcome {
+        case started, alreadyShuttingDown, notRunning
+    }
+
+    @discardableResult
+    func stop() -> StopOutcome {
+        guard state == .running else { return .notRunning }
+        guard !shuttingDown else {
+            return .alreadyShuttingDown
+        }
         shuttingDown = true
         if jitPausedForTunnel {
             // Cannot resume to power off: the first TCG
@@ -1496,7 +1642,7 @@ final class VMController: ObservableObject {
             // quit. Quit now, honestly labelled.
             append("\n[JIT-туннель мёртв, гость на паузе — принудительная остановка без poweroff.]\n")
             engine.forceStop()
-            return
+            return .started
         }
         if manualPaused || autoPaused || memoryPaused {
             // poweroff/ACPI into a paused guest never runs:
@@ -1518,6 +1664,7 @@ final class VMController: ObservableObject {
                 + "behind setup script")
         }
         gracefulExit(reboot: false)
+        return .started
     }
 
     /// Reboot through the same single door as stop():
@@ -1597,11 +1744,25 @@ final class VMController: ObservableObject {
         engine.forceStop()
     }
 
-    func pause() {
-        guard state == .running, !shuttingDown else { return }
+    enum PauseOutcome {
+        case paused, alreadyPaused, notRunning, shuttingDown
+    }
+
+    @discardableResult
+    func pause() -> PauseOutcome {
+        guard state == .running else { return .notRunning }
+        guard !shuttingDown else { return .shuttingDown }
+        // Already held manually: idempotent, but say so
+        // instead of stacking a second «[Пауза]» journal
+        // line and claiming a fresh pause. Held only by
+        // tunnel/background/memory still adds the manual
+        // owner, so the guest does not auto-resume
+        // against an explicit pause request.
+        guard !manualPaused else { return .alreadyPaused }
         manualPaused = true
         engine.pause()
         append("\n[Пауза]\n")
+        return .paused
     }
 
     /// Inflate balloon back to the launched size. Pressure
@@ -1616,8 +1777,16 @@ final class VMController: ObservableObject {
         }
     }
 
-    func resume() {
-        guard state == .running, !shuttingDown else { return }
+    enum ResumeOutcome {
+        case resumed, wasNotPaused, heldByTunnel
+        case notRunning, shuttingDown
+    }
+
+    @discardableResult
+    func resume() -> ResumeOutcome {
+        guard state == .running else { return .notRunning }
+        guard !shuttingDown else { return .shuttingDown }
+        let wasPaused = guestPaused
         manualPaused = false
         memoryPaused = false
         autoPaused = false
@@ -1633,7 +1802,7 @@ final class VMController: ObservableObject {
             // tunnel is stable, no second tap needed.
             jitPausedForTunnel = true
             append("\n[JIT-туннель не стабилен, пауза — продолжу сам.]\n")
-            return
+            return .heldByTunnel
         }
         jitPausedForTunnel = false
         engine.resume()
@@ -1641,6 +1810,8 @@ final class VMController: ObservableObject {
         applyThermalLadder()
         append("\n[Продолжаем]\n")
         retryPendingFirstSetup()
+        reassertDesiredResolution()
+        return wasPaused ? .resumed : .wasNotPaused
     }
 
     /// Honest restart outcome: QEMU runs once per process,
@@ -1843,8 +2014,16 @@ final class VMController: ObservableObject {
             }
             return
         }
-        append("\n[Телефонный режим XFCE.]\n")
-        for line in SetupScript.phoneProfileLines { send(line) }
+        var allSent = true
+        for line in SetupScript.phoneProfileLines {
+            if !send(line) { allSent = false }
+        }
+        // The guest's last line judges by postcondition
+        // (config files exist), not by hope; here we only
+        // claim the lines reached the guest.
+        append(allSent
+               ? "\n[Телефонный режим XFCE: настройки отправлены в гость, вердикт — строкой ниже.]\n"
+               : "\n[Телефонный режим XFCE: консоль гостя недоступна, настройки не отправлены.]\n")
     }
 
     @discardableResult
@@ -1988,7 +2167,9 @@ final class VMController: ObservableObject {
         // same streak/cooldown path as dynamic resolution. The
         // dynamic-resolution toggle stays an explicit user veto.
         guard config.dynamicResolution, !fullscreenActive,
-              !dynResDisabled, Date() >= dynResCooldownUntil
+              !dynResDisabled, guestAcceptsCommands,
+              desiredResolutionSource != "dyn",
+              Date() >= dynResCooldownUntil
         else { return }
         let target = min(dynResMaxIndex + decision.resolutionDrop,
                          DeviceGovernor.resolutionLadder.count - 1)
@@ -2179,7 +2360,7 @@ final class VMController: ObservableObject {
     private func startDynamicResolution(plan: VMConfig) {
         dynResTimer?.invalidate()
         dynResDisabled = false
-        dynResPending = nil
+        clearDesiredResolution()
         dynResDownStreak = 0
         dynResUpStreak = 0
         dynResMaxIndex = DeviceGovernor.ladderIndex(maxWidth: plan.displayWidth)
@@ -2195,34 +2376,23 @@ final class VMController: ObservableObject {
 
     private func dynamicResolutionTick() {
         guard state == .running else { return }
+        // Desired-resolution proof first, in every mode:
+        // fullscreen/restore targets verify here too when
+        // the timer exists (the delivery task covers the
+        // no-timer case), and a pending ladder step is
+        // never judged against a fullscreen guest — the
+        // old auto branch judged it there and disabled
+        // dynamic resolution for the session.
+        verifyDesiredResolution()
         if config.autoModeEnabled {
-            // Pending-resize verification below still applies;
-            // run it first, then let the model decide.
-            if let pending = dynResPending,
-               Date().timeIntervalSince(dynResPendingAt) > 10 {
-                dynResPending = nil
-                if vnc.guestWidth != pending.w
-                    || vnc.guestHeight != pending.h {
-                    dynResDisabled = true
-                    append("\n[Динамическое разрешение выключено: гость не сменил режим \(pending.w)×\(pending.h)]\n")
-                }
-            }
             autoTick()
             return
         }
         guard !dynResDisabled, !fullscreenActive,
-              config.dynamicResolution, !vnc.idleThrottled else { return }
-        // Verify the previous xrandr actually resized the guest.
-        if let pending = dynResPending,
-           Date().timeIntervalSince(dynResPendingAt) > 10 {
-            dynResPending = nil
-            if vnc.guestWidth != pending.w || vnc.guestHeight != pending.h {
-                dynResDisabled = true
-                append("\n[Динамическое разрешение выключено: гость не сменил режим \(pending.w)×\(pending.h)]\n")
-                return
-            }
-        }
-        guard Date() >= dynResCooldownUntil else { return }
+              config.dynamicResolution, !vnc.idleThrottled,
+              guestAcceptsCommands,
+              desiredResolutionSource != "dyn",
+              Date() >= dynResCooldownUntil else { return }
         let step = DeviceGovernor.resolutionStep(
             measuredFPS: vnc.currentMeasuredFPS(), fpsCap: vnc.fpsLimit,
             thermal: ProcessInfo.processInfo.thermalState)
@@ -2253,12 +2423,138 @@ final class VMController: ObservableObject {
         dynResDownStreak = 0
         dynResUpStreak = 0
         dynResCooldownUntil = Date().addingTimeInterval(20)
-        dynResPending = mode
-        dynResPendingAt = Date()
         append("\n[Динамическое разрешение: \(mode.w)×\(mode.h) — \(reason)]\n")
-        // First connected output wins; failure is silent in the
-        // guest and detected host-side via guestWidth above.
-        engine.send("for o in $(DISPLAY=:0 xrandr 2>/dev/null | awk '/ connected/{print $1}'); do DISPLAY=:0 xrandr --output $o --mode \(mode.w)x\(mode.h) 2>/dev/null && break; done\n")
+        setDesiredResolution(mode, source: "dyn")
+    }
+
+    /// Record a desired guest resolution and try to deliver
+    /// it now; held (not dropped, not queued into a paused
+    /// chardev or getty) until a door re-asserts it.
+    private func setDesiredResolution(_ mode: (w: Int, h: Int),
+                                      source: String) {
+        desiredResolution = mode
+        desiredResolutionSource = source
+        desiredResolutionAttempts = 0
+        if !deliverDesiredResolution() {
+            Stability.journal(
+                "resolution desired \(mode.w)x\(mode.h) "
+                + "(\(source)) held: guest not ready")
+        }
+    }
+
+    /// One delivery attempt. The xrandr line needs a serial
+    /// shell (before the login milestone getty eats it as a
+    /// username) and a guest that can run it now (a paused
+    /// guest would execute it on resume, after the judge
+    /// already called it a failure). Returns false when
+    /// held; the desired target survives for the doors.
+    @discardableResult
+    private func deliverDesiredResolution() -> Bool {
+        guard let mode = desiredResolution,
+              state == .running, guestAcceptsCommands,
+              bootMilestones.contains("login") else {
+            return false
+        }
+        desiredResolutionAttempts += 1
+        desiredResolutionSentAt = Date()
+        let source = desiredResolutionSource
+        if source == "dyn" {
+            // First connected output wins; a missing mode
+            // fails silently in the guest and is caught by
+            // verifyDesiredResolution via guestWidth.
+            engine.send("for o in $(DISPLAY=:0 xrandr 2>/dev/null | awk '/ connected/{print $1}'); do DISPLAY=:0 xrandr --output $o --mode \(mode.w)x\(mode.h) 2>/dev/null && break; done\n")
+        } else {
+            sendGuestResolution(mode)
+        }
+        // Judge after the guest had time to resize; the
+        // tick verifies too, this covers fullscreen with
+        // no dynamic-resolution timer. Stale tasks are
+        // harmless: verify re-checks target and timing.
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 11_000_000_000)
+            guard let self,
+                  self.desiredResolution?.w == mode.w,
+                  self.desiredResolution?.h == mode.h,
+                  self.desiredResolutionSource == source
+            else { return }
+            self.verifyDesiredResolution()
+        }
+        return true
+    }
+
+    /// Re-assert the desired resolution from a door where
+    /// delivery may newly be possible (login, resume,
+    /// foreground, tunnel-stable). Never-delivered targets
+    /// go out now; delivered ones are judged, not spammed.
+    private func reassertDesiredResolution() {
+        guard desiredResolution != nil else { return }
+        if desiredResolutionAttempts == 0 {
+            _ = deliverDesiredResolution()
+        } else {
+            verifyDesiredResolution()
+        }
+    }
+
+    /// Desired vs actual, judged only while the guest can
+    /// answer: not paused/shutting down, login proven, VNC
+    /// live (guestWidth is stale on a dead link). A
+    /// mismatch re-sends up to 3 attempts total (the X
+    /// session may start late, getty may eat the first
+    /// line), then journals honestly; a failed ladder
+    /// step disables dynamic resolution and rolls the
+    /// index back to the resolution the guest actually
+    /// has, so the ladder never claims pixels it does
+    /// not hold.
+    private func verifyDesiredResolution() {
+        guard let mode = desiredResolution else { return }
+        let source = desiredResolutionSource
+        if source == "fullscreen", !fullscreenActive {
+            // Superseded by exitFullscreen's restore target
+            // (or a stop): this desire no longer exists.
+            clearDesiredResolution()
+            return
+        }
+        if vnc.connected, vnc.guestWidth == mode.w,
+           vnc.guestHeight == mode.h {
+            clearDesiredResolution()
+            return
+        }
+        guard guestAcceptsCommands,
+              bootMilestones.contains("login"),
+              vnc.connected else { return }
+        if desiredResolutionAttempts == 0 {
+            _ = deliverDesiredResolution()
+            return
+        }
+        guard Date().timeIntervalSince(
+            desiredResolutionSentAt) > 10 else { return }
+        if desiredResolutionAttempts < 3 {
+            Stability.journal(
+                "resolution \(mode.w)x\(mode.h) (\(source)) "
+                + "unconfirmed, re-assert "
+                + "\(desiredResolutionAttempts + 1)/3")
+            _ = deliverDesiredResolution()
+            return
+        }
+        clearDesiredResolution()
+        if source == "dyn" {
+            dynResDisabled = true
+            dynResIndex = max(
+                dynResMaxIndex,
+                DeviceGovernor.ladderIndex(
+                    maxWidth: max(vnc.guestWidth, 1)))
+            append("\n[Динамическое разрешение выключено: гость не сменил режим \(mode.w)×\(mode.h) после 3 попыток]\n")
+        } else if source == "fullscreen" {
+            append("[Гость не сменил режим на \(mode.w)×\(mode.h) — экран заполнен обрезкой краёв без чёрных полос]\n")
+        } else {
+            append("[Гость не вернул разрешение \(mode.w)×\(mode.h) после полноэкранного режима]\n")
+        }
+    }
+
+    private func clearDesiredResolution() {
+        desiredResolution = nil
+        desiredResolutionSource = ""
+        desiredResolutionAttempts = 0
     }
 
     /// Fullscreen without bars: ask the guest (xrandr) for a mode
@@ -2269,8 +2565,10 @@ final class VMController: ObservableObject {
     /// If the guest refuses, the Metal layer aspect-fills (slight
     /// crop) so there are still no black bars; the failure is
     /// journalled in the console instead of spamming retries.
-    /// Called on enter, on rotation and on VNC connect; repeat
-    /// calls with the same target are no-ops unless forced.
+    /// Called on enter, on rotation and on VNC connect; a
+    /// repeat call with the same target is a no-op only
+    /// once the guest actually holds that size, otherwise
+    /// it re-asserts the desired resolution.
     func enterFullscreen(viewSize: CGSize, force: Bool = false) {
         fullscreenActive = true
         guard viewSize.width > 0, viewSize.height > 0 else { return }
@@ -2283,25 +2581,32 @@ final class VMController: ObservableObject {
         }
         let target = (w: round8((budget * ratio).squareRoot(), 320, 2560),
                       h: round8((budget / ratio).squareRoot(), 320, 2560))
-        if !force, fullscreenTarget?.w == target.w,
-           fullscreenTarget?.h == target.h { return }
+        let sameTarget = fullscreenTarget?.w == target.w
+            && fullscreenTarget?.h == target.h
+        if sameTarget, !force, vnc.connected,
+           vnc.guestWidth == target.w,
+           vnc.guestHeight == target.h {
+            return  // desired already actual: true no-op
+        }
         fullscreenTarget = target
         guard state == .running else { return }
         if preFullscreenResolution == nil, vnc.guestWidth > 0,
            vnc.guestWidth != target.w || vnc.guestHeight != target.h {
             preFullscreenResolution = (vnc.guestWidth, vnc.guestHeight)
         }
-        append("\n[Полноэкранный режим: гость \(target.w)×\(target.h) под экран устройства]\n")
-        sendGuestResolution(target)
-        Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 6_000_000_000)
-            guard let self, self.fullscreenActive,
-                  self.fullscreenTarget?.w == target.w,
-                  self.state == .running,
-                  self.vnc.guestWidth != target.w
-                    || self.vnc.guestHeight != target.h else { return }
-            self.append("[Гость не сменил режим на \(target.w)×\(target.h) — экран заполнен обрезкой краёв без чёрных полос]\n")
+        if sameTarget, !force,
+           desiredResolutionSource == "fullscreen",
+           desiredResolution?.w == target.w,
+           desiredResolution?.h == target.h {
+            // Same desire still unproven (X was not up, the
+            // guest was paused): re-assert instead of the
+            // old blind no-op that left the target
+            // committed forever with nothing delivered.
+            reassertDesiredResolution()
+            return
         }
+        append("\n[Полноэкранный режим: гость \(target.w)×\(target.h) под экран устройства]\n")
+        setDesiredResolution(target, source: "fullscreen")
     }
 
     /// Leave fullscreen: restore the resolution the guest had
@@ -2309,14 +2614,29 @@ final class VMController: ObservableObject {
     func exitFullscreen() {
         fullscreenActive = false
         fullscreenTarget = nil
-        guard state == .running, let back = preFullscreenResolution else {
+        guard state == .running,
+              let back = preFullscreenResolution else {
             preFullscreenResolution = nil
+            if desiredResolutionSource == "fullscreen" {
+                clearDesiredResolution()
+            }
             return
         }
         preFullscreenResolution = nil
-        if vnc.guestWidth != back.w || vnc.guestHeight != back.h {
-            sendGuestResolution(back)
+        if vnc.connected, vnc.guestWidth == back.w,
+           vnc.guestHeight == back.h {
+            if desiredResolutionSource == "fullscreen" {
+                clearDesiredResolution()
+            }
+            return
         }
+        // Restore is desired state too: the old fire-and-
+        // forget line cleared preFullscreenResolution
+        // before the guest resized, so a line eaten by
+        // getty or a pause left the guest at the
+        // fullscreen size while the ladder index claimed
+        // the old one.
+        setDesiredResolution(back, source: "restore")
     }
 
     private func sendGuestResolution(_ mode: (w: Int, h: Int)) {
@@ -2503,6 +2823,7 @@ final class VMController: ObservableObject {
                 }
             }
             retryPendingFirstSetup()
+            reassertDesiredResolution()
             // VNC may have died frozen: nudge reconnect now,
             // not at the watchdog's next 5 s tick.
             if state == .running, config.enableGraphics,
@@ -2530,13 +2851,36 @@ final class VMController: ObservableObject {
         }
         usage.recordAction()
         append("\n[Контрольная точка перед пресетом «\(preset.rawValue)»…]\n")
-        send("LBU_BACKUPDIR=/media/vda1 lbu commit -d 2>/dev/null; echo \"preset-checkpoint $(date +%s) \(preset.rawValue)\" >> /root/.preset-history")
-        send(preset.command)
+        // One compound line, guest verdicts only: the old
+        // chain printed «[пресет установлен и сохранён]»
+        // unconditionally — a dead network (apk failed) and
+        // a failed lbu looked exactly like success, and the
+        // checkpoint history was stamped even when the
+        // checkpoint itself never saved. Verdict text is
+        // split across echo arguments so the echoed command
+        // line cannot be misread as the verdict.
+        var line = "if LBU_BACKUPDIR=/media/vda1 lbu commit -d "
+            + "2>/dev/null; then echo \"preset-checkpoint "
+            + "$(date +%s) \(preset.rawValue)\" "
+            + ">> /root/.preset-history; "
+            + "echo '[контрольная точка' 'сохранена]'; "
+            + "else echo '[контрольная точка НЕ' "
+            + "'сохранена: lbu не прошёл]'; fi; "
+            + "{ \(preset.command); }; "
+            + "__linova_preset_rc=$?; "
+            + "if [ $__linova_preset_rc -ne 0 ]; then "
+            + "echo \"[пресет НЕ установлен: команда "
+            + "завершилась с кодом $__linova_preset_rc]\"; "
+            + "elif LBU_BACKUPDIR=/media/vda1 lbu commit -d "
+            + "2>/dev/null; then "
+            + "echo '[пресет установлен и' 'сохранён]'; "
+            + "else echo '[пресет установлен, но НЕ' "
+            + "'сохранён на диск: lbu не прошёл]'; fi"
         if engineMode == .jit {
-            send(preset.warmupCommand)
+            line += "; if [ $__linova_preset_rc -eq 0 ]; then "
+                + "\(preset.warmupCommand); fi"
         }
-        send("LBU_BACKUPDIR=/media/vda1 lbu commit -d 2>/dev/null; echo [пресет установлен и сохранён]")
-        return true
+        return send(line)
     }
 
     // MARK: - COMBO #12: guest app shortcuts x profiles
@@ -2544,21 +2888,27 @@ final class VMController: ObservableObject {
     /// One tap: FPS cap applies live; the shortcut profile only
     /// applies while stopped (guest RAM/cores cannot change on a
     /// running VM), then the app launches in the guest desktop.
-    func launchShortcut(_ shortcut: GuestShortcut) {
+    /// True only when the launch command actually reached
+    /// the guest shell (or the stopped-VM profile path ran).
+    /// The guest itself checks the desktop session and the
+    /// program before launching and prints the verdict:
+    /// «[ярлык]» used to be appended unconditionally, so a
+    /// missing program or a dead XFCE looked launched, and
+    /// the assistant claimed «Запускаю» even on pause.
+    @discardableResult
+    func launchShortcut(_ shortcut: GuestShortcut) -> Bool {
         var sc = shortcut
         sc.sanitize()
-        guard sc.isValid else { return }
+        guard sc.isValid else { return false }
         if state != .running, let profile = sc.profile {
-            var cfg = config
-            cfg.apply(profile)
-            config = cfg
-            append("[Ярлык «\(sc.name)»: профиль «\(profile.rawValue)» применён, запусти Linux и нажми ярлык ещё раз]\n")
-            return
+            let applied = applyProfile(profile)
+            append("[Ярлык «\(sc.name)»: \(applied) Запусти Linux и нажми ярлык ещё раз.]\n")
+            return true
         }
-        guard state == .running else { return }
+        guard state == .running else { return false }
         guard guestAcceptsCommands else {
             append("[\(commandDoorRefusal)]\n")
-            return
+            return false
         }
         if sc.fpsLimit > 0 {
             config.fpsLimit = sc.fpsLimit
@@ -2567,9 +2917,34 @@ final class VMController: ObservableObject {
             // DisplayView reads this via @AppStorage("padSkinId").
             UserDefaults.standard.set(skinId, forKey: "padSkinId")
         }
-        usage.recordAction()
-        append("[Ярлык «\(sc.name)»]\n")
-        send("DISPLAY=:0 nohup " + sc.command + " >/dev/null 2>&1 &")
+        // First plain word is the program (skips VAR=val
+        // prefixes); no plain word — only the desktop
+        // check, never a false «программы нет».
+        let program = sc.command.split(separator: " ")
+            .map(String.init)
+            .first { !$0.contains("=") }
+        let quoted = program.map {
+            "'" + $0.replacingOccurrences(of: "'", with: "'\\''")
+                + "'"
+        }
+        var line = "if [ ! -S /tmp/.X11-unix/X0 ]; then "
+            + "echo '[ярлык: рабочий стол ещё не' "
+            + "'запущен, команда не выполнена]'; "
+        if let quoted {
+            line += "elif ! command -v \(quoted) "
+                + ">/dev/null 2>&1; then "
+                + "echo '[ярлык: программы в госте' 'нет]'; "
+        }
+        line += "else DISPLAY=:0 nohup " + sc.command
+            + " >/dev/null 2>&1 & "
+            + "echo '[ярлык: команда отправлена,' "
+            + "'окно не подтверждено]'; fi"
+        let sent = send(line)
+        if sent {
+            usage.recordAction()
+            append("[Ярлык «\(sc.name)»: вердикт гостя — строкой ниже.]\n")
+        }
+        return sent
     }
 
     func addShortcut(name: String, command: String) {
@@ -2620,19 +2995,38 @@ final class VMController: ObservableObject {
     /// action for the current state — running guest gets an lbu
     /// checkpoint, stopped VM gets an APFS disk snapshot. Classic
     /// apps make the user know which mechanism applies; we don't.
-    func rescue() async {
+    /// Returns the honest outcome for the caller: the
+    /// assistant used to claim «Спасение выполнено» even
+    /// when the pause refusal meant nothing ran, and the
+    /// guest printed «[контрольная точка сохранена]» even
+    /// when lbu failed.
+    @discardableResult
+    func rescue() async -> String {
         if state == .running, !guestAcceptsCommands {
             // Paused/shutting down: lbu would queue behind
             // the pause; a disk snapshot under a live (if
             // paused) guest is not safe either.
             append("[\(commandDoorRefusal)]\n")
+            return commandDoorRefusal
         } else if state == .running {
             append("\n[Спасение: контрольная точка системы…]\n")
-            send("LBU_BACKUPDIR=/media/vda1 lbu commit -d 2>/dev/null; echo [контрольная точка сохранена]")
+            let sent = send("if LBU_BACKUPDIR=/media/vda1 "
+                + "lbu commit -d 2>/dev/null; then "
+                + "echo '[контрольная точка' 'сохранена]'; "
+                + "else echo '[контрольная точка НЕ' "
+                + "'сохранена: lbu не прошёл]'; fi")
+            guard sent else {
+                return "Консоль гостя недоступна — контрольная точка не отправлена."
+            }
+            usage.recordAction()
+            return "Команда контрольной точки отправлена в гость, вердикт — в консоли."
         } else {
-            await makeSnapshot()
+            let ok = await makeSnapshot()
+            if ok { usage.recordAction() }
+            return ok
+                ? "Снапшот диска сохранён."
+                : "Снапшот не создан. Причина в консоли."
         }
-        usage.recordAction()
     }
 
     /// INVENTION "session capsule": the whole setup — profile,
@@ -2688,14 +3082,74 @@ final class VMController: ObservableObject {
             .appendingPathComponent("ghost-backup.img")
     }
 
-    private func makeGhostBackup() async {
+    /// .noDisk is the one honest proceed: first boot has
+    /// nothing to roll back to. .failed must stop start()
+    /// (see there) — booting anyway ran the whole session
+    /// unprotected under a ghost toggle that claimed
+    /// otherwise.
+    private enum GhostBackupOutcome {
+        case ready, noDisk, failed
+    }
+
+    private func persistGhostState() {
+        let d = UserDefaults.standard
+        d.set(ghostBackupReady, forKey: ghostArmedKey)
+        d.set(ghostBackupBytes, forKey: ghostBytesKey)
+        d.set(ghostBackupFingerprint.map { Int64($0) } ?? -1,
+              forKey: ghostFingerprintKey)
+    }
+
+    /// Launch recovery for the persisted ghost state. An
+    /// armed backup whose offer was never answered (kill
+    /// mid-session, kill at the alert, crash) re-offers
+    /// the rollback: rolling back an unchanged disk is
+    /// harmless, losing the offer after an interrupted
+    /// session is the dishonest direction. An unarmed
+    /// backup file is an orphan (kill between clone
+    /// replace and arming, or a pre-persistence backup
+    /// whose ready flag died with the process) — it may
+    /// be stale by sessions, so it is reclaimed, never
+    /// offered. Armed but file gone: disarm honestly.
+    private func recoverGhostBackup() {
+        let d = UserDefaults.standard
+        let backup = ghostBackupURL
+        let exists = FileManager.default
+            .fileExists(atPath: backup.path)
+        guard d.bool(forKey: ghostArmedKey) else {
+            if exists {
+                diskQueue.async {
+                    try? FileManager.default.removeItem(at: backup)
+                }
+                append("[Ghost: нашёл непривязанную резервную копию диска — удалил.]\n")
+            }
+            return
+        }
+        guard exists else {
+            ghostBackupReady = false
+            ghostBackupBytes = 0
+            ghostBackupFingerprint = nil
+            persistGhostState()
+            append("[Ghost: резервная копия диска пропала — откатывать нечего.]\n")
+            return
+        }
+        ghostBackupReady = true
+        ghostBackupBytes = Int64(d.integer(forKey: ghostBytesKey))
+        let fp = d.integer(forKey: ghostFingerprintKey)
+        ghostBackupFingerprint = fp >= 0
+            ? (d.object(forKey: ghostFingerprintKey)
+                as? NSNumber)?.uint32Value : nil
+        ghostRollbackPending = true
+        append("[Ghost: сессия была прервана — диск сохранён, предложу откат.]\n")
+    }
+
+    private func makeGhostBackup() async -> GhostBackupOutcome {
         // Claim the disk interlock like every other clone:
         // start() checked !diskBusy at entry, but downloads
         // and the auto-snapshot awaited since — a destructive
         // door must not slip in beside the ghost clone.
         guard !diskBusy else {
             append("[Ghost: диск занят, резервная копия не сделана]\n")
-            return
+            return .failed
         }
         diskBusy = true
         defer { diskBusy = false }
@@ -2703,7 +3157,7 @@ final class VMController: ObservableObject {
         guard FileManager.default.fileExists(atPath: disk.path)
         else {
             append("[Ghost: диска ещё нет, откатывать нечего]\n")
-            return
+            return .noDisk
         }
         let backup = ghostBackupURL
         // Atomic clone off main; start() awaits this, so the
@@ -2713,22 +3167,39 @@ final class VMController: ObservableObject {
         // ghostBackupReady pointing at a partial/missing
         // file, so the post-session offer rolled back to
         // garbage (or nothing).
-        let error = await diskWork { () -> String? in
+        let result = await diskWork {
+            () -> (error: String?, bytes: Int64,
+                   fingerprint: UInt32?) in
             do {
                 try Self.atomicClone(from: disk, to: backup,
                                      tmpPrefix: ".ghost-backup-")
-                return nil
             } catch {
-                return error.localizedDescription
+                return (error.localizedDescription, 0, nil)
             }
+            let bytes = (try? FileManager.default
+                .attributesOfItem(atPath: backup.path)[.size]
+                as? NSNumber)?.int64Value ?? 0
+            return (nil, bytes,
+                    Self.sampledFingerprint(of: backup))
         }
-        if let error {
+        if let error = result.error {
             ghostBackupReady = false
+            ghostBackupBytes = 0
+            ghostBackupFingerprint = nil
+            persistGhostState()
             append("[Ghost: не удалось сохранить диск: \(error)]\n")
-        } else {
-            ghostBackupReady = true
-            append("[Ghost-сессия: диск сохранён, после выключения предложу откат]\n")
+            return .failed
         }
+        ghostBackupReady = true
+        ghostBackupBytes = result.bytes
+        ghostBackupFingerprint = result.fingerprint
+        // Arm on disk before the guest boots: from here a
+        // kill at any point (mid-session, at the alert)
+        // re-offers the rollback on next launch instead
+        // of orphaning the backup.
+        persistGhostState()
+        append("[Ghost-сессия: диск сохранён, после выключения предложу откат]\n")
+        return .ready
     }
 
     func ghostRollback() async {
@@ -2738,6 +3209,25 @@ final class VMController: ObservableObject {
         defer { diskBusy = false }
         let disk = await store.diskPath
         let backup = ghostBackupURL
+        // Integrity gate before anything destructive, same
+        // as restoreSnapshot: exact size + sampled CRC32C
+        // recorded when the backup was armed. A truncated
+        // or rotted backup must never replace a live disk;
+        // the offer stays so the user can discard it.
+        let expectedBytes = ghostBackupBytes
+        let expectedFP = ghostBackupFingerprint
+        let check = await diskWork { () -> (bytes: Int64, fp: UInt32?) in
+            let bytes = (try? FileManager.default
+                .attributesOfItem(atPath: backup.path)[.size]
+                as? NSNumber)?.int64Value ?? -1
+            return (bytes, Self.sampledFingerprint(of: backup))
+        }
+        if (expectedBytes > 0 && check.bytes != expectedBytes)
+            || (expectedFP != nil && check.fp != expectedFP) {
+            append("[Ghost: резервная копия повреждена. Диск не тронут.]\n")
+            ghostRollbackPending = true
+            return
+        }
         // Atomic swap like restoreSnapshot: clone beside the
         // live disk, replace only when complete. The old
         // code deleted the live disk first — a failed clone
@@ -2775,8 +3265,10 @@ final class VMController: ObservableObject {
         ghostDiscardLocked()
     }
 
-    /// Caller holds diskBusy (rollback) or just checked it
-    /// (ghostDiscard/resetImage).
+    /// Caller holds diskBusy (rollback), just checked it
+    /// (ghostDiscard/resetImage), or is the reboot exit
+    /// (guest dead, removal only enqueued on the serial
+    /// disk queue — ordered vs any later clone).
     private func ghostDiscardLocked() {
         // Deleting a multi-GB backup synchronously on main
         // hitched the UI; the serial disk queue also orders
@@ -2786,14 +3278,22 @@ final class VMController: ObservableObject {
             try? FileManager.default.removeItem(at: backup)
         }
         ghostBackupReady = false
+        ghostBackupBytes = 0
+        ghostBackupFingerprint = nil
         ghostRollbackPending = false
+        // Disarm on disk too, or the next launch would
+        // resurrect an offer for a deleted backup (and
+        // then honestly report it missing — noise the
+        // user already decided away).
+        persistGhostState()
     }
 
     // MARK: - Snapshots (disk copies; VM must be stopped)
 
-    func makeSnapshot() async {
-        guard !startInProgress else { return }
-        await makeSnapshot(named: nil, autoBackup: false)
+    @discardableResult
+    func makeSnapshot() async -> Bool {
+        guard !startInProgress else { return false }
+        return await makeSnapshot(named: nil, autoBackup: false)
     }
 
     /// Acquires the diskBusy interlock; used by the manual
@@ -3097,16 +3597,71 @@ final class VMController: ObservableObject {
         append("[Профиль «\(saved.customProfileName)» сохранён]\n")
     }
 
-    func applyCustomProfile() {
+    /// One door for every profile apply (settings cards,
+    /// command palette, assistant, onboarding, GPU-games
+    /// button via adjust). Returns the honest status and
+    /// logs it: while the guest runs only the live half
+    /// (FPS/governor/thermal/clipboard/…) takes effect now,
+    /// launch-bound fields wait for the next launch — which
+    /// means an app restart, one qemu_init per process.
+    /// During download/JIT-wait the plan is not captured
+    /// yet, so the profile really does join this launch.
+    @discardableResult
+    func applyProfile(_ p: Profile,
+                      adjust: ((inout VMConfig) -> Void)? = nil)
+        -> String {
+        if p == .custom, adjust == nil {
+            return applyCustomProfile()
+        }
+        var cfg = config
+        cfg.apply(p)
+        adjust?(&cfg)
+        config = cfg
+        let message = profileApplyMessage(
+            name: config.profileDisplayName)
+        append("[\(message)]\n")
+        return message
+    }
+
+    private func profileApplyMessage(name: String) -> String {
+        switch state {
+        case .running, .booting:
+            if profilePendingNextLaunch {
+                let actual = launchedConfig ?? configAtLaunch
+                let running = configAtLaunch?.profileDisplayName
+                    ?? name
+                let res = actual.map {
+                    ": \($0.cpuCores) CPU, \($0.memoryMB) МБ"
+                } ?? ""
+                return "Профиль «\(name)» сохранён: FPS, тепло и губернатор уже действуют, а CPU, память, диск, JIT-кэш и остальные параметры запуска — только после перезапуска приложения и Linux. Сейчас работает «\(running)»\(res)."
+            }
+            return "Профиль «\(name)» применён: параметры запуска совпадают с работающим гостем, FPS, тепло и губернатор уже действуют."
+        case .downloading, .waitingJIT:
+            return "Профиль «\(name)» применён и подхватится этим запуском Linux: \(config.cpuCores) CPU, \(config.memoryMB) МБ."
+        case .stopped, .error:
+            if engineHasRun {
+                return "Профиль «\(name)» применён: \(config.cpuCores) CPU, \(config.memoryMB) МБ. Движок уже отработал в этом процессе — Linux запустится с ним после перезапуска приложения."
+            }
+            return "Профиль «\(name)» применён: \(config.cpuCores) CPU, \(config.memoryMB) МБ."
+        }
+    }
+
+    @discardableResult
+    func applyCustomProfile() -> String {
         guard let saved = customProfile else {
             normalizingConfig = true
             config.profile = .custom
             normalizingConfig = false
             scheduleSaveConfig()
-            return
+            let message = "Свой профиль ещё не сохранён: детальные настройки остались как есть."
+            append("[\(message)]\n")
+            return message
         }
         config = saved
-        append("[Применён профиль «\(saved.customProfileName)»]\n")
+        let message = profileApplyMessage(
+            name: saved.customProfileName)
+        append("[\(message)]\n")
+        return message
     }
 
     func deleteCustomProfile() {
@@ -3162,9 +3717,14 @@ final class VMController: ObservableObject {
         cfg.minimalDevices = false
         config = cfg
         // config didSet may relabel a mismatched preset to
-        // «Своя»; report the name that actually took effect.
-        append("[Импортирован профиль «\(config.profileDisplayName)»]\n")
-        return config.profileDisplayName
+        // «Своя»; report the name that actually took effect,
+        // with the same live-vs-next-launch honesty as a
+        // profile tap (import while running used to claim
+        // the whole setup applied to the live guest).
+        let message = "Импортирован. "
+            + profileApplyMessage(name: config.profileDisplayName)
+        append("[\(message)]\n")
+        return message
     }
 
     private static func looksLikeBareConfig(_ data: Data) -> Bool {
@@ -3330,6 +3890,10 @@ final class VMController: ObservableObject {
                 thermalSendAttempts = 0
                 deliverThermalGuestCommand()
             }
+            // A resolution desired since before login (hot
+            // boot, fullscreen from launch) was held for a
+            // serial shell; login is its first door.
+            reassertDesiredResolution()
             if pendingFirstSetup {
                 // Do not drop the queue on a pause refusal:
                 // a tunnel death / backgrounding can land

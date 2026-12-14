@@ -106,9 +106,13 @@ struct GuestFilesView: View {
                             Task { await download(entry) }
                         }
                         Button("🐧 Открыть в Linux") {
-                            GuestFiles.openInGuest(entry, in: path, vm: vm)
-                            notice = "Открываю «\(entry.name)» в Linux…"
                             selected = nil
+                            notice = "Проверяю «\(entry.name)» в Linux…"
+                            Task {
+                                notice = await GuestFiles
+                                    .openInGuest(entry, in: path,
+                                                 vm: vm)
+                            }
                         }
                     }
                     Button("🗑️ Удалить", role: .destructive) {
@@ -342,45 +346,53 @@ struct GuestFilesView: View {
         busy = true
         defer { busy = false }
         var sent: [String] = []
+        var sizeOnly: [String] = []
         var failed: [String] = []
+        var unconfirmed: [String] = []
         for url in urls {
-            guard let lines = GuestFiles.uploadLines(
-                from: url, toDir: path) else {
+            guard let picked = GuestFiles.readUpload(from: url)
+            else {
                 failed.append(url.lastPathComponent)
                 continue
             }
-            notice = "Перекидываю «\(url.lastPathComponent)» в \(path)…"
-            guard vm.sendLines(lines) else {
-                // Paused/shutting down: refused, not queued —
-                // do not burn the 120 s verify wait either.
-                failed.append(url.lastPathComponent)
-                continue
+            notice = "Перекидываю «\(picked.name)» в \(path)…"
+            // ✅ only on the guest's own size+sha256 verdict:
+            // the old ls -l name check passed for a truncated
+            // or pre-existing same-name file.
+            let outcome = await GuestFiles.transfer(
+                data: picked.data, name: picked.name,
+                toDir: path, vm: vm) { phase in
+                notice = phase
             }
-            // The verify command queues behind the heredoc on
-            // the serial line, so its answer proves the file
-            // really landed before we claim success.
-            let dest = GuestFiles.join(
-                path, url.lastPathComponent
-                    .replacingOccurrences(of: "'", with: "_"))
-            let check = await GuestControl.run(
-                "ls -l \(GuestFiles.quote(dest))",
-                vm: vm, timeout: 120, maxLines: 5, pollMs: 200)
-            if check.contains(url.lastPathComponent
-                                .replacingOccurrences(of: "'", with: "_")) {
-                sent.append(url.lastPathComponent)
-            } else {
-                failed.append(url.lastPathComponent)
+            switch outcome {
+            case .confirmedSHA:
+                sent.append(picked.name)
+            case .confirmedSize:
+                sizeOnly.append(picked.name)
+            case .failed, .refused:
+                failed.append(picked.name)
+            case .unconfirmed:
+                unconfirmed.append(picked.name)
             }
         }
+        var parts: [String] = []
         if !sent.isEmpty {
-            notice = "✅ В Linux (\(path)): "
-                + sent.joined(separator: ", ")
+            parts.append("✅ В Linux (\(path)): "
+                         + sent.joined(separator: ", "))
+        }
+        if !sizeOnly.isEmpty {
+            parts.append("✅ По размеру (\(path)): "
+                         + sizeOnly.joined(separator: ", "))
+        }
+        if !unconfirmed.isEmpty {
+            parts.append("⚠️ Не подтверждено гостем: "
+                         + unconfirmed.joined(separator: ", "))
         }
         if !failed.isEmpty {
-            notice = (sent.isEmpty ? "" : notice + " · ")
-                + "Не ушло (больше 2 МБ или гость занят): "
-                + failed.joined(separator: ", ")
+            parts.append("Не ушло (больше 2 МБ или гость не подтвердил): "
+                         + failed.joined(separator: ", "))
         }
+        notice = parts.joined(separator: " · ")
         let result = await GuestFiles.list(path, vm: vm)
         entries = result.entries
     }
@@ -400,7 +412,11 @@ struct GuestFilesView: View {
         }
         if let url = result.url {
             downloadedURL = url
-            notice = "✅ «\(entry.name)» на iPhone, лежит в инбоксе."
+            notice = result.shaVerified
+                ? "✅ «\(entry.name)» на iPhone, sha256 совпал "
+                    + "с гостевым, лежит в инбоксе."
+                : "✅ «\(entry.name)» на iPhone, лежит в инбоксе "
+                    + "(sha256 в госте недоступен, проверен размер)."
         } else {
             notice = result.error ?? "Не скачалось."
         }

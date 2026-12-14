@@ -450,7 +450,7 @@ VStack(spacing: 0) {
                            color: vm.jitLive || vm.engineMode == .jit
                                ? .green : .orange)
             }
-            Text("\(vm.config.profileDisplayName) · \(vm.config.cpuCores) CPU · \(vm.config.memoryMB) МБ")
+            Text(vm.runningProfileText)
                 .font(.footnote)
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
@@ -516,9 +516,10 @@ VStack(spacing: 0) {
         // Keep the typed line while Linux is stopped instead
         // of clearing it into a send() that drops it.
         guard vm.state == .running else { return }
-        let line = input
-        input = ""
-        vm.send(line)
+        // Paused/shutting-down refusal also drops the line:
+        // clear the field only when the guest door took it,
+        // so the typed command survives to retry.
+        if vm.send(input) { input = "" }
     }
 }
 

@@ -46,6 +46,12 @@ enum LocalAssistant {
         // app has no picture. Phase = last handshake step.
         var vncConnected: Bool = true
         var vncPhase: String = ""
+        // Pause/shutdown truth: state stays .running
+        // through both, so pause/resume/stop branches
+        // used to promise actions the VMController guard
+        // then silently refused.
+        var guestPaused: Bool = false
+        var shuttingDown: Bool = false
     }
 
     enum Action: Equatable {
@@ -300,6 +306,9 @@ enum LocalAssistant {
             guard c.state == .running else {
                 return Reply(text: "Linux сейчас не работает: \(stateText(c)).")
             }
+            guard !c.shuttingDown else {
+                return Reply(text: "Linux уже выключается — подожди выхода гостя.")
+            }
             return Reply(
                 text: "Выключу Linux. Несохранённая работа в госте может потеряться.",
                 action: .stop,
@@ -311,7 +320,12 @@ enum LocalAssistant {
             guard c.state == .running else {
                 return Reply(text: "Пауза доступна только при работающей VM. Сейчас: \(stateText(c)).")
             }
-            return Reply(text: "Ставлю Linux на паузу.", action: .pause)
+            guard !c.shuttingDown else {
+                return Reply(text: "Linux выключается — пауза уже не нужна.")
+            }
+            return Reply(text: c.guestPaused
+                ? "Linux уже на паузе — держу её вручную, сама не снимется."
+                : "Ставлю Linux на паузу.", action: .pause)
         }
         if contains(text, ["сними с паузы", "продолжай", "продолжи",
                            "возобнови"]) {
@@ -320,6 +334,12 @@ enum LocalAssistant {
             }
             guard c.state == .running else {
                 return Reply(text: "Сейчас нечего продолжать: \(stateText(c)).")
+            }
+            guard !c.shuttingDown else {
+                return Reply(text: "Linux выключается — продолжать уже нечего.")
+            }
+            guard c.guestPaused else {
+                return Reply(text: "Linux и так работает, паузы нет.")
             }
             return Reply(text: "Снимаю Linux с паузы.", action: .resume)
         }

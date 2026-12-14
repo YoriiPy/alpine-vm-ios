@@ -48,6 +48,7 @@ final class Engine {
     var onExit: (() -> Void)?
     var onError: ((String) -> Void)?
     var onAudioStatus: ((String) -> Void)?
+    var onDiskStatus: ((String) -> Void)?
     var onJITLost: (() -> Void)?
     private let guestAudio = GuestAudio()
 
@@ -617,6 +618,21 @@ final class Engine {
             try fh.truncate(atOffset: targetBytes)
         }
         try fh.close()
+        // Truncating the file alone left the MBR partition and
+        // FAT32 volume at the old size forever (SetupScript
+        // creates /dev/vda1 once, Alpine has no fatresize):
+        // grow both offline now, guest not yet started.
+        // A skip boots old-size and says so, never silently.
+        switch DiskGrow.growIfNeeded(disk: paths.disk,
+                                     targetBytes: targetBytes) {
+        case .notNeeded:
+            break
+        case .grown(let fromGB, let toGB, let recovered):
+            onDiskStatus?("Диск вырос: \(fromGB) → \(toGB) ГБ"
+                + (recovered ? " (после прерванного роста)" : ""))
+        case .skipped(let reason):
+            onDiskStatus?("Диск не вырос: \(reason). Linux со старым размером диска.")
+        }
 
         // Guest audio reader must exist before qemu_init opens
         // the FIFO for writing (that open blocks). If it cannot

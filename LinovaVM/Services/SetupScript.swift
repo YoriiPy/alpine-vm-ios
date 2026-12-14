@@ -30,7 +30,11 @@ enum SetupScript {
         // Data partition on /dev/vda (FAT) if not present yet.
         "apk add dosfstools e2fsprogs util-linux",
         "lsblk /dev/vda",
-        "if [ ! -b /dev/vda1 ]; then echo -e 'o\\nn\\np\\n1\\n\\n\\nw' | fdisk /dev/vda; mdev -s; fi; blkid /dev/vda1 | grep -qi vfat || mkfs.vfat -n ALPINE /dev/vda1",
+        // mkfs only on a just-created or provably blank
+        // partition: the old `blkid | grep vfat || mkfs`
+        // reformatted the data partition whenever blkid
+        // failed transiently on an existing volume.
+        "if [ ! -b /dev/vda1 ]; then echo -e 'o\\nn\\np\\n1\\n\\n\\nw' | fdisk /dev/vda; mdev -s; mkfs.vfat -n ALPINE /dev/vda1; elif [ -z \"$(blkid -o value -s TYPE /dev/vda1 2>/dev/null)\" ]; then mkfs.vfat -n ALPINE /dev/vda1; elif ! blkid /dev/vda1 | grep -qi vfat; then echo 'ОШИБКА: /dev/vda1 не FAT, не форматирую'; fi",
         // sync+mdev+retry: simulation showed mount right after
         // mkfs.vfat can fail with Invalid argument until the
         // partition device settles.
@@ -159,6 +163,11 @@ extension SetupScript {
             || $0.contains("linovavm-phone.desktop")
             || $0.contains("mkdir -p /home/gasan/.config/gtk-3.0") }
             + ["chown -R gasan:gasan /home/gasan/.config",
-               "echo 'Телефонный режим XFCE применён, полностью — после перезахода в Linux'"]
+               // Postcondition, not hope: without the gasan
+               // user (first setup unfinished) every printf
+               // above fails and the old line still claimed
+               // «применён». Split echo args keep the echoed
+               // command from reading as the verdict.
+               "if [ -f /home/gasan/.config/xfce4/xfconf/xfce-perchannel-xml/xsettings.xml ] && [ -f /home/gasan/.config/xfce4/xfconf/xfce-perchannel-xml/xfwm4.xml ]; then echo 'Телефонный режим XFCE' 'применён, полностью — после перезахода в Linux'; else echo 'Телефонный режим XFCE НЕ' 'применён: файлов настроек нет, первая установка завершена?'; fi"]
     }
 }

@@ -237,7 +237,9 @@ struct AssistantChatView: View {
             recentLaunchSummary:
                 CrashDoctor.recentLaunchSummary(),
             vncConnected: vm.vnc.connected,
-            vncPhase: vm.vnc.attemptSummary)
+            vncPhase: vm.vnc.attemptSummary,
+            guestPaused: vm.guestPaused,
+            shuttingDown: vm.isShuttingDown)
     }
 
     private func send(_ raw: String) {
@@ -278,8 +280,14 @@ struct AssistantChatView: View {
                 ? "Не запустилось. \(vm.lastError)"
                 : "Готово: \(LocalAssistant.status(context))")
         case .stop:
-            vm.stop()
-            appendResult("Выключаю Linux.")
+            switch vm.stop() {
+            case .started:
+                appendResult("Выключаю Linux.")
+            case .alreadyShuttingDown:
+                appendResult("Linux уже выключается — подожди выхода гостя.")
+            case .notRunning:
+                appendResult("Linux уже не работает: \(vm.state.rawValue). Выключать нечего.")
+            }
         case .restart:
             switch await vm.restartVM() {
             case .started:
@@ -290,11 +298,29 @@ struct AssistantChatView: View {
                 appendResult("Не удалось перезапустить. \(vm.lastError)")
             }
         case .pause:
-            vm.pause()
-            appendResult("Linux на паузе.")
+            switch vm.pause() {
+            case .paused:
+                appendResult("Linux на паузе.")
+            case .alreadyPaused:
+                appendResult("Linux уже был на паузе — держу её.")
+            case .shuttingDown:
+                appendResult("Linux выключается — пауза не поставлена.")
+            case .notRunning:
+                appendResult("Пауза не поставлена: Linux не работает (\(vm.state.rawValue)).")
+            }
         case .resume:
-            vm.resume()
-            appendResult("Linux продолжил работу.")
+            switch vm.resume() {
+            case .resumed:
+                appendResult("Linux продолжил работу.")
+            case .wasNotPaused:
+                appendResult("Linux и так работал, паузы не было.")
+            case .heldByTunnel:
+                appendResult("Паузу не снял: JIT-туннель не стабилен. Продолжу сам, когда туннель вернётся.")
+            case .shuttingDown:
+                appendResult("Linux выключается — продолжать уже нечего.")
+            case .notRunning:
+                appendResult("Продолжать нечего: Linux не работает (\(vm.state.rawValue)).")
+            }
         case .snapshot:
             let before = vm.snapshots.count
             await vm.makeSnapshot()
@@ -307,12 +333,7 @@ struct AssistantChatView: View {
                 ? "Снапшот готов. Перезапусти приложение, чтобы запустить Linux снова."
                 : "Не удалось остановить Linux и сделать снапшот. \(vm.lastError)")
         case .profile(let profile):
-            if profile == .custom {
-                vm.applyCustomProfile()
-            } else {
-                vm.config.apply(profile)
-            }
-            appendResult("Профиль теперь «\(vm.config.profileDisplayName)»: \(vm.config.cpuCores) CPU, \(vm.config.memoryMB) МБ.")
+            appendResult(vm.applyProfile(profile))
         case .autoMode(let enabled):
             vm.config.autoModeEnabled = enabled
             appendResult(enabled
@@ -329,13 +350,13 @@ struct AssistantChatView: View {
             appendResult(await AssistantAccess.perform(
                 command, normalized: normalized, vm: vm))
         case .survivalMode:
-            vm.config.apply(.battery)
+            let applied = vm.applyProfile(.battery)
             vm.config.autoModeEnabled = true
-            appendResult("Режим выживания применён: профиль «\(vm.config.profileDisplayName)», авто-режим включён. Linux не запускала — запуск отдельной командой.")
+            appendResult("Режим выживания: \(applied) Авто-режим включён. Linux не запускала — запуск отдельной командой.")
         case .prepareGames:
-            vm.config.apply(.games)
+            let applied = vm.applyProfile(.games)
             vm.config.autoModeEnabled = true
-            appendResult("Готово к играм: профиль «\(vm.config.profileDisplayName)», авто-режим включён. Скажи «запусти linux», когда готов.")
+            appendResult("Готово к играм: \(applied) Авто-режим включён. Скажи «запусти linux», когда готов.")
         case .feedback(let helpful):
             if let kind = CrashDoctor.lastTopKind() {
                 let adj = CrashDoctor.recordFeedback(

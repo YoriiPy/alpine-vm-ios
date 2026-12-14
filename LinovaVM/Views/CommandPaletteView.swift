@@ -94,7 +94,7 @@ struct CommandPaletteView: View {
         for profile in Profile.onboardingCases {
             list.append(Item(title: "Профиль: \(profile.rawValue)", hint: profile.hint,
                              icon: "slider.horizontal.3", enabled: true) {
-                vm.config.apply(profile)
+                vm.applyProfile(profile)
             })
         }
         for cmd in ["apk update", "df -h", "free -m", "htop", "poweroff"] {
