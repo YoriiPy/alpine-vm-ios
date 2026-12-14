@@ -1273,7 +1273,7 @@ private struct ProfilesSection: View {
                 }
             }
             .listRowInsets(EdgeInsets())
-            .listRowBackground(Color.clear)
+            .listRowBackground(Color(.clear))
             Text(vm.profilePendingNextLaunch
                  ? "🟠 «\(vm.config.profileDisplayName)» сохранён: FPS, тепло и губернатор уже действуют, CPU/память/диск/JIT-кэш — после перезапуска приложения и Linux. Сейчас работает: \(vm.runningProfileText)."
                  : "Один тап. Пока Linux работает, FPS/тепло/губернатор профиля действуют сразу, а CPU/память/диск/JIT-кэш — со следующего запуска.")
