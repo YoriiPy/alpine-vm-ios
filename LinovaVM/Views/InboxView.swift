@@ -38,7 +38,9 @@ struct InboxView: View {
                         }
                     }
                     .swipeActions {
-                        Button(role: .destructive) { inbox.delete(item) } label: {
+                        Button(role: .destructive) {
+                            notice = inbox.delete(item)
+                        } label: {
                             Label("Удалить", systemImage: "trash")
                         }
                     }
@@ -81,8 +83,20 @@ struct InboxView: View {
             .fileImporter(isPresented: $showImporter,
                           allowedContentTypes: [.item],
                           allowsMultipleSelection: true) { result in
-                if case .success(let urls) = result {
-                    urls.forEach { inbox.importFile(from: $0) }
+                switch result {
+                case .success(let urls):
+                    var lines: [String] = []
+                    for url in urls {
+                        switch inbox.importFile(from: url) {
+                        case .imported(let name):
+                            lines.append("✅ «\(name)» в инбоксе.")
+                        case .refused(let reason):
+                            lines.append("❌ \(reason)")
+                        }
+                    }
+                    notice = lines.joined(separator: "\n")
+                case .failure:
+                    notice = "❌ Импорт не удался: файлы не выбраны."
                 }
             }
             .onAppear { inbox.reload() }
@@ -135,6 +149,7 @@ struct LocalHistoryView: View {
     @ObservedObject var inbox: InboxStore
     @Environment(\.dismiss) var dismiss
     @State private var restored = ""
+    @State private var restoreFailed = false
 
     var body: some View {
         NavigationStack {
@@ -153,21 +168,34 @@ struct LocalHistoryView: View {
                         }
                         Spacer()
                         Button("⏪ Откатить") {
-                            inbox.restore(revision)
-                            restored = revision.originalName
+                            switch inbox.restore(revision) {
+                            case .restored(let undoSaved, let hadCurrent):
+                                restoreFailed = false
+                                restored = hadCurrent
+                                    ? (undoSaved
+                                        ? "«\(revision.originalName)» откачен. Предыдущее состояние тоже сохранено в истории."
+                                        : "«\(revision.originalName)» откачен, но предыдущее состояние НЕ сохранено (больше 10 МБ или запись не удалась) — обратного отката нет.")
+                                    : "«\(revision.originalName)» восстановлен в инбокс."
+                            case .failed(let reason):
+                                restoreFailed = true
+                                restored = "❌ Откат не удался: \(reason)."
+                            }
                         }
                         .buttonStyle(.bordered)
                     }
                     .swipeActions {
                         Button(role: .destructive) {
-                            inbox.history.delete(revision)
+                            if !inbox.history.delete(revision) {
+                                restoreFailed = true
+                                restored = "❌ Версия «\(revision.originalName)» не удалилась, файл истории на месте."
+                            }
                         } label: {
                             Label("Удалить версию", systemImage: "trash")
                         }
                     }
                 }
                 if !restored.isEmpty {
-                    Text("«\(restored)» откачен. Предыдущее состояние тоже сохранено в истории.")
+                    Text(restored)
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }

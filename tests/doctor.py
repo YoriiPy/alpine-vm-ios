@@ -192,6 +192,8 @@ def load_texts(root):
         "LinovaVM/Services/GuestControl.swift",
         "LinovaVM/Services/GuestFiles.swift",
         "LinovaVM/Services/InboxStore.swift",
+        "LinovaVM/Services/LocalHistoryStore.swift",
+        "LinovaVM/Views/MediaLibraryView.swift",
         "LinovaVM/Views/GuestFilesView.swift",
         "LinovaVM/Views/InboxView.swift",
         "LinovaVM/Services/AssistantAccess.swift",
@@ -1909,6 +1911,44 @@ def contract_results(texts):
         and "не переключился" in assistant
         and "Своего профиля и так не было" in assistant,
         "exports never share stale file; snapshot delete/prune judge by file; intents answer outcome; assistant judges lock/rename/custom")
+    # Inbox/history/media honesty: restore always claimed
+    # success + a saved previous state (recordSync silently
+    # skipped >10 MB / failed writes), delete raced async
+    # record() against removeItem so undo was a coin flip,
+    # and inbox/media imports silently dropped refusals.
+    inbox = strip_comments(texts.get(
+        "LinovaVM/Services/InboxStore.swift", ""))
+    inboxv = strip_comments(texts.get(
+        "LinovaVM/Views/InboxView.swift", ""))
+    hist = strip_comments(texts.get(
+        "LinovaVM/Services/LocalHistoryStore.swift", ""))
+    media = strip_comments(texts.get(
+        "LinovaVM/Views/MediaLibraryView.swift", ""))
+    add("inbox-history-honesty",
+        "func recordNow" in hist
+        and "nonisolated private func recordSync(_ url: URL) -> Bool" in hist
+        and "written == Int64(data.count)" in hist
+        and "enum RestoreOutcome" in hist
+        and "case restored(undoSaved: Bool, hadCurrent: Bool)" in hist
+        and "версия уже удалена из истории" in hist
+        and "func delete(_ revision: Revision) -> Bool" in hist
+        and "enum ImportOutcome" in inbox
+        and "func importFile(from src: URL) -> ImportOutcome" in inbox
+        and "не обычный файл, импорт пропущен" in inbox
+        and "скопировался не полностью и убран" in inbox
+        and "history.recordNow(item.url)" in inbox
+        and "history.record(item.url) // deletion" not in inbox
+        and "БЕЗ версии в истории" in inbox
+        and "обратного отката нет" in inboxv
+        and "Откат не удался" in inboxv
+        and "notice = inbox.delete(item)" in inboxv
+        and "case .failure:" in inboxv
+        and "importStatus" in media
+        and "не хватает места (нужен запас 512 МБ" in media
+        and "ошибка копирования" in media
+        and "noteImportFailure" in media
+        and "не удалился, файл на месте" in media,
+        "restore/delete judge by saved undo + file; inbox/media imports name every refusal")
     return out
 
 def mutant_results(texts):
@@ -2665,6 +2705,31 @@ def mutant_results(texts):
          "Запуск не начался",
          "Запуск выполнен",
          "host-success-honesty"),
+        ("history undo promise unconditional again",
+         "LinovaVM/Views/InboxView.swift",
+         "обратного отката нет",
+         "предыдущее состояние сохранено",
+         "inbox-history-honesty"),
+        ("inbox delete async record race again",
+         "LinovaVM/Services/InboxStore.swift",
+         "history.recordNow(item.url)",
+         "history.record(item.url)",
+         "inbox-history-honesty"),
+        ("inbox import silent refusal again",
+         "LinovaVM/Services/InboxStore.swift",
+         "не обычный файл, импорт пропущен",
+         "пропущен",
+         "inbox-history-honesty"),
+        ("media import silent failure again",
+         "LinovaVM/Views/MediaLibraryView.swift",
+         "ошибка копирования",
+         "готово",
+         "inbox-history-honesty"),
+        ("restore outcome dropped again",
+         "LinovaVM/Services/LocalHistoryStore.swift",
+         "enum RestoreOutcome",
+         "enum RestoreResult",
+         "inbox-history-honesty"),
         ("assistant lock unconditional again",
          "LinovaVM/Services/AssistantAccess.swift",
          "не переключился",

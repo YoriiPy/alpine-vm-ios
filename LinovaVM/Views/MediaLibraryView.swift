@@ -115,6 +115,10 @@ final class MediaStore: ObservableObject {
 
     @Published private(set) var items: [Item] = []
     @Published private(set) var isLoading = false
+    /// Last import/delete verdict. Imports used to fail in
+    /// silence (disk reserve, copy, move) — the list was just
+    /// shorter and the user could not tell why.
+    @Published private(set) var importStatus = 
     /// Scan generation: overlapping reloads (open + delete +
     /// import) used to publish out of order, resurrecting a
     /// just-deleted file as a tappable dead row.
@@ -272,28 +276,61 @@ final class MediaStore: ObservableObject {
             let free = (try? folder.resourceValues(forKeys: [
                 .volumeAvailableCapacityForImportantUsageKey])
                 .volumeAvailableCapacityForImportantUsage) ?? 0
+            let name = src.lastPathComponent
             if srcSize > 0, free > 0,
                Int64(srcSize) > free - 512_000_000 {
-                await MainActor.run { self?.reload() }
+                await MainActor.run {
+                    self?.importStatus =
+                        "❌ «\(name)» не импортирован: не хватает места (нужен запас 512 МБ под диск Linux)."
+                    self?.reload()
+                }
                 return
             }
             let tmp = folder.appendingPathComponent(
                 ".import-\(UUID().uuidString)")
-            if (try? fm.copyItem(at: src, to: tmp)) != nil {
-                if (try? fm.moveItem(at: tmp, to: dest)) == nil {
+            var verdict: String
+            do {
+                try fm.copyItem(at: src, to: tmp)
+                let landed = (try? fm.attributesOfItem(
+                    atPath: tmp.path))?[.size] as? Int64 ?? -1
+                if srcSize > 0, landed != Int64(srcSize) {
                     try? fm.removeItem(at: tmp)
+                    verdict = "❌ «\(name)» скопировался не полностью и убран."
+                } else {
+                    try fm.moveItem(at: tmp, to: dest)
+                    verdict = "✅ «\(dest.lastPathComponent)» в медиатеке."
                 }
+            } catch {
+                try? fm.removeItem(at: tmp)
+                verdict = "❌ «\(name)» не импортирован: ошибка копирования."
             }
-            await MainActor.run { self?.reload() }
+            await MainActor.run {
+                self?.importStatus = verdict
+                self?.reload()
+            }
         }
+    }
+
+    func noteImportFailure() {
+        importStatus = "❌ Импорт не удался: файлы не выбраны."
     }
 
     func delete(_ item: Item) {
         // Items come from our scan, but a stale row must not
         // delete an arbitrary URL if the model is ever wrong.
         guard Self.isInsideLibrary(item.url, roots: [mediaFolder, inboxFolder])
-        else { return }
-        try? FileManager.default.removeItem(at: item.url)
+        else {
+            importStatus = "❌ Удаление отклонено: файл вне медиатеки."
+            return
+        }
+        let fm = FileManager.default
+        try? fm.removeItem(at: item.url)
+        guard !fm.fileExists(atPath: item.url.path) else {
+            importStatus = "❌ «\(item.url.lastPathComponent)» не удалился, файл на месте."
+            reload()
+            return
+        }
+        importStatus = "«\(item.url.lastPathComponent)» удалён."
         positions[item.url.path] = nil
         speeds[item.url.path] = nil
         loops[item.url.path] = nil
@@ -692,6 +729,17 @@ struct MediaLibraryView: View {
                     list
                 }
             }
+            .safeAreaInset(edge: .bottom) {
+                if !store.importStatus.isEmpty {
+                    Text(store.importStatus)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 8)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(.ultraThinMaterial)
+                }
+            }
             .navigationTitle("Медиатека")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -712,8 +760,11 @@ struct MediaLibraryView: View {
             .fileImporter(isPresented: $showImporter,
                           allowedContentTypes: [.movie, .video, .audio],
                           allowsMultipleSelection: true) { result in
-                if case .success(let urls) = result {
+                switch result {
+                case .success(let urls):
                     urls.forEach { store.importFile(from: $0) }
+                case .failure:
+                    store.noteImportFailure()
                 }
             }
             .onAppear { store.reload() }

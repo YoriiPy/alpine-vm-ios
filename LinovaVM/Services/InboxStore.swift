@@ -47,7 +47,16 @@ final class InboxStore: ObservableObject {
         for item in items { history.record(item.url) }
     }
 
-    func importFile(from src: URL) {
+    enum ImportOutcome {
+        case imported(String)
+        case refused(String)
+    }
+
+    /// Every refusal is named: the old void version silently
+    /// dropped folders, oversize-vs-free-space and failed
+    /// copies, so a picked file simply never appeared.
+    @discardableResult
+    func importFile(from src: URL) -> ImportOutcome {
         let fm = FileManager.default
         let scoped = src.startAccessingSecurityScopedResource()
         defer { if scoped { src.stopAccessingSecurityScopedResource() } }
@@ -58,14 +67,20 @@ final class InboxStore: ObservableObject {
         let values = try? src.resourceValues(
             forKeys: [.fileSizeKey, .isRegularFileKey])
         guard values?.isRegularFile == true,
-              let srcSize = values?.fileSize else { return }
+              let srcSize = values?.fileSize else {
+            return .refused("«\(src.lastPathComponent)» — не обычный файл, импорт пропущен.")
+        }
+        try? fm.createDirectory(at: folder,
+                                withIntermediateDirectories: true)
         let free = (try? folder.resourceValues(forKeys: [
             .volumeAvailableCapacityForImportantUsageKey])
             .volumeAvailableCapacityForImportantUsage) ?? 0
         // Keep a reserve: filling exactly to zero breaks the
         // guest disk and snapshots just as surely as overflow.
         let reserve: Int64 = 64 * 1024 * 1024
-        guard Int64(srcSize) + reserve <= free else { return }
+        guard Int64(srcSize) + reserve <= free else {
+            return .refused("«\(src.lastPathComponent)» не влез: свободно меньше, чем файл + 64 МБ запаса.")
+        }
         var dest = folder.appendingPathComponent(src.lastPathComponent)
         var n = 1
         while fm.fileExists(atPath: dest.path) {
@@ -75,19 +90,45 @@ final class InboxStore: ObservableObject {
                 ext.isEmpty ? "\(base) \(n)" : "\(base) \(n).\(ext)")
             n += 1
         }
-        try? fm.copyItem(at: src, to: dest)
+        do { try fm.copyItem(at: src, to: dest) } catch {
+            try? fm.removeItem(at: dest) // no truncated import
+            reload()
+            return .refused("«\(src.lastPathComponent)» не скопировался в инбокс.")
+        }
+        let landed = (try? fm.attributesOfItem(atPath: dest.path))?[.size]
+            as? Int64 ?? -1
+        guard landed == Int64(srcSize) else {
+            try? fm.removeItem(at: dest)
+            reload()
+            return .refused("«\(src.lastPathComponent)» скопировался не полностью и убран.")
+        }
         reload()
+        return .imported(dest.lastPathComponent)
     }
 
-    func delete(_ item: Item) {
-        history.record(item.url) // deletion stays undoable
-        try? FileManager.default.removeItem(at: item.url)
+    /// Synchronous history record BEFORE removal (the async
+    /// record() raced removeItem and could read a deleted
+    /// file, so "deletion is undoable" was a coin flip).
+    /// Returns the user-facing verdict.
+    @discardableResult
+    func delete(_ item: Item) -> String {
+        let undoSaved = history.recordNow(item.url)
+        let fm = FileManager.default
+        try? fm.removeItem(at: item.url)
+        let gone = !fm.fileExists(atPath: item.url.path)
         reload()
+        if !gone { return "«\(item.name)» не удалился, файл на месте." }
+        return undoSaved
+            ? "«\(item.name)» удалён, версия есть в истории файлов."
+            : "«\(item.name)» удалён БЕЗ версии в истории (файл больше 10 МБ или запись не удалась) — откатить нельзя."
     }
 
-    func restore(_ revision: LocalHistoryStore.Revision) {
-        history.restore(revision, into: folder)
+    @discardableResult
+    func restore(_ revision: LocalHistoryStore.Revision)
+        -> LocalHistoryStore.RestoreOutcome {
+        let outcome = history.restore(revision, into: folder)
         reload()
+        return outcome
     }
 
     /// Guest folder inbox transfers land in. The serial

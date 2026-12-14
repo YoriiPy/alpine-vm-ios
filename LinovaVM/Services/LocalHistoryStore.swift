@@ -68,26 +68,47 @@ final class LocalHistoryStore: ObservableObject {
         }
     }
 
-    nonisolated private func recordSync(_ url: URL) {
+    /// Synchronous record for callers that are about to destroy
+    /// the file (delete/restore): the async record() could read
+    /// it after removal and the promised undo would not exist.
+    /// True only when an undo revision really holds these bytes
+    /// (already-identical newest counts); >10 MB or a failed
+    /// write is an honest false, never a silent skip.
+    @discardableResult
+    func recordNow(_ url: URL) -> Bool { recordSync(url) }
+
+    @discardableResult
+    nonisolated private func recordSync(_ url: URL) -> Bool {
         let fm = FileManager.default
         guard let attrs = try? fm.attributesOfItem(atPath: url.path),
               let size = attrs[.size] as? Int64,
               size <= Self.maxFileSize,
-              let data = try? Data(contentsOf: url) else { return }
+              let data = try? Data(contentsOf: url) else { return false }
         let dir = directory(for: url.lastPathComponent)
-        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        do {
+            try fm.createDirectory(at: dir,
+                                   withIntermediateDirectories: true)
+        } catch { return false }
         let existing = storedRevisions(in: dir, name: url.lastPathComponent)
         if let newest = existing.first,
            let old = try? Data(contentsOf: newest.url), old == data {
-            return // unchanged since last revision
+            return true // unchanged; undo revision already holds it
         }
         // Epoch millis + original name keeps restore trivial and
         // sorting lexicographic; name may contain "__", parse once.
         let stamp = Int64(Date().timeIntervalSince1970 * 1000)
         let dest = dir.appendingPathComponent("\(stamp)__\(url.lastPathComponent)")
-        try? data.write(to: dest, options: .atomic)
+        do { try data.write(to: dest, options: .atomic) }
+        catch { return false }
+        let written = (try? fm.attributesOfItem(atPath: dest.path))?[.size]
+            as? Int64 ?? -1
+        guard written == Int64(data.count) else {
+            try? fm.removeItem(at: dest)
+            return false
+        }
         prune(dir: dir, name: url.lastPathComponent)
         enforceBudget(protecting: dest)
+        return true
     }
 
     func reload() {
@@ -123,10 +144,20 @@ final class LocalHistoryStore: ObservableObject {
     /// Order here matters: copy to temp *before* recording the
     /// current file, because recording enforces the total
     /// budget and could trim the very revision being restored.
-    func restore(_ revision: Revision, into folder: URL) {
+    enum RestoreOutcome {
+        /// undoSaved: the replaced file is itself in history.
+        /// hadCurrent false = nothing was replaced.
+        case restored(undoSaved: Bool, hadCurrent: Bool)
+        case failed(String)
+    }
+
+    @discardableResult
+    func restore(_ revision: Revision, into folder: URL) -> RestoreOutcome {
         let fm = FileManager.default
         let dest = folder.appendingPathComponent(revision.originalName)
-        guard fm.fileExists(atPath: revision.url.path) else { return }
+        guard fm.fileExists(atPath: revision.url.path) else {
+            return .failed("версия уже удалена из истории")
+        }
         try? fm.createDirectory(at: folder, withIntermediateDirectories: true)
         let tmp = folder.appendingPathComponent(
             ".linovavm-restore-\(UUID().uuidString).tmp")
@@ -137,27 +168,40 @@ final class LocalHistoryStore: ObservableObject {
                 as? Int64 ?? -1
             let source = (try? fm.attributesOfItem(
                 atPath: revision.url.path))?[.size] as? Int64 ?? -2
-            guard copied == source else { return }
+            guard copied == source else {
+                return .failed("копия версии не совпала по размеру")
+            }
             // Synchronous undo snapshot of the current file
             // (record() is detached/async — too late here).
-            if fm.fileExists(atPath: dest.path) { recordSync(dest) }
+            // Its result is reported: a >10 MB or unwritable
+            // current file has NO undo, and the UI must say so
+            // instead of promising one.
+            let hadCurrent = fm.fileExists(atPath: dest.path)
+            let undoSaved = hadCurrent ? recordSync(dest) : false
             if fm.fileExists(atPath: dest.path) {
                 _ = try fm.replaceItemAt(dest, withItemAt: tmp,
                                          backupItemName: nil, options: [])
             } else {
                 try fm.moveItem(at: tmp, to: dest)
             }
+            reload()
+            return .restored(undoSaved: undoSaved,
+                             hadCurrent: hadCurrent)
         } catch {
             // Copy/swap failed: dest was never removed, the
             // original is still exactly where it was.
-            return
+            return .failed("не удалось заменить файл, оригинал на месте")
         }
-        reload()
     }
 
-    func delete(_ revision: Revision) {
-        try? FileManager.default.removeItem(at: revision.url)
+    /// True only when the revision file is really gone.
+    @discardableResult
+    func delete(_ revision: Revision) -> Bool {
+        let fm = FileManager.default
+        try? fm.removeItem(at: revision.url)
+        let gone = !fm.fileExists(atPath: revision.url.path)
         reload()
+        return gone
     }
 
     // MARK: - Internals
