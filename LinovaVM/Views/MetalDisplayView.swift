@@ -196,7 +196,13 @@ struct MetalDisplayView: UIViewRepresentable {
                 var s = fillScreen ? max(dw / gw, dh / gh)
                     : min(max(dw - inset, 1) / gw,
                           max(dh - inset, 1) / gh)
-                if integerScaling, !fillScreen, s >= 1 {
+                // Integer scaling must never shrink the
+                // guest to a stamp: in landscape fit was
+                // 1.6x, floor() made it 1x and the console
+                // took half the screen (1.5.84 video).
+                // Only snap when it keeps >=90% of fit.
+                if integerScaling, !fillScreen, s >= 1,
+                   floor(s) >= s * 0.9 {
                     s = floor(s)
                 }
                 scale = SIMD2<Float>(gw * s / dw, gh * s / dh)

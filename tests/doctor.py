@@ -2111,6 +2111,21 @@ def contract_results(texts):
         and "vm.fullscreenRequested = on" in acc84
         and "preferredFramesPerSecond = 60" in metal,
         "FPS priority target 60 over governor/autopilot/idle, critical heat only cut, honest measured FPS, AI raises FPS/profile/fullscreen")
+    # 1.5.85 auto graphical Linux: setup queues itself
+    # at login until an XFCE frame is proven, network
+    # stages retry with an honest VPN line, integer
+    # scaling never stamps the guest tiny.
+    setup85 = strip_comments(texts.get(
+        "LinovaVM/Services/SetupScript.swift", ""))
+    add("auto-xfce-graphical-1.5.85",
+        "auto first setup queued at login" in vm84
+        and "xfceDesktopProven" in vm84
+        and "Ставлю графический Linux (XFCE) автоматически" in vm84
+        and "xfceDesktopProven" in vm84
+        and "until apk update" in setup85
+        and "until apk add xfce4" in setup85
+        and "floor(s) >= s * 0.9" in metal,
+        "XFCE install auto-queues at login until proven, apk retries, foreign-VPN line, integer scaling keeps >=90% of fit")
     return out
 
 def mutant_results(texts):
@@ -3002,6 +3017,16 @@ def mutant_results(texts):
          "подними фпс",
          "подними что-нибудь",
          "fps-priority-ai-settings-1.5.84"),
+        ("auto xfce queue removed again",
+         "LinovaVM/Services/VMController.swift",
+         "auto first setup queued at login",
+         "manual first setup only",
+         "auto-xfce-graphical-1.5.85"),
+        ("integer stamp scaling again",
+         "LinovaVM/Views/MetalDisplayView.swift",
+         "floor(s) >= s * 0.9",
+         "floor(s) >= 0",
+         "auto-xfce-graphical-1.5.85"),
         ("selectedCodePort static again",
          "LinovaVM/Services/Engine.swift",
          "selectedCodePort: Int? = nil",

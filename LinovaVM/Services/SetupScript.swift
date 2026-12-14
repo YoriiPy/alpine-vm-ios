@@ -25,7 +25,7 @@ enum SetupScript {
         // Stage marker for honest install progress
         // (split echo: tty echo cannot fake it).
         "echo LINOVA_STAGE_\"\"update",
-        "apk update || echo APK\"\"_UPDATE_FAILED",
+        "i=0; until apk update; do i=$((i+1)); [ $i -ge 6 ] && { echo APK\"\"_UPDATE_FAILED; break; }; echo \"нет сети, повтор apk update через 20 с\"; sleep 20; done",
         // Full module set from modloop (/dev/vdb squashfs).
         // Simulation-verified: without /lib/modules -> modloop link,
         // modprobe fails in the diskless root (no module tree).
@@ -54,7 +54,7 @@ enum SetupScript {
         // Stage marker for honest install progress
         // (split echo: tty echo cannot fake it).
         "echo LINOVA_STAGE_\"\"desktop",
-        "apk add xfce4 xfce4-terminal lightdm-gtk-greeter dbus elogind polkit-elogind xorg-server xf86-input-libinput xf86-video-modesetting eudev mesa-dri-gallium font-dejavu",
+        "i=0; until apk add xfce4 xfce4-terminal lightdm-gtk-greeter dbus elogind polkit-elogind xorg-server xf86-input-libinput xf86-video-modesetting eudev mesa-dri-gallium font-dejavu; do i=$((i+1)); [ $i -ge 4 ] && break; echo \"повтор установки XFCE через 20 с\"; sleep 20; apk update; done",
         "command -v lightdm >/dev/null && echo XFCE\"\"_INSTALLED || echo XFCE\"\"_MISSING",
         "rc-update add udev sysinit; rc-update add udev-trigger sysinit; rc-update add udev-settle sysinit",
         "rc-update add dbus default",

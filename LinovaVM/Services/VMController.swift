@@ -1425,8 +1425,17 @@ final class VMController: ObservableObject {
         // send a dead tunnel into qemu_init.
         let initial = LaunchDecider.decide(
             LaunchDecider.liveInputs(
+                // Until an XFCE desktop is proven, install
+                // in TCI: with LocalDevVPN the JIT path
+                // hung at 4/7, a foreign VPN only "fixed"
+                // launch by killing JIT readiness into TCI
+                // (Gasan 2026-12-14). Explicit JIT retry
+                // still wins.
                 forceTCI: config.allowNoJITLaunch
-                    || forceTCINextLaunch,
+                    || forceTCINextLaunch
+                    || (!forceJITNextLaunch
+                        && !UserDefaults.standard.bool(
+                            forKey: "xfceDesktopProven")),
                 forceJIT: forceJITNextLaunch,
                 breakerTripped: false,
                 justDownloaded: justDownloaded,
@@ -1503,8 +1512,17 @@ final class VMController: ObservableObject {
         let breakerReason = CrashDoctor.jitCircuitBreakerReason()
         let verdict = LaunchDecider.decide(
             LaunchDecider.liveInputs(
+                // Until an XFCE desktop is proven, install
+                // in TCI: with LocalDevVPN the JIT path
+                // hung at 4/7, a foreign VPN only "fixed"
+                // launch by killing JIT readiness into TCI
+                // (Gasan 2026-12-14). Explicit JIT retry
+                // still wins.
                 forceTCI: config.allowNoJITLaunch
-                    || forceTCINextLaunch,
+                    || forceTCINextLaunch
+                    || (!forceJITNextLaunch
+                        && !UserDefaults.standard.bool(
+                            forKey: "xfceDesktopProven")),
                 forceJIT: forceJITNextLaunch,
                 breakerTripped: breakerReason != nil,
                 justDownloaded: false,
@@ -2303,6 +2321,8 @@ final class VMController: ObservableObject {
         if tail.contains("SETUP_DONE") {
             finish(true,
                 "Первая установка готова: XFCE и LightDM запущены, вход gasan / alpine")
+            UserDefaults.standard.set(true,
+                forKey: "xfceDesktopProven")
             markBootMilestone("setup",
                 "Первая установка XFCE завершена")
         } else if tail.contains("SETUP_FAILED_SESSION") {
@@ -2319,7 +2339,7 @@ final class VMController: ObservableObject {
         } else if tail.contains("APK_UPDATE_FAILED") {
             firstSetupTail = ""
             Stability.journal("first setup: apk update failed")
-            bootStatus = "apk update не прошёл (сеть гостя?) — установка продолжается"
+            bootStatus = "Нет интернета в госте: установка повторяет сама, проверь сеть"
         } else if tail.contains("LBU_FAILED") {
             firstSetupTail = ""
             Stability.journal("first setup: lbu commit failed")
@@ -4308,6 +4328,27 @@ final class VMController: ObservableObject {
             // boot, fullscreen from launch) was held for a
             // serial shell; login is its first door.
             reassertDesiredResolution()
+            // Graphical Linux is the product, not a bare
+            // login: first setup used to run only from a
+            // manual button, so a fresh guest sat at the
+            // tty1 login forever (Gasan's 1.5.84 video).
+            // Until an XFCE desktop frame is proven on
+            // this phone, queue the install automatically
+            // at every login; it is idempotent and reuses
+            // the apk cache on the data partition.
+            if config.enableGraphics, !pendingFirstSetup,
+               !firstSetupRunning,
+               !UserDefaults.standard.bool(
+                   forKey: "xfceDesktopProven") {
+                pendingFirstSetup = true
+                if JITManager.tunnelState == "other-utun",
+                   engineMode != .jit {
+                    bootStatus = "Ставлю графический Linux (XFCE) автоматически…"
+                } else {
+                    bootStatus = "Ставлю графический Linux (XFCE) автоматически…"
+                }
+                Stability.journal("auto first setup queued at login")
+            }
             if pendingFirstSetup {
                 // Do not drop the queue on a pause refusal:
                 // a tunnel death / backgrounding can land
@@ -4365,6 +4406,7 @@ final class VMController: ObservableObject {
         guard awaitingXFCEFrame, !shuttingDown else { return }
         awaitingXFCEFrame = false
         UserDefaults.standard.set(true, forKey: "everProvenFirstFrame")
+        UserDefaults.standard.set(true, forKey: "xfceDesktopProven")
         UserDefaults.standard.synchronize()
         Stability.journal("xfce desktop first frame confirmed")
         append("[Первый кадр XFCE на этом iPhone подтверждён.]\n")
