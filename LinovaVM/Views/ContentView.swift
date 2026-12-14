@@ -229,14 +229,25 @@ VStack(spacing: 0) {
                       pulsing: vm.state == .booting
                           || vm.state == .downloading
                           || vm.state == .waitingJIT)
-            Text(simpleStatusText)
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(.primary)
-                .lineLimit(1)
-                .minimumScaleFactor(0.7)
-                .layoutPriority(1)
-                .truncationMode(.tail)
-                .contentTransition(.numericText())
+            VStack(alignment: .leading, spacing: 2) {
+                Text(simpleStatusText)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+                    .layoutPriority(1)
+                    .truncationMode(.tail)
+                    .contentTransition(.numericText())
+                if vm.installActive {
+                    // Honest install progress: real guest
+                    // stage, elapsed, last guest line,
+                    // silence past 30 s. No fake percents.
+                    Text(vm.installProgressText)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(3)
+                }
+            }
         }
     }
 
@@ -430,6 +441,7 @@ VStack(spacing: 0) {
         }
     }
     private var statusBar: some View {
+        VStack(spacing: 0) {
         HStack {
             Circle()
                 .fill(statusColor)
@@ -465,6 +477,16 @@ VStack(spacing: 0) {
         .padding(.horizontal)
         .padding(.vertical, 6)
         .liquidGlass(cornerRadius: 0)
+        if vm.installActive {
+            Text(vm.installProgressText)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .lineLimit(3)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal)
+                .padding(.vertical, 4)
+        }
+        }
     }
 
     private var quickCommands: some View {

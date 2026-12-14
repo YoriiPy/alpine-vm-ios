@@ -22,18 +22,27 @@ enum SetupScript {
         "mount -o remount,size=85% / 2>/dev/null; df -h /",
         // Community repo (XFCE lives there) + index.
         "CH=edge; case $(cat /etc/alpine-release) in *_alpha*|*_beta*|*_rc*) ;; *) CH=v$(cut -d. -f1,2 /etc/alpine-release);; esac; grep -q community /etc/apk/repositories || echo https://dl-cdn.alpinelinux.org/alpine/$CH/community >> /etc/apk/repositories",
+        // Stage marker for honest install progress
+        // (split echo: tty echo cannot fake it).
+        "echo LINOVA_STAGE_\"\"update",
         "apk update || echo APK\"\"_UPDATE_FAILED",
         // Full module set from modloop (/dev/vdb squashfs).
         // Simulation-verified: without /lib/modules -> modloop link,
         // modprobe fails in the diskless root (no module tree).
         "mkdir -p /media/modloop && mount -t squashfs -o ro /dev/vdb /media/modloop 2>/dev/null; ln -sfn /media/modloop/modules /lib/modules; ls /media/modloop/modules",
         // Data partition on /dev/vda (FAT) if not present yet.
+        // Stage marker for honest install progress
+        // (split echo: tty echo cannot fake it).
+        "echo LINOVA_STAGE_\"\"disktools",
         "apk add dosfstools e2fsprogs util-linux",
         "lsblk /dev/vda",
         // mkfs only on a just-created or provably blank
         // partition: the old `blkid | grep vfat || mkfs`
         // reformatted the data partition whenever blkid
         // failed transiently on an existing volume.
+        // Stage marker for honest install progress
+        // (split echo: tty echo cannot fake it).
+        "echo LINOVA_STAGE_\"\"disk",
         "if [ ! -b /dev/vda1 ]; then echo -e 'o\\nn\\np\\n1\\n\\n\\nw' | fdisk /dev/vda; mdev -s; mkfs.vfat -n ALPINE /dev/vda1; elif [ -z \"$(blkid -o value -s TYPE /dev/vda1 2>/dev/null)\" ]; then mkfs.vfat -n ALPINE /dev/vda1; elif ! blkid /dev/vda1 | grep -qi vfat; then echo 'ОШИБКА: /dev/vda1 не FAT, не форматирую'; fi",
         // sync+mdev+retry: simulation showed mount right after
         // mkfs.vfat can fail with Invalid argument until the
@@ -42,6 +51,9 @@ enum SetupScript {
         // apk cache + overlay persistence on the data partition.
         "mountpoint -q /media/vda1 && setup-apkcache /media/vda1/cache || echo 'ОШИБКА: /media/vda1 не смонтирован, данные не сохранятся'",
         // Graphical desktop + login manager + dbus.
+        // Stage marker for honest install progress
+        // (split echo: tty echo cannot fake it).
+        "echo LINOVA_STAGE_\"\"desktop",
         "apk add xfce4 xfce4-terminal lightdm-gtk-greeter dbus elogind polkit-elogind xorg-server xf86-input-libinput xf86-video-modesetting eudev mesa-dri-gallium font-dejavu",
         "command -v lightdm >/dev/null && echo XFCE\"\"_INSTALLED || echo XFCE\"\"_MISSING",
         "rc-update add udev sysinit; rc-update add udev-trigger sysinit; rc-update add udev-settle sysinit",
@@ -51,6 +63,9 @@ enum SetupScript {
         // A normal user for the graphical login (root GUI login is
         // blocked by LightDM by default).
         "adduser -D -s /bin/sh gasan 2>/dev/null; echo 'gasan:alpine' | chpasswd; addgroup gasan wheel; addgroup gasan video; addgroup gasan input; addgroup gasan audio",
+        // Stage marker for honest install progress
+        // (split echo: tty echo cannot fake it).
+        "echo LINOVA_STAGE_\"\"extras",
         "apk add doas && echo 'permit persist :wheel' > /etc/doas.conf",
         // Guest sound minimum: ALSA userland for virtio-sound
         // (snd_virtio module ships in modloop). alsa-utils gives
@@ -115,6 +130,9 @@ enum SetupScript {
         // and type on a phone keyboard.
         "mkdir -p /etc/lightdm/lightdm.conf.d && printf '[Seat:*]\\nautologin-user=gasan\\nautologin-user-timeout=0\\n' > /etc/lightdm/lightdm.conf.d/99-autologin.conf",
         // Save everything into the apkovl overlay on /dev/vda1.
+        // Stage marker for honest install progress
+        // (split echo: tty echo cannot fake it).
+        "echo LINOVA_STAGE_\"\"save",
         "lbu include /root",
         // /home is not in the default apkovl (only /etc + apk
         // world): without this the XFCE config above and the
@@ -133,6 +151,9 @@ enum SetupScript {
         // xfwm4 (session WM = scanout switched, desktop
         // painting) up to ~60 s for slow TCI; LightDM alive
         // without a session is its own honest marker.
+        // Stage marker for honest install progress
+        // (split echo: tty echo cannot fake it).
+        "echo LINOVA_STAGE_\"\"session",
         "modprobe evdev 2>/dev/null; rc-service udev start 2>/dev/null; rc-service udev-trigger start 2>/dev/null; rc-service zram-init start; rc-service dbus start; rc-service elogind start; rc-service sshd start; rc-service lightdm start; i=0; while [ $i -lt 30 ]; do pidof xfwm4 >/dev/null && break; sleep 2; i=$((i+1)); done; if pidof xfwm4 >/dev/null; then echo SETUP\"\"_DONE; elif pidof lightdm >/dev/null; then echo SETUP\"\"_FAILED_SESSION; else echo SETUP\"\"_FAILED_LIGHTDM; fi",
     ]
 }

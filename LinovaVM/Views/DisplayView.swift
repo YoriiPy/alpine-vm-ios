@@ -998,6 +998,7 @@ struct LoadingOverlayView: View {
                 ? "Alpine остановлена. Нажми «Запуск»."
                 : "Linux готов. Нажми «Запуск Linux»."
         }
+        if vm.installActive { return vm.installProgressText }
         if !vm.bootStatus.isEmpty { return vm.bootStatus }
         return "Графический Linux загружается…"
     }

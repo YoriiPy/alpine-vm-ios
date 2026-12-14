@@ -1838,6 +1838,38 @@ def contract_results(texts):
         and content.count(".disabled(!vm.guestAcceptsCommands)") >= 2
         and ".disabled(!vm.guestAcceptsCommands)" in settings,
         "pause/resume/stop/command availability from one VMController truth; owners published; no local paused desync")
+    # Long apk in TCI looked like a hang: first setup one
+    # static line until XFCE_INSTALLED, preset no host
+    # state at all, second preset queued silently. Now
+    # guest stage markers (split echo), elapsed, last
+    # guest line, silence >=30 s, pause freezes clocks,
+    # preset busy guard + verdict ends tracking. No %.
+    setup = strip_comments(texts.get(
+        "LinovaVM/Services/SetupScript.swift", ""))
+    content_v = strip_comments(texts.get(
+        "LinovaVM/Views/ContentView.swift", ""))
+    assistant = strip_comments(texts.get(
+        "LinovaVM/Services/AssistantAccess.swift", ""))
+    add("install-progress-honesty",
+        setup.count('LINOVA_STAGE_') >= 7
+        and 'LINOVA_STAGE_\\"\\"desktop' in setup
+        and 'LINOVA_STAGE_\\"\\"checkpoint' in vm
+        and 'LINOVA_STAGE_\\"\\"preset' in vm
+        and 'LINOVA_STAGE_\\"\\"presetsave' in vm
+        and "func noteInstallOutput" in vm
+        and "self?.noteInstallOutput(text)" in vm
+        and "installSilence >= 30" in vm
+        and "гость молчит" in vm
+        and "addingTimeInterval(1)" in vm
+        and "installEchoLines.contains(line)" in vm
+        and "[пресет установлен и сохранён]" in vm
+        and "Установка уже идёт" in vm
+        and "beginInstall(title: \"Первая установка XFCE\"" in vm
+        and "if installIsSetup { endInstall() }" in vm
+        and content_v.count("vm.installProgressText") >= 2
+        and "vm.installProgressText" in display
+        and "vm.installActive" in assistant,
+        "install stage/elapsed/last-line/silence from guest markers; preset busy guard; no fake percent")
     return out
 
 def mutant_results(texts):
@@ -2554,6 +2586,26 @@ def mutant_results(texts):
          "? !vm.canStopGuest",
          "? !vm.guestAcceptsCommands",
          "pause-ui-truth"),
+        ("setup stage marker unsplit (echo fakes stage)",
+         "LinovaVM/Services/SetupScript.swift",
+         'LINOVA_STAGE_\\"\\"desktop',
+         "LINOVA_STAGE_desktop",
+         "install-progress-honesty"),
+        ("install silence sign removed",
+         "LinovaVM/Services/VMController.swift",
+         "installSilence >= 30",
+         "installSilence >= 99999",
+         "install-progress-honesty"),
+        ("preset busy guard removed",
+         "LinovaVM/Services/VMController.swift",
+         "Установка уже идёт",
+         "Установка продолжается",
+         "install-progress-honesty"),
+        ("install progress hidden from simple UI",
+         "LinovaVM/Views/ContentView.swift",
+         "vm.installProgressText",
+         "vm.bootStatus",
+         "install-progress-honesty"),
     ]
     for name, rel, old, new, contract in mutants:
         mutated = dict(texts)

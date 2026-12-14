@@ -55,12 +55,201 @@ final class VMController: ObservableObject {
     /// (second tap forever "already running"), and the armed
     /// XFCE-frame one-shot survived into shutdown repaints.
     private func clearFirstSetupLifecycle() {
+        if installIsSetup { endInstall() }
         firstSetupRunning = false
         pendingFirstSetup = false
         xfceSetupListening = false
         xfceSetupTail = ""
         awaitingXFCEFrame = false
         vnc.cancelNextPresentedFrame()
+    }
+
+    // MARK: - Honest install progress (setup + presets)
+    //
+    // A long apk in TCI used to look exactly like a hang:
+    // first setup showed one static «несколько минут» line
+    // until XFCE_INSTALLED, a preset showed nothing at all
+    // in the host (verdict only as a console line), and a
+    // second preset tap queued behind the first in the
+    // shell. No fake percents here: the guest prints stage
+    // markers (split echo, so the tty echo of the command
+    // cannot fake them), the host shows the real stage,
+    // elapsed time, the last meaningful guest line, and —
+    // past 30 s without any output — how long the guest
+    // has been silent, so work and a hang stop looking
+    // identical. Pause freezes both clocks: a paused guest
+    // is not «silent», it is stopped on purpose.
+    @Published private(set) var installTitle = ""
+    @Published private(set) var installStage = ""
+    @Published private(set) var installLastLine = ""
+    @Published private(set) var installElapsed = 0
+    @Published private(set) var installSilence = 0
+    private var installIsSetup = false
+    private var installStartedAt: Date?
+    private var installLastOutputAt: Date?
+    private var installTimer: Timer?
+    private var installTail = ""
+    private var installLineBuffer = ""
+    private var installEchoLines: Set<String> = []
+    var installActive: Bool { !installTitle.isEmpty }
+    static let installStageNames: [String: String] = [
+        "update": "обновление списка пакетов (apk update)",
+        "disktools": "инструменты диска (apk)",
+        "disk": "раздел и файловая система диска",
+        "desktop": "рабочий стол XFCE (apk, самая долгая часть)",
+        "extras": "дополнительно: звук, SSH, zram (apk)",
+        "save": "сохранение на диск (lbu commit)",
+        "session": "запуск рабочего стола",
+        "checkpoint": "контрольная точка (lbu commit)",
+        "preset": "пакеты пресета (apk)",
+        "presetsave": "сохранение пресета на диск (lbu commit)",
+    ]
+    var installProgressText: String {
+        guard installActive else { return "" }
+        var parts = ["\(installTitle): \(installStage)",
+                     "идёт \(Self.clockText(installElapsed))"]
+        if guestPaused {
+            parts.append("Linux на паузе")
+        } else if installSilence >= 30 {
+            parts.append("гость молчит \(installSilence) с")
+        }
+        var text = parts.joined(separator: " · ")
+        if !installLastLine.isEmpty {
+            text += "\nГость: \(installLastLine)"
+        }
+        return text
+    }
+    static func clockText(_ secs: Int) -> String {
+        let s = max(0, secs)
+        if s >= 3600 {
+            return String(format: "%d:%02d:%02d",
+                          s / 3600, s / 60 % 60, s % 60)
+        }
+        return String(format: "%d:%02d", s / 60, s % 60)
+    }
+    private func beginInstall(title: String, stage: String,
+                              isSetup: Bool,
+                              echoLines: [String]) {
+        installTitle = title
+        installStage = stage
+        installLastLine = ""
+        installElapsed = 0
+        installSilence = 0
+        installIsSetup = isSetup
+        installStartedAt = Date()
+        installLastOutputAt = Date()
+        installTail = ""
+        installLineBuffer = ""
+        installEchoLines = Set(echoLines)
+        installTimer?.invalidate()
+        installTimer = Timer.scheduledTimer(
+            withTimeInterval: 1, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.tickInstall() }
+        }
+    }
+    private func tickInstall() {
+        guard installActive,
+              let started = installStartedAt,
+              let lastOut = installLastOutputAt else { return }
+        if guestPaused {
+            // Freeze both clocks while the guest is held:
+            // elapsed must not grow over a pause the user
+            // (or the tunnel) imposed, and silence during a
+            // pause proves nothing about a hang.
+            installStartedAt = started.addingTimeInterval(1)
+            installLastOutputAt = lastOut.addingTimeInterval(1)
+            return
+        }
+        let now = Date()
+        installElapsed = Int(now.timeIntervalSince(started))
+        installSilence = Int(now.timeIntervalSince(lastOut))
+    }
+    private func endInstall() {
+        installTimer?.invalidate()
+        installTimer = nil
+        installTitle = ""
+        installStage = ""
+        installLastLine = ""
+        installElapsed = 0
+        installSilence = 0
+        installStartedAt = nil
+        installLastOutputAt = nil
+        installTail = ""
+        installLineBuffer = ""
+        installEchoLines = []
+    }
+    /// Stage markers + last guest line + preset verdict,
+    /// watched only while an install we sent is in flight.
+    private func noteInstallOutput(_ text: String) {
+        guard installActive else { return }
+        installLastOutputAt = Date()
+        installSilence = 0
+        installTail = String((installTail + text).suffix(1024))
+        // Latest stage marker in the tail wins; markers are
+        // typed LINOVA_STAGE_""desktop in the guest command
+        // so the echoed input line never contains them.
+        var latest: (pos: Int, name: String)?
+        for (id, name) in Self.installStageNames {
+            if let r = installTail.range(
+                of: "LINOVA_STAGE_" + id,
+                options: .backwards) {
+                let pos = installTail.distance(
+                    from: installTail.startIndex,
+                    to: r.lowerBound)
+                if latest == nil || pos > latest!.pos {
+                    latest = (pos, name)
+                }
+            }
+        }
+        if let latest, latest.name != installStage {
+            installStage = latest.name
+            Stability.journal(
+                "install stage: \(installTitle) -> \(latest.name)")
+        }
+        // Last meaningful complete guest line. Echoed input
+        // lines we sent, marker lines and very long lines
+        // (the echoed preset compound) are not guest news.
+        installLineBuffer += text
+        let normalized = installLineBuffer
+            .replacingOccurrences(of: "\r", with: "\n")
+        var lines = normalized.split(
+            separator: "\n", omittingEmptySubsequences: false)
+            .map(String.init)
+        installLineBuffer = lines.popLast() ?? ""
+        if installLineBuffer.count > 4096 {
+            installLineBuffer = String(
+                installLineBuffer.suffix(1024))
+        }
+        for raw in lines {
+            let line = raw.trimmingCharacters(
+                in: .whitespaces)
+            if line.isEmpty || line.count > 140
+                || line.contains("LINOVA_STAGE_")
+                || installEchoLines.contains(line) {
+                continue
+            }
+            installLastLine = line.count > 90
+                ? String(line.prefix(89)) + "…"
+                : line
+        }
+        if !installIsSetup {
+            // Preset verdicts (split echo in the compound
+            // line) end the install; the warmup that may
+            // follow is background nice work, not install.
+            let verdicts = [
+                "[пресет установлен и сохранён]",
+                "[пресет установлен, но НЕ сохранён на диск: lbu не прошёл]",
+            ]
+            if verdicts.contains(where: installTail.contains) {
+                bootStatus = verdicts.first(
+                    where: installTail.contains) ?? ""
+                endInstall()
+            } else if installTail.contains(
+                "[пресет НЕ установлен: команда завершилась с кодом") {
+                bootStatus = "Пресет не установился — смотри консоль"
+                endInstall()
+            }
+        }
     }
     private var bootMilestoneTotal = 7
     private var bootConsoleTail = ""
@@ -591,6 +780,7 @@ final class VMController: ObservableObject {
                 self?.lastSerialAt = Date()
                 self?.noteGuestBootOutput(text)
                 self?.noteFirstSetupOutput(text)
+                self?.noteInstallOutput(text)
                 self?.noteThermalOutput(text)
                 self?.append(text)
             }
@@ -1927,6 +2117,9 @@ final class VMController: ObservableObject {
         firstSetupRunning = true
         firstSetupStartedAt = Date()
         firstSetupTail = ""
+        beginInstall(title: "Первая установка XFCE",
+                     stage: "подготовка", isSetup: true,
+                     echoLines: SetupScript.lines)
         Stability.journal("first setup started")
         send("root")
         let jit = engineMode == .jit
@@ -1943,6 +2136,7 @@ final class VMController: ObservableObject {
                 // owns that path.
                 if let self, self.state == .running,
                    !self.shuttingDown {
+                    self.endInstall()
                     self.firstSetupRunning = false
                     self.pendingFirstSetup = true
                     self.bootStatus =
@@ -1989,6 +2183,7 @@ final class VMController: ObservableObject {
             (firstSetupTail + text).suffix(512))
         let tail = firstSetupTail
         func finish(_ ok: Bool, _ status: String) {
+            endInstall()
             firstSetupRunning = false
             if !ok { xfceSetupListening = false }
             let secs = Int(Date().timeIntervalSince(
@@ -2867,6 +3062,14 @@ final class VMController: ObservableObject {
     /// instead of reinstalling from scratch. One tap, two jobs.
     @discardableResult
     func installPreset(_ preset: Preset) -> Bool {
+        if installActive {
+            // A second preset used to queue silently in
+            // the shell behind the first (or behind first
+            // setup): two apk transactions back to back
+            // with no sign which verdict belonged to what.
+            append("\n[Установка уже идёт: \(installTitle) — дождись её конца.]\n")
+            return false
+        }
         guard guestAcceptsCommands else {
             if state == .running {
                 append("[\(commandDoorRefusal)]\n")
@@ -2883,19 +3086,22 @@ final class VMController: ObservableObject {
         // checkpoint itself never saved. Verdict text is
         // split across echo arguments so the echoed command
         // line cannot be misread as the verdict.
-        var line = "if LBU_BACKUPDIR=/media/vda1 lbu commit -d "
+        var line = "echo LINOVA_STAGE_\"\"checkpoint; "
+            + "if LBU_BACKUPDIR=/media/vda1 lbu commit -d "
             + "2>/dev/null; then echo \"preset-checkpoint "
             + "$(date +%s) \(preset.rawValue)\" "
             + ">> /root/.preset-history; "
             + "echo '[контрольная точка' 'сохранена]'; "
             + "else echo '[контрольная точка НЕ' "
             + "'сохранена: lbu не прошёл]'; fi; "
+            + "echo LINOVA_STAGE_\"\"preset; "
             + "{ \(preset.command); }; "
             + "__linova_preset_rc=$?; "
             + "if [ $__linova_preset_rc -ne 0 ]; then "
             + "echo \"[пресет НЕ установлен: команда "
             + "завершилась с кодом $__linova_preset_rc]\"; "
-            + "elif LBU_BACKUPDIR=/media/vda1 lbu commit -d "
+            + "elif echo LINOVA_STAGE_\"\"presetsave; "
+            + "LBU_BACKUPDIR=/media/vda1 lbu commit -d "
             + "2>/dev/null; then "
             + "echo '[пресет установлен и' 'сохранён]'; "
             + "else echo '[пресет установлен, но НЕ' "
@@ -2904,7 +3110,12 @@ final class VMController: ObservableObject {
             line += "; if [ $__linova_preset_rc -eq 0 ]; then "
                 + "\(preset.warmupCommand); fi"
         }
-        return send(line)
+        beginInstall(title: "Пресет «\(preset.rawValue)»",
+                     stage: "подготовка", isSetup: false,
+                     echoLines: [line])
+        let sent = send(line)
+        if !sent { endInstall() }
+        return sent
     }
 
     // MARK: - COMBO #12: guest app shortcuts x profiles

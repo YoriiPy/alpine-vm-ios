@@ -288,6 +288,9 @@ enum AssistantAccess {
                 return "Пресет ставится в работающем Linux. Сначала запусти VM."
             }
             guard vm.installPreset(hit.1) else {
+                if vm.installActive {
+                    return "Установка уже идёт: \(vm.installTitle), этап — \(vm.installStage)."
+                }
                 return vm.guestAcceptsCommands
                     ? "Консоль гостя недоступна — пресет не отправлен."
                     : vm.commandDoorRefusal
