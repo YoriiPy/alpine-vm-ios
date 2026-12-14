@@ -229,6 +229,17 @@ struct SettingsView: View {
         Section(header: SectionTitle(text: "Графика и FPS", icon: "display", color: .purple)) {
             Toggle("Графика (XFCE)",
                    isOn: $vm.config.enableGraphics)
+            Toggle("⚡ Приоритет FPS", isOn: $vm.config.fpsPriority)
+            if vm.config.fpsPriority {
+                Picker("Цель FPS", selection: $vm.config.fpsTarget) {
+                    Text("30").tag(30)
+                    Text("45").tag(45)
+                    Text("60").tag(60)
+                }
+                Text("Кадр в приоритете: губернатор, авто-режим и экономия при простое не режут FPS ниже цели, кроме критического перегрева. Реальный FPS сейчас: \(Int(vm.measuredFPS.rounded())) — в TCI гость может честно давать меньше цели.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
             Picker("Лимит FPS", selection: $vm.config.fpsLimit) {
                 Text("Авто (губернатор)").tag(0)
                 Text("10").tag(10)
@@ -966,6 +977,8 @@ struct SettingsView: View {
     }
     private func withChrome<V: View>(_ v: V) -> some View {
         v.navigationTitle("Настройки")
+            .sheetChrome()
+            .macOpen()
             .tint(.green)
             .onAppear {
                 if readiness == nil {
@@ -1087,6 +1100,10 @@ struct SettingsView: View {
     @ViewBuilder private var shareURLSheet: some View {
         if let url = shareURL {
             VStack(spacing: 16) {
+                HStack {
+                    Spacer()
+                    CloseButton { shareURL = nil }
+                }
                 Text(url.lastPathComponent).font(.headline)
                 ShareLink(item: url) {
                     Label("Поделиться файлом",
@@ -1100,6 +1117,10 @@ struct SettingsView: View {
     @ViewBuilder private var shareTextSheet: some View {
         if let text = shareText {
             VStack(spacing: 16) {
+                HStack {
+                    Spacer()
+                    CloseButton { shareText = nil }
+                }
                 Text("Журнал аварий").font(.headline)
                 ShareLink(item: text) {
                     Label("Поделиться журналом",
@@ -1214,7 +1235,9 @@ private struct ProfilesSection: View {
                       spacing: 10) {
                 ForEach(Profile.optimizationCases, id: \.self) { p in
                     Button {
-                        vm.applyProfile(p)
+                        withAnimation(MacAnim.list) {
+                            vm.applyProfile(p)
+                        }
                     } label: {
                         VStack(alignment: .leading, spacing: 4) {
                             HStack {

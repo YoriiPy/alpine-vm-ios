@@ -17,6 +17,7 @@ struct PadOverlayView: View {
     let skin: PadSkin
     let vnc: VNCClient
     let noteInput: () -> Void
+    var onClose: (() -> Void)? = nil
 
     /// Elements with a finger down or a hold latch on.
     @State private var active: Set<String> = []
@@ -40,6 +41,17 @@ struct PadOverlayView: View {
         GeometryReader { geo in
             ZStack {
                 Color.clear.allowsHitTesting(false)
+                if let onClose {
+                    VStack {
+                        HStack {
+                            CloseButton(label: "Выключить геймпад",
+                                        action: onClose)
+                                .padding(10)
+                            Spacer()
+                        }
+                        Spacer()
+                    }
+                }
                 ForEach(skin.elements) { element in
                     button(element)
                         .position(x: element.x * geo.size.width,

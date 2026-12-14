@@ -79,7 +79,13 @@ struct OnboardingView: View {
                 .padding()
             }
             .navigationTitle("Добро пожаловать")
-            .navigationBarTitleDisplayMode(.inline)
+            .sheetChrome()
+            .macOpen()
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    CloseButton { shown = false }
+                }
+            }
             .onAppear { refreshJIT() }
             .onChange(of: scenePhase) { _, phase in
                 // User may enable JIT in StikDebug and return.

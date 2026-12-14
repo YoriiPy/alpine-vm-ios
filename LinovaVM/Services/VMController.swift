@@ -386,6 +386,8 @@ final class VMController: ObservableObject {
             // at the next 30 s idle-timer tick.
             if state == .running, !vnc.idleThrottled,
                (oldValue.fpsLimit != config.fpsLimit
+                || oldValue.fpsPriority != config.fpsPriority
+                || oldValue.fpsTarget != config.fpsTarget
                 || oldValue.governorAggressiveness
                     != config.governorAggressiveness
                 || oldValue.thermalLimit != config.thermalLimit
@@ -429,7 +431,8 @@ final class VMController: ObservableObject {
             // every stepper tick and flush decoded the queue
             // each time (POST storm on a slow endpoint). Flush
             // happens on launch and on enqueue.
-            if !config.idleSaverEnabled, vnc.idleThrottled {
+            if (!config.idleSaverEnabled || config.fpsPriority),
+               vnc.idleThrottled {
                 vnc.idleThrottled = false
                 applyGovernor()
             }
@@ -447,6 +450,12 @@ final class VMController: ObservableObject {
     /// COMBO governor output, shown in UI so the FPS cap is never
     /// a mystery: "20 FPS · устройство горячее".
     @Published var governorText: String = ""
+    /// Honest measured presentation FPS (decays when frames
+    /// stop); shown next to the FPS-priority target.
+    @Published var measuredFPS: Double = 0
+    /// Live fullscreen request from the local AI chat;
+    /// ContentView owns the actual @State and follows this.
+    @Published var fullscreenRequested: Bool? = nil
     /// 🤖 Auto mode (AutoPilot) live verdict for settings/UI:
     /// tier + load score + reason. Empty while auto mode off.
     @Published var autoText: String = ""
@@ -820,6 +829,22 @@ final class VMController: ObservableObject {
                     Stability.journal(
                         "first vnc frame after \(waited)s")
                 }
+                // «Display output is not active» placeholder:
+                // a frame presented while the guest is paused
+                // (JIT tunnel/background/memory owner) is
+                // QEMU's inactive-display card, not a working
+                // screen. Counting it as stage 4/7 disarmed
+                // the first-frame watchdog and the boot hung
+                // forever on a paused guest (device screenshot
+                // 1.5.83, JIT, 57%). Keep waiting, reconcile
+                // the pause, let the real frame count later.
+                if self?.guestPaused == true
+                    || self?.engine.knownGuestPaused == true {
+                    Stability.journal(
+                        "vnc frame while guest paused: not counted as first frame, reconciling pause")
+                    self?.reconcileGuestRunState()
+                    return
+                }
                 let wasReboot = self?.rebootPending == true
                 self?.waitingFirstFrame = false
                 // Setup lifecycle is owned by its serial
@@ -1046,6 +1071,7 @@ final class VMController: ObservableObject {
                     && self.engineMode == .jit)
                     || self.jitMonitorTick % 4 == 0 {
                     self.refreshJITLive()
+                    self.reconcileGuestRunState()
                 }
             }
         }
@@ -1071,6 +1097,47 @@ final class VMController: ObservableObject {
             return snap.attached && snap.stable
         }
         return JITManager.isReadyNow
+    }
+
+    /// Desired-vs-actual run state, reconciled on every
+    /// watchdog/monitor tick: a guest paused with no owner
+    /// left (lost cont, stale QMP stop, auto-pause whose
+    /// foreground return was missed) must not hang the boot
+    /// forever at stage 4/7. Manual pause is the user's and
+    /// stays; tunnel pause stays only while the JIT gate is
+    /// really shut, with an honest status line; every other
+    /// owner is cleared and cont re-asserted until QMP
+    /// confirms running (Engine reconcile retries cont).
+    func reconcileGuestRunState() {
+        guard state == .running, !shuttingDown else { return }
+        if manualPaused {
+            bootStatus = "Linux на паузе — нажми «Продолжить»."
+            return
+        }
+        if jitPausedForTunnel, !jitResumeGateOpen {
+            bootStatus = "JIT-туннель не стабилен — гость на паузе, продолжу сам. Проверь legacy.js и LocalDevVPN."
+            return
+        }
+        if memoryPaused {
+            // Jetsam guard is real: never auto-resume into
+            // critical pressure. Honest status + manual
+            // «Продолжить» (resume() clears the owner) is
+            // the bounded outcome, not a silent hang.
+            bootStatus = "Мало памяти — гость на паузе. Закрой приложения и нажми «Продолжить»."
+            return
+        }
+        let hadOwner = autoPaused || jitPausedForTunnel
+        let actuallyPaused = engine.knownGuestPaused == true
+        guard hadOwner || actuallyPaused else { return }
+        autoPaused = false
+        jitPausedForTunnel = false
+        Stability.journal(
+            "reconcile guest run state: clearing stale pause owners, cont re-asserted")
+        engine.resume()
+        inflateBalloon()
+        bootStatus = "Гость был на паузе — продолжаю запуск."
+        retryPendingFirstSetup()
+        reassertDesiredResolution()
     }
 
     private func refreshJITLive() {
@@ -1713,6 +1780,9 @@ final class VMController: ObservableObject {
                       self.launchedConfig?.enableGraphics
                         ?? self.config.enableGraphics
                 else { return }
+                // Paused guest = boot cannot progress: heal
+                // stale pause owners before any frame logic.
+                self.reconcileGuestRunState()
                 let now = Date()
                 let elapsed = Int(now.timeIntervalSince(
                     self.bootStartedAt ?? now))
@@ -2338,13 +2408,16 @@ final class VMController: ObservableObject {
         // ceiling, never raise it: heat and an explicit user
         // limit always win over the local model.
         var fps = decision.fpsCap
-        if config.autoModeEnabled, let autoCap = autoFPSCap {
-            fps = min(fps, autoCap)
+        // ⚡ FPS priority outranks AutoPilot and idle saver;
+        // only critical heat (in DeviceGovernor) cuts it.
+        if !config.fpsPriority {
+            if config.autoModeEnabled, let autoCap = autoFPSCap {
+                fps = min(fps, autoCap)
+            }
+            if vnc.idleThrottled { fps = min(fps, 5) }
         }
-        // Idle saver is a cap like any other: a thermal
-        // notification must not raise an idle guest to 45.
-        if vnc.idleThrottled { fps = min(fps, 5) }
         vnc.fpsLimit = fps
+        measuredFPS = vnc.currentMeasuredFPS()
         var text = "\(fps) FPS · \(decision.reason)"
         if config.autoModeEnabled, !autoText.isEmpty {
             text += " · " + autoText
@@ -2925,7 +2998,7 @@ final class VMController: ObservableObject {
         idleTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self, self.state == .running else { return }
-                if self.config.idleSaverEnabled,
+                if self.config.idleSaverEnabled, !self.config.fpsPriority,
                    Date().timeIntervalSince(self.lastInputAt)
                        > TimeInterval(self.config.idleTimeoutSec),
                    !self.vnc.idleThrottled {

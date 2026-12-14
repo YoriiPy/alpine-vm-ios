@@ -28,6 +28,7 @@ struct MetalDisplayView: UIViewRepresentable {
         view.colorPixelFormat = .bgra8Unorm
         view.framebufferOnly = true
         view.isPaused = true            // draw on demand only
+        view.preferredFramesPerSecond = 60
         view.enableSetNeedsDisplay = true
         view.contentScaleFactor = UIScreen.main.scale
         context.coordinator.view = view
@@ -184,8 +185,17 @@ struct MetalDisplayView: UIViewRepresentable {
                textureSize.w > 0, textureSize.h > 0 {
                 let gw = Float(textureSize.w), gh = Float(textureSize.h)
                 let dw = Float(drawableSize.width), dh = Float(drawableSize.height)
+                // 12 pt breathing room on every side (not in
+                // fullscreen): the console's first letter was
+                // clipped at the screen edge on device
+                // («elcome to Alpine»). Whole frame, centred,
+                // scaled to the available width.
+                let pxPerPt = view.bounds.width > 0
+                    ? dw / Float(view.bounds.width) : 1
+                let inset: Float = fillScreen ? 0 : 24 * pxPerPt
                 var s = fillScreen ? max(dw / gw, dh / gh)
-                                   : min(dw / gw, dh / gh)
+                    : min(max(dw - inset, 1) / gw,
+                          max(dh - inset, 1) / gh)
                 if integerScaling, !fillScreen, s >= 1 {
                     s = floor(s)
                 }

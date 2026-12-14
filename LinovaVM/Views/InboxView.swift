@@ -66,6 +66,8 @@ struct InboxView: View {
                 }
             }
             .navigationTitle("Инбокс")
+            .sheetChrome()
+            .macOpen()
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button("📥 Импорт") { showImporter = true }
@@ -201,6 +203,8 @@ struct LocalHistoryView: View {
                 }
             }
             .navigationTitle("История файлов")
+            .sheetChrome()
+            .macOpen()
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Готово") { dismiss() }

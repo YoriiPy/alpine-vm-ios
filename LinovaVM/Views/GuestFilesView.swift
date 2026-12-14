@@ -42,6 +42,8 @@ struct GuestFilesView: View {
                 }
             }
             .navigationTitle("Файлы Linux")
+            .sheetChrome()
+            .macOpen()
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {

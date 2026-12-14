@@ -40,6 +40,8 @@ struct CommandPaletteView: View {
             }
             .searchable(text: $query, prompt: "Команда, пресет, профиль…")
             .navigationTitle("Команды")
+            .sheetChrome()
+            .macOpen()
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {

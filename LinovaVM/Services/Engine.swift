@@ -677,7 +677,8 @@ final class Engine {
         }
         launchedMemoryMB = config.memoryMB
         let args = Self.arguments(config: config, paths: paths,
-                                  mode: mode)
+                                  mode: mode,
+                                  selectedCodePort: selectedCodePort)
         balloonPresent = args.contains {
             $0.hasPrefix("virtio-balloon-pci")
         }
@@ -1490,7 +1491,8 @@ final class Engine {
     """
 
     static func arguments(config rawConfig: VMConfig, paths: Paths,
-                          mode: EngineMode = .jit) -> [String] {
+                          mode: EngineMode = .jit,
+                          selectedCodePort: Int? = nil) -> [String] {
         var config = rawConfig
         config.sanitize()
         // Diskless Alpine: no root=, network repo, DHCP over slirp.

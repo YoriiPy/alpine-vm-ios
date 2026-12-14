@@ -72,6 +72,8 @@ struct PadSkinEditorView: View {
                 }
             }
             .navigationTitle("Раскладка: \(original.name)")
+            .sheetChrome()
+            .macOpen()
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {

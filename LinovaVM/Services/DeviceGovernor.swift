@@ -40,6 +40,18 @@ enum DeviceGovernor {
         // cool reacts one step earlier, performance one later
         // (critical itself is never shifted away).
         let severity = thermalSeverity(thermal, limit: config.thermalLimit)
+        // ⚡ FPS priority: pacing target wins over thermal
+        // (below critical), low-power, TCI and AutoPilot
+        // caps. Critical heat is the safe limit — no
+        // setting cooks the phone for frames.
+        if config.fpsPriority {
+            if severity >= 3 {
+                return Decision(fpsCap: 15,
+                    reason: "приоритет FPS уступает критическому перегреву")
+            }
+            return Decision(fpsCap: config.fpsTarget,
+                reason: "приоритет FPS: цель \(config.fpsTarget), реальный FPS гостя честно ниже в TCI")
+        }
         let caps: [Int]
         switch config.governorAggressiveness {
         case .gentle: caps = [60, 60, 30, 15]

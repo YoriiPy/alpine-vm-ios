@@ -1,5 +1,6 @@
 import SwiftUI
 import TipKit
+import UIKit
 
 struct ContentView: View {
     @EnvironmentObject var vm: VMController
@@ -19,6 +20,15 @@ struct ContentView: View {
     /// Terminal, shell commands and CPU/RAM live under the
     /// hood, behind Settings -> "Для продвинутых".
     @AppStorage("advancedUI") private var advancedUI = false
+    /// Bottom panel collapsed to a slim handle. Persisted:
+    /// the panel covered a third of the guest on the first
+    /// device frame (1.5.83 screenshot) with no way to hide
+    /// it; now one tap/swipe folds it genie-style and the
+    /// choice survives redraws and relaunch.
+    @AppStorage("bottomPanelCollapsed")
+    private var bottomPanelCollapsed = false
+    @Environment(\.accessibilityReduceMotion)
+    private var reduceMotion
     @State private var showOnboarding = false
     @FocusState private var inputFocused: Bool
 
@@ -56,8 +66,22 @@ struct ContentView: View {
                     .environmentObject(vm)
                     .onDisappear { onboardingShown = true }
             }
+            .onChange(of: vm.fullscreenRequested) { _, want in
+                if let want { fullscreen = want }
+            }
             .onChange(of: scenePhase) { _, phase in
                 vm.handleScenePhase(phase)
+            }
+            // Keyboard up: fold the panel so it never covers
+            // the guest or fights the key row for the bottom
+            // of the screen. The handle stays one tap away.
+            .onReceive(NotificationCenter.default.publisher(
+                for: UIResponder.keyboardWillShowNotification)) { _ in
+                if !bottomPanelCollapsed {
+                    withAnimation(panelAnimation) {
+                        bottomPanelCollapsed = true
+                    }
+                }
             }
             .onAppear {
                 if !onboardingShown { showOnboarding = true }
@@ -127,6 +151,8 @@ VStack(spacing: 0) {
             inputBar
         } else {
             simpleBottomBar
+                .animation(panelAnimation,
+                           value: bottomPanelCollapsed)
         }
     }
 }
@@ -226,6 +252,7 @@ VStack(spacing: 0) {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
+        .animation(MacAnim.status, value: simpleStatusText)
     }
 
     private var simpleStatusCluster: some View {
@@ -298,41 +325,146 @@ VStack(spacing: 0) {
         }
     }
 
-    private var simpleBottomBar: some View {
-        VStack(spacing: 12) {
-            simplePrimaryButton
-            // Five tiles in one HStack clipped labels on
-            // 320–390 pt phones (the fifth, ИИ, was added
-            // after the "four tiles" layout). Three columns
-            // wrap to two rows; each cell stays tappable.
-            LazyVGrid(columns: [
-                GridItem(.flexible(), spacing: 8),
-                GridItem(.flexible(), spacing: 8),
-                GridItem(.flexible(), spacing: 8),
-            ], spacing: 8) {
-                ActionTile(title: "Linux",
-                           icon: "folder.fill",
-                           color: .green) { showGuestFiles = true }
-                ActionTile(title: "Файлы",
-                           icon: "tray.and.arrow.down",
-                           color: .blue) { showInbox = true }
-                ActionTile(title: "Уроки",
-                           icon: "graduationcap.fill",
-                           color: .purple) { showLessons = true }
-                ActionTile(title: "Медиа",
-                           icon: "film.stack.fill",
-                           color: .pink) { showMedia = true }
-                ActionTile(title: "ИИ",
-                           icon: "sparkles",
-                           color: .purple) { showAssistant = true }
+    private var panelAnimation: Animation {
+        reduceMotion ? .easeOut(duration: 0.15)
+            : .spring(response: 0.45, dampingFraction: 0.85)
+    }
+
+    /// Collapsible bottom panel: expanded = primary button +
+    /// tiles with a visible fold handle; collapsed = one slim
+    /// handle row that never covers the guest. Tap or swipe
+    /// the handle either way (macOS genie feel: scale toward
+    /// the bottom edge + fade, spring).
+    @ViewBuilder private var simpleBottomBar: some View {
+        if bottomPanelCollapsed {
+            Button {
+                withAnimation(panelAnimation) {
+                    bottomPanelCollapsed = false
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    Capsule()
+                        .fill(Color.secondary.opacity(0.5))
+                        .frame(width: 36, height: 5)
+                    Text("Панель")
+                        .font(.footnote.weight(.semibold))
+                    Image(systemName: "chevron.up")
+                        .font(.footnote.weight(.bold))
+                }
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, minHeight: 36)
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+            .liquidGlass(cornerRadius: 18)
+            .overlay(alignment: .trailing) {
+                Button {
+                    withAnimation(panelAnimation) {
+                        fullscreen = true
+                    }
+                } label: {
+                    Image(systemName:
+                        "arrow.up.left.and.arrow.down.right")
+                        .font(.footnote.weight(.bold))
+                        .frame(width: 36, height: 36)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Полноэкранный режим")
+                .padding(.trailing, 6)
+            }
+            .padding(.horizontal, 10)
+            .padding(.bottom, 8)
+            .accessibilityLabel("Показать панель")
+            .gesture(DragGesture(minimumDistance: 12)
+                .onEnded { value in
+                    if value.translation.height < -16 {
+                        withAnimation(panelAnimation) {
+                            bottomPanelCollapsed = false
+                        }
+                    }
+                })
+            .transition(.move(edge: .bottom)
+                .combined(with: .opacity))
+        } else {
+            VStack(spacing: 12) {
+                // Fold handle: visible, one tap, swipe down too.
+                Button {
+                    withAnimation(panelAnimation) {
+                        bottomPanelCollapsed = true
+                    }
+                } label: {
+                    HStack(spacing: 8) {
+                        Capsule()
+                            .fill(Color.secondary.opacity(0.5))
+                            .frame(width: 36, height: 5)
+                        Image(systemName: "chevron.down")
+                            .font(.footnote.weight(.bold))
+                        Spacer()
+                        Text("Свернуть")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, minHeight: 28)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Свернуть панель")
+                .gesture(DragGesture(minimumDistance: 12)
+                    .onEnded { value in
+                        if value.translation.height > 16 {
+                            withAnimation(panelAnimation) {
+                                bottomPanelCollapsed = true
+                            }
+                        }
+                    })
+                HStack(spacing: 8) {
+                    simplePrimaryButton
+                    Button {
+                        withAnimation(panelAnimation) {
+                            fullscreen = true
+                        }
+                    } label: {
+                        Image(systemName:
+                            "arrow.up.left.and.arrow.down.right")
+                            .font(.footnote.weight(.bold))
+                            .frame(width: 44, height: 44)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(.indigo)
+                    .liquidGlassInteractive(cornerRadius: 14)
+                    .accessibilityLabel("Полноэкранный режим")
+                }
+                // One even shelf row: five key-sized buttons
+                // (same height class as Ctrl/Alt/Esc in the
+                // key strip), not giant tiles eating a third
+                // of the screen.
+                LazyVGrid(columns: Array(
+                    repeating: GridItem(.flexible(), spacing: 6),
+                    count: 5), spacing: 6) {
+                    CompactTile(title: "Linux", icon: "folder.fill",
+                                color: .green) { showGuestFiles = true }
+                    CompactTile(title: "Файлы",
+                                icon: "tray.and.arrow.down",
+                                color: .blue) { showInbox = true }
+                    CompactTile(title: "Уроки",
+                                icon: "graduationcap.fill",
+                                color: .purple) { showLessons = true }
+                    CompactTile(title: "Медиа", icon: "film.stack.fill",
+                                color: .pink) { showMedia = true }
+                    CompactTile(title: "ИИ", icon: "sparkles",
+                                color: .purple) { showAssistant = true }
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 6)
+            .padding(.bottom, 10)
+            .liquidGlass(cornerRadius: 28)
+            .padding(.horizontal, 10)
+            .padding(.bottom, 8)
+            .transition(.scale(scale: 0.96, anchor: .bottom)
+                .combined(with: .move(edge: .bottom))
+                .combined(with: .opacity))
         }
-        .padding(.horizontal, 16)
-        .padding(.top, 12)
-        .padding(.bottom, 10)
-        .liquidGlass(cornerRadius: 28)
-        .padding(.horizontal, 10)
-        .padding(.bottom, 8)
     }
     @ToolbarContentBuilder private var toolbarItems: some ToolbarContent {
     ToolbarItem(placement: .topBarLeading) {
@@ -613,5 +745,33 @@ struct TerminalView: View {
             }
             .background(Color(.secondarySystemBackground))
         }
+    }
+}
+
+/// Key-sized shelf button: same height class as the
+/// keyboard-strip keys (Ctrl/Alt/Esc), even grid, icon
+/// over a one-line caption. Replaces giant tiles.
+struct CompactTile: View {
+    let title: String
+    let icon: String
+    let color: Color
+    let action: () -> Void
+    var body: some View {
+        Button(action: action) {
+            VStack(spacing: 2) {
+                Image(systemName: icon)
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(color)
+                Text(title)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+            }
+            .frame(maxWidth: .infinity, minHeight: 44)
+            .liquidGlassTinted(color, cornerRadius: 12)
+        }
+        .buttonStyle(FunPressStyle())
+        .accessibilityLabel(title)
     }
 }

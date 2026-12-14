@@ -741,6 +741,8 @@ struct MediaLibraryView: View {
                 }
             }
             .navigationTitle("Медиатека")
+            .sheetChrome()
+            .macOpen()
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {

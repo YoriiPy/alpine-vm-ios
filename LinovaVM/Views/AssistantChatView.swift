@@ -51,6 +51,8 @@ struct AssistantChatView: View {
             }
             .background(Color(.systemBackground))
             .navigationTitle("ИИ-помощник")
+            .sheetChrome()
+            .macOpen()
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {

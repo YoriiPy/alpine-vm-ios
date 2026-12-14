@@ -25,7 +25,9 @@ enum AssistantAccess {
         "консоль", "лог", "файлы приложения", "список файлов",
         "прочитай файл", "удали файл", "свободное место",
         "поставь ядра", "поставь память", "поставь диск",
-        "поставь fps", "поставь фпс", "включи звук", "выключи звук",
+        "поставь fps", "поставь фпс", "приоритет fps", "приоритет фпс",
+        "подними фпс", "подними fps", "полноэкранный",
+        "включи звук", "выключи звук",
         "включи сеть", "выключи сеть", "разрешение ",
         "выполни в госте", "команда в гость", "гость: ",
         "ctrl+c", "контрол ц", "принудительно останови",
@@ -180,6 +182,27 @@ enum AssistantAccess {
                 : "Не удалось создать капсулу."
         }
 
+        // ---- ⚡ FPS priority / raise FPS / fullscreen ----
+        if text.contains("подними фпс") || text.contains("подними fps")
+            || text.contains("поднять фпс") || text.contains("больше фпс")
+            || text.contains("60 фпс") || text.contains("60 fps") {
+            let applied = vm.applyProfile(.games)
+            vm.config.fpsPriority = true
+            vm.config.fpsTarget = 60
+            vm.config.fpsLimit = 60
+            vm.config.dynamicResolution = true
+            vm.applyGovernor()
+            return "Подняла FPS: приоритет FPS включён, цель 60, динамическое разрешение включено. \(applied) Реальный FPS сейчас: \(Int(vm.vnc.currentMeasuredFPS().rounded())) — в TCI гость может давать меньше 60, это честно."
+        }
+        if text.contains("полноэкран") || text.contains("fullscreen") {
+            let on = !text.contains("выключ") && !text.contains("отключ")
+                && !text.contains("выйти")
+            vm.config.fullscreenDefault = on
+            vm.fullscreenRequested = on
+            return on ? "Полноэкранный режим включён."
+                      : "Полноэкранный режим выключен."
+        }
+
         // ---- Settings: numbers ----
         if let n = numberAfterSetting(in: text) {
             var cfg = vm.config
@@ -203,9 +226,14 @@ enum AssistantAccess {
             }
             if text.contains("fps") || text.contains("фпс") {
                 cfg.fpsLimit = n
+                if n >= 60 {
+                    cfg.fpsPriority = true
+                    cfg.fpsTarget = 60
+                }
                 cfg.sanitize()
                 vm.config = cfg
-                return "FPS: \(vm.config.fpsLimit == 0 ? "авто" : "\(vm.config.fpsLimit)")."
+                vm.applyGovernor()
+                return "FPS: \(vm.config.fpsLimit == 0 ? "авто" : "\(vm.config.fpsLimit)")\(vm.config.fpsPriority ? ", приоритет FPS включён, цель \(vm.config.fpsTarget)" : ""). Реальный FPS: \(Int(vm.vnc.currentMeasuredFPS().rounded()))."
             }
             if text.contains("кэш") || text.contains("кеш")
                 || text.contains("tb-size") {
@@ -406,7 +434,7 @@ enum AssistantAccess {
     static var help: String { """
     Полный доступ: читаю всё и делаю всё, что умеют кнопки.
     Читать: «все настройки», «консоль», «журнал», «список файлов», «прочитай файл имя», «список снапшотов», «ярлыки», «образы», «свободное место».
-    Настройки: «поставь ядра 4», «поставь память 1024», «поставь fps 30», «разрешение 960», «включи звук», «выключи сеть» и любой тоггл настроек.
+    Настройки: «поставь ядра 4», «поставь память 1024», «поставь fps 30», «включи приоритет FPS», «подними фпс», «включи полноэкранный», «разрешение 960», «включи звук», «выключи сеть» и любой тоггл настроек.
     Гость: «выполни в госте: apk add htop», «ctrl+c», «первая установка», «пресет Python», «запусти ярлык Терминал».
     \(GuestControl.help)
     Опасное подтверждаю: команда в госте, восстановить/удалить снапшот, удалить файл/образ/ярлык, сброс образа, принудительная остановка.
@@ -493,7 +521,11 @@ enum AssistantAccess {
             Toggle(name: "Экономия при простое", keys: ["простое", "idle"],
                    apply: { $0.idleSaverEnabled = v },
                    value: { $0.idleSaverEnabled }),
-            Toggle(name: "Полный экран", keys: ["полный экран", "fullscreen"],
+            Toggle(name: "Приоритет FPS",
+                   keys: ["приоритет fps", "приоритет фпс"],
+                   apply: { $0.fpsPriority = v; if v { $0.fpsTarget = 60 } },
+                   value: { $0.fpsPriority }),
+            Toggle(name: "Полный экран", keys: ["полный экран", "fullscreen", "полноэкранный"],
                    apply: { $0.fullscreenDefault = v },
                    value: { $0.fullscreenDefault }),
             Toggle(name: "Всегда без JIT", keys: ["всегда без jit"],

@@ -1,5 +1,83 @@
 import SwiftUI
 
+/// Opaque sheet chrome: the navigation bar must never let
+/// scrolled content show through the title (Settings header
+/// ghosted «Пересчитать готовность» over the form, 1.5.83
+/// device screenshot). Applied to every sheet surface.
+struct SheetChrome: ViewModifier {
+    func body(content: Content) -> some View {
+        content
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbarBackground(Color(.systemBackground),
+                               for: .navigationBar)
+            .toolbarBackground(.visible, for: .navigationBar)
+    }
+}
+
+/// macOS-style open animation: scale + fade + slight rise
+/// on a spring, like a Mac window opening. Transform/opacity
+/// only (GPU-cheap, 60 FPS), never applied to the VNC frame.
+/// Reduce Motion collapses it to a plain fade.
+struct MacOpen: ViewModifier {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var shown = false
+    func body(content: Content) -> some View {
+        content
+            .scaleEffect(reduceMotion || shown ? 1 : 0.92,
+                         anchor: .center)
+            .opacity(shown ? 1 : 0)
+            .offset(y: reduceMotion || shown ? 0 : 14)
+            .onAppear {
+                withAnimation(reduceMotion
+                              ? .easeOut(duration: 0.15)
+                              : .spring(response: 0.42,
+                                        dampingFraction: 0.82)) {
+                    shown = true
+                }
+            }
+    }
+}
+
+/// Visible round close button for every floating surface:
+/// one tap, always in the same corner, never under content.
+struct CloseButton: View {
+    var label: String = "Закрыть"
+    let action: () -> Void
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "xmark")
+                .font(.footnote.weight(.bold))
+                .foregroundStyle(.secondary)
+                .frame(width: 30, height: 30)
+                .background(Color(.tertiarySystemFill),
+                            in: Circle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
+    }
+}
+
+/// One macOS-grade animation system for the whole app:
+/// window-open spring, panel genie spring, press spring,
+/// list/status ease. Transform+opacity only, never the
+/// VNC frame; Reduce Motion handled in MacOpen/panel.
+enum MacAnim {
+    static let open = Animation.spring(response: 0.42,
+                                       dampingFraction: 0.82)
+    static let panel = Animation.spring(response: 0.45,
+                                        dampingFraction: 0.85)
+    static let press = Animation.spring(response: 0.25,
+                                        dampingFraction: 0.6)
+    static let list = Animation.spring(response: 0.4,
+                                       dampingFraction: 0.88)
+    static let status = Animation.easeInOut(duration: 0.3)
+}
+
+extension View {
+    func sheetChrome() -> some View { modifier(SheetChrome()) }
+    func macOpen() -> some View { modifier(MacOpen()) }
+}
+
 /// Liquid Glass styling (iOS 26) with a graceful fallback to
 /// material backgrounds on older systems, so the app keeps its
 /// iOS 17 deployment target.

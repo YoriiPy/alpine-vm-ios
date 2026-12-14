@@ -107,6 +107,8 @@ struct LessonsView: View {
                 }
             }
             .navigationTitle("Уроки Linux")
+            .sheetChrome()
+            .macOpen()
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Готово") { dismiss() }

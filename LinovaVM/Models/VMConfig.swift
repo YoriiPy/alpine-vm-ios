@@ -182,6 +182,7 @@ struct VMConfig: Codable, Equatable {
         case autoSnapshotMode, autoSnapshotKeep, clipboardSync, mouseMode
         case soundEnabled, sshForwarding, idleSaverEnabled, idleTimeoutSec
         case customProfileName, fullscreenDefault, allowNoJITLaunch, autoModeEnabled
+        case fpsPriority, fpsTarget
     }
 
     init() {}
@@ -224,6 +225,8 @@ struct VMConfig: Codable, Equatable {
         fullscreenDefault = try c.decodeIfPresent(Bool.self, forKey: .fullscreenDefault) ?? false
         allowNoJITLaunch = try c.decodeIfPresent(Bool.self, forKey: .allowNoJITLaunch) ?? false
         autoModeEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoModeEnabled) ?? true
+        fpsPriority = try c.decodeIfPresent(Bool.self, forKey: .fpsPriority) ?? true
+        fpsTarget = try c.decodeIfPresent(Int.self, forKey: .fpsTarget) ?? 60
         sanitize()
     }
 
@@ -307,6 +310,15 @@ struct VMConfig: Codable, Equatable {
     /// no cloud. Default on; not profile-owned (profiles never
     /// flip it, toggling does not relabel the profile «Своя»).
     var autoModeEnabled: Bool = true
+    /// ⚡ FPS priority (1.5.84, Gasan: «всегда 60, под
+    /// приоритет»): frame delivery wins over governor /
+    /// AutoPilot / idle-saver / TCI caps up to the safe
+    /// thermal limit (critical heat still cuts). Target is
+    /// presentation pacing — a TCI guest may honestly
+    /// produce fewer real frames; measured FPS is shown.
+    /// Not profile-owned, like autoModeEnabled.
+    var fpsPriority: Bool = true
+    var fpsTarget: Int = 60
 
     var profileDisplayName: String {
         profile == .custom && !customProfileName.isEmpty
@@ -361,6 +373,7 @@ struct VMConfig: Codable, Equatable {
         if ![0, 10, 15, 20, 30, 45, 60, 120, 240].contains(fpsLimit) {
             fpsLimit = 0
         }
+        if ![30, 45, 60].contains(fpsTarget) { fpsTarget = 60 }
         sshPort = max(1024, min(65535, sshPort))
         // Imported JSON could collide SSH hostfwd with VNC.
         if (5900...5999).contains(sshPort) || sshPort == vncPort {

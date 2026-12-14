@@ -213,7 +213,14 @@ struct DisplayView: View {
                     // its onDisappear releases every held key.
                     PadOverlayView(skin: PadSkinStore.resolve(id: padSkinId),
                                    vnc: vnc,
-                                   noteInput: { vm.noteInput() })
+                                   noteInput: { vm.noteInput() },
+                                   onClose: {
+                                       withAnimation(.spring(
+                                           response: 0.4,
+                                           dampingFraction: 0.85)) {
+                                           gamepadMode = false
+                                       }
+                                   })
                         .id(padSkinId + (scenePhase == .active ? "-fg" : "-bg"))
                 }
                 if vnc.connected {
@@ -221,6 +228,35 @@ struct DisplayView: View {
                 }
                 chromeLayer
                     .environment(\.colorScheme, .dark)
+                if fullscreen && !showQuickMenu {
+                    // One tap back to the panels: always
+                    // visible shelf button, bottom-right,
+                    // key-sized, never covering the guest
+                    // centre. Mac-style spring on exit.
+                    VStack {
+                        Spacer()
+                        HStack {
+                            Spacer()
+                            Button {
+                                withAnimation(.spring(
+                                    response: 0.45,
+                                    dampingFraction: 0.85)) {
+                                    fullscreen = false
+                                }
+                            } label: {
+                                Image(systemName:
+                                    "rectangle.bottomthird.inset.filled")
+                                    .font(.footnote.weight(.bold))
+                                    .frame(width: 44, height: 44)
+                            }
+                            .liquidGlassInteractive(cornerRadius: 14)
+                            .accessibilityLabel("Показать панельки")
+                            .padding(12)
+                        }
+                    }
+                    .transition(.scale(scale: 0.8)
+                        .combined(with: .opacity))
+                }
                 edgeStrip
                 focusExit
                 keyboardField
@@ -263,13 +299,14 @@ struct DisplayView: View {
                     .allowsHitTesting(false)
                 }
                 if showQuickMenu {
-                    quickMenu
+                    quickMenu(in: geo.size)
                         .environment(\.colorScheme, .dark)
                         .transition(.scale(scale: 0.85)
                             .combined(with: .opacity))
                 }
                 if showNeonConnect, let name = gamepad.connectedName {
                     NeonConnectView(name: name)
+                        .onTapGesture { showNeonConnect = false }
                         .transition(.scale(scale: 0.7)
                             .combined(with: .opacity))
                 }
@@ -482,6 +519,8 @@ struct DisplayView: View {
         .frame(width: 1, height: 1)
         .autocorrectionDisabled()
         .textInputAutocapitalization(.never)
+        .keyboardType(.asciiCapable)
+        .submitLabel(.return)
         .onChange(of: keyboardText) { old, new in
             if suppressKeyboardChange {
                 suppressKeyboardChange = false
@@ -561,9 +600,37 @@ struct DisplayView: View {
         .padding(8)
     }
 
-    private var quickMenu: some View {
-        VStack(spacing: 10) {
-            Text("Быстрое меню").font(.headline)
+    /// Floating menu above everything: dimmed backdrop
+    /// (tap closes), visible ✕ in the corner, whole list
+    /// scrollable inside the safe area — items used to run
+    /// under the bottom panel and off the right edge
+    /// (1.5.83 device screenshot).
+    private func quickMenu(in size: CGSize) -> some View {
+        ZStack {
+            Color.black.opacity(0.45)
+                .ignoresSafeArea()
+                .onTapGesture {
+                    withAnimation(.spring(response: 0.4,
+                                          dampingFraction: 0.85)) {
+                        showQuickMenu = false
+                    }
+                }
+            VStack(spacing: 0) {
+                HStack {
+                    Text("Быстрое меню").font(.headline)
+                    Spacer()
+                    CloseButton {
+                        withAnimation(.spring(response: 0.4,
+                                              dampingFraction: 0.85)) {
+                            showQuickMenu = false
+                        }
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 14)
+                .padding(.bottom, 6)
+                ScrollView {
+                    VStack(spacing: 10) {
             HStack(spacing: 8) {
                 ForEach(MouseMode.allCases, id: \.self) { mode in
                     Button(mode.rawValue) {
@@ -654,6 +721,8 @@ struct DisplayView: View {
             }
             Text("Щипок — масштаб, 2 пальца — скролл, двойной тап — zoom")
                 .font(.footnote).foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
             if let name = gamepad.connectedName {
                 StatusPill(
                     text: "🎮 \(name)"
@@ -715,9 +784,18 @@ struct DisplayView: View {
                            ? .green : .orange)
             Button("Закрыть") { showQuickMenu = false }
                 .tint(.secondary)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 16)
+                }
+            }
+            .frame(maxWidth: min(size.width - 32, 380),
+                   maxHeight: max(size.height - 48, 200))
+            .liquidGlass(cornerRadius: 24)
+            .macOpen()
+            .padding(.horizontal, 16)
         }
-        .padding(16)
-        .liquidGlass(cornerRadius: 24)
     }
 
     /// Buffer runs only while the toggle is on, the guest is
@@ -762,50 +840,102 @@ struct DisplayView: View {
         }
     }
 
+    /// Key strip fully inside the safe area: keyboard
+    /// show/hide buttons are FIXED at both ends (always
+    /// visible, never scrolled off or clipped — Home read
+    /// as «me» on device), the special keys scroll between
+    /// them with edge padding.
     private var keyRow: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
         HStack(spacing: 6) {
-            Button("Ctrl") { ctrlSticky.toggle(); keyboardFocused = true }
-                .font(.footnote.monospaced()).lineLimit(1).fixedSize()
-                .buttonStyle(.bordered)
-                .tint(ctrlSticky ? .orange : .primary)
-                .liquidGlassInteractive(cornerRadius: 10)
-            Button("Alt") { altSticky.toggle(); keyboardFocused = true }
-                .font(.footnote.monospaced()).lineLimit(1).fixedSize()
-                .buttonStyle(.bordered)
-                .tint(altSticky ? .orange : .primary)
-                .liquidGlassInteractive(cornerRadius: 10)
-            ForEach(KeyButton.all) { key in
-                let label = key.label
-                let keysym = key.keysym
-                Button(label) {
-                    if label == "Ctrl+C" {
-                        vnc.key(0xffe3, down: true)
-                        vnc.key(0x63, down: true)
-                        vnc.key(0x63, down: false)
-                        vnc.key(0xffe3, down: false)
-                    } else {
-                        vnc.key(keysym, down: true)
-                        vnc.key(keysym, down: false)
-                    }
+            Button {
+                withAnimation(.spring(response: 0.4,
+                                      dampingFraction: 0.85)) {
+                    keyboardFocused.toggle()
                 }
-                .font(.footnote.monospaced())
-                .lineLimit(1)
-                .fixedSize()
-                .buttonStyle(.bordered)
-                .tint(label == "Ctrl+C" ? .red : .primary)
-                .liquidGlassInteractive(cornerRadius: 10)
+            } label: {
+                Image(systemName: keyboardFocused
+                      ? "keyboard.chevron.compact.down"
+                      : "keyboard")
+                    .font(.footnote.weight(.semibold))
+                    .frame(minWidth: 40, minHeight: 34)
             }
-            Button("⌨ Клавиатура") { keyboardFocused.toggle() }
-                .font(.footnote)
-                .lineLimit(1)
-                .fixedSize()
+            .buttonStyle(.bordered)
+            .tint(.blue)
+            .liquidGlassInteractive(cornerRadius: 10)
+            .accessibilityLabel(keyboardFocused
+                                ? "Убрать клавиатуру"
+                                : "Показать клавиатуру")
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    Button("Ctrl") {
+                        ctrlSticky.toggle(); keyboardFocused = true
+                    }
+                    .font(.footnote.monospaced()).lineLimit(1).fixedSize()
+                    .buttonStyle(.bordered)
+                    .tint(ctrlSticky ? .orange : .primary)
+                    .liquidGlassInteractive(cornerRadius: 10)
+                    Button("Alt") {
+                        altSticky.toggle(); keyboardFocused = true
+                    }
+                    .font(.footnote.monospaced()).lineLimit(1).fixedSize()
+                    .buttonStyle(.bordered)
+                    .tint(altSticky ? .orange : .primary)
+                    .liquidGlassInteractive(cornerRadius: 10)
+                    ForEach(KeyButton.all) { key in
+                        let label = key.label
+                        let keysym = key.keysym
+                        Button(label) {
+                            if label == "Ctrl+C" {
+                                vnc.key(0xffe3, down: true)
+                                vnc.key(0x63, down: true)
+                                vnc.key(0x63, down: false)
+                                vnc.key(0xffe3, down: false)
+                            } else {
+                                vnc.key(keysym, down: true)
+                                vnc.key(keysym, down: false)
+                            }
+                        }
+                        .font(.footnote.monospaced())
+                        .lineLimit(1)
+                        .fixedSize()
+                        .buttonStyle(.bordered)
+                        .tint(label == "Ctrl+C" ? .red : .primary)
+                        .liquidGlassInteractive(cornerRadius: 10)
+                    }
+                    Button("⏎") {
+                        vnc.key(0xff0d, down: true)
+                        vnc.key(0xff0d, down: false)
+                    }
+                    .font(.footnote.weight(.bold))
+                    .lineLimit(1).fixedSize()
+                    .buttonStyle(.bordered)
+                    .tint(.green)
+                    .liquidGlassInteractive(cornerRadius: 10)
+                    .accessibilityLabel("Enter")
+                }
+                .padding(.horizontal, 2)
+                .padding(.vertical, 2)
+            }
+            if keyboardFocused {
+                Button {
+                    keyboardFocused = false
+                } label: {
+                    Image(systemName: "chevron.down")
+                        .font(.footnote.weight(.bold))
+                        .frame(minWidth: 36, minHeight: 34)
+                }
                 .buttonStyle(.bordered)
-                .tint(.blue)
+                .tint(.secondary)
                 .liquidGlassInteractive(cornerRadius: 10)
+                .accessibilityLabel("Убрать клавиатуру")
+                .transition(.move(edge: .trailing)
+                    .combined(with: .opacity))
+            }
         }
-        .padding(6)
-        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .animation(.spring(response: 0.4, dampingFraction: 0.85),
+                   value: keyboardFocused)
     }
 
     private func dragGesture(in size: CGSize) -> some Gesture {
@@ -924,8 +1054,11 @@ struct DisplayView: View {
               size.width.isFinite, size.height.isFinite
         else { return (0, 0) }
         let gw = CGFloat(max(vnc.guestWidth, 1)), gh = CGFloat(max(vnc.guestHeight, 1))
+        // Same 12 pt inset as MetalDisplayView: touches land
+        // on the pixel actually drawn, edges never clipped.
         let scale = fullscreen ? max(size.width / gw, size.height / gh)
-                               : min(size.width / gw, size.height / gh)
+            : min(max(size.width - 24, 1) / gw,
+                  max(size.height - 24, 1) / gh)
         guard scale.isFinite, scale > 0 else { return (0, 0) }
         let drawnW = gw * scale, drawnH = gh * scale
         let originX = (size.width - drawnW) / 2
@@ -1224,6 +1357,9 @@ struct BootProgressBadge: View {
                         .font(.footnote.monospacedDigit())
                         .foregroundStyle(.white)
                         .lineLimit(2)
+                    Image(systemName: "xmark")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(.white.opacity(0.7))
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)

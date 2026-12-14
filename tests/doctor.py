@@ -227,6 +227,7 @@ def load_texts(root):
         "LinovaVM/Services/DiskGrow.swift",
         "LinovaVM/Services/ShopiErrorReport.swift",
         "LinovaVM/Views/Glass.swift",
+        "LinovaVM/Views/MetalDisplayView.swift",
         "tests/doctor.py",
     ]
     texts = {}
@@ -2052,6 +2053,64 @@ def contract_results(texts):
         and "UUID().uuidString.prefix(8)" in replay
         and "try? FileManager.default.createDirectory(" not in replay,
         "instant replay desired-state: pending start/stop honoured, double start no-op, re-enable during export kept, clip file verified non-empty, unique clip names")
+    # 1.5.84 first-frame UI: panel folds to a handle,
+    # quick menu scrolls with a visible close, key strip
+    # inside safe area with fixed keyboard buttons, opaque
+    # sheet chrome everywhere, guest frame inset unclipped,
+    # macOS open animations, Engine static-arguments CI fix.
+    content = strip_comments(texts.get(
+        "LinovaVM/Views/ContentView.swift", ""))
+    display = strip_comments(texts.get(
+        "LinovaVM/Views/DisplayView.swift", ""))
+    glass = strip_comments(texts.get(
+        "LinovaVM/Views/Glass.swift", ""))
+    metal = strip_comments(texts.get(
+        "LinovaVM/Views/MetalDisplayView.swift", ""))
+    engine84 = strip_comments(texts.get(
+        "LinovaVM/Services/Engine.swift", ""))
+    add("first-frame-ui-1.5.84",
+        "bottomPanelCollapsed" in content
+        and "keyboardWillShowNotification" in content
+        and "chevron.down" in content
+        and "chevron.up" in content
+        and "private func quickMenu(in size: CGSize)" in display
+        and "ScrollView {" in display
+        and "CloseButton {" in display
+        and "keyboardFocused = false" in display
+        and "keyboard.chevron.compact.down" in display
+        and "struct SheetChrome" in glass
+        and "toolbarBackground(.visible" in glass
+        and "struct MacOpen" in glass
+        and "accessibilityReduceMotion" in glass
+        and "enum MacAnim" in glass
+        and "reconcileGuestRunState" in strip_comments(texts.get("LinovaVM/Services/VMController.swift", ""))
+        and "size.width - 24" in display
+        and "selectedCodePort: Int? = nil" in engine84
+        and "selectedCodePort: selectedCodePort" in engine84,
+        "collapsible panel, scrollable quick menu with close, safe key strip, opaque sheets, unclipped frame, mac animations, selectedCodePort passed to static arguments")
+    # 1.5.84 FPS priority + AI settings: priority wins over
+    # governor/autopilot/idle except critical heat, honest
+    # measured FPS, AI commands apply through config path.
+    cfg84 = strip_comments(texts.get("LinovaVM/Models/VMConfig.swift", ""))
+    gov84 = strip_comments(texts.get("LinovaVM/Services/DeviceGovernor.swift", ""))
+    vm84 = strip_comments(texts.get("LinovaVM/Services/VMController.swift", ""))
+    set84 = strip_comments(texts.get("LinovaVM/Views/SettingsView.swift", ""))
+    acc84 = strip_comments(texts.get("LinovaVM/Services/AssistantAccess.swift", ""))
+    add("fps-priority-ai-settings-1.5.84",
+        "var fpsPriority: Bool = true" in cfg84
+        and "var fpsTarget: Int = 60" in cfg84
+        and "if config.fpsPriority" in gov84
+        and "severity >= 3" in gov84
+        and "if !config.fpsPriority" in vm84
+        and "measuredFPS = vnc.currentMeasuredFPS()" in vm84
+        and "fullscreenRequested" in vm84
+        and "Приоритет FPS" in set84
+        and "vm.measuredFPS" in set84
+        and "подними фпс" in acc84
+        and "vm.applyProfile(.games)" in acc84
+        and "vm.fullscreenRequested = on" in acc84
+        and "preferredFramesPerSecond = 60" in metal,
+        "FPS priority target 60 over governor/autopilot/idle, critical heat only cut, honest measured FPS, AI raises FPS/profile/fullscreen")
     return out
 
 def mutant_results(texts):
@@ -2918,6 +2977,36 @@ def mutant_results(texts):
          "if !desiredBuffering, isBuffering {",
          "if isBuffering {",
          "instant-replay-desired-state"),
+        ("panel collapse removed again",
+         "LinovaVM/Views/ContentView.swift",
+         "bottomPanelCollapsed",
+         "bottomPanelGone",
+         "first-frame-ui-1.5.84"),
+        ("quick menu close removed again",
+         "LinovaVM/Views/DisplayView.swift",
+         "private func quickMenu(in size: CGSize)",
+         "private var quickMenu",
+         "first-frame-ui-1.5.84"),
+        ("sheet chrome translucent again",
+         "LinovaVM/Views/Glass.swift",
+         "toolbarBackground(.visible",
+         "toolbarBackground(.hidden",
+         "first-frame-ui-1.5.84"),
+        ("fps priority governor removed again",
+         "LinovaVM/Services/DeviceGovernor.swift",
+         "if config.fpsPriority",
+         "if false",
+         "fps-priority-ai-settings-1.5.84"),
+        ("ai raise fps removed again",
+         "LinovaVM/Services/AssistantAccess.swift",
+         "подними фпс",
+         "подними что-нибудь",
+         "fps-priority-ai-settings-1.5.84"),
+        ("selectedCodePort static again",
+         "LinovaVM/Services/Engine.swift",
+         "selectedCodePort: Int? = nil",
+         "selectedCodePortRemoved: Int? = nil",
+         "first-frame-ui-1.5.84"),
     ]
     for name, rel, old, new, contract in mutants:
         mutated = dict(texts)
