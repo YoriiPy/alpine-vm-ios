@@ -314,6 +314,9 @@ enum AssistantAccess {
                     : vm.commandDoorRefusal
             }
             return "Устанавливаю пресет «\(hit.1.rawValue)» в госте, вердикт — в консоли."
+                + (hit.1 == .codeServer
+                   ? " После установки открой в Safari http://127.0.0.1:\(vm.codeHintPort) на этом iPhone."
+                   : "")
         }
         if text.contains("ярлык") {
             if text.contains("добавь") {

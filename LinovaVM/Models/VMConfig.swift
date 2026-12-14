@@ -619,7 +619,7 @@ enum Preset: String, CaseIterable {
         case .xfce: return "графика и вход"
         case .python: return "python3 + pip"
         case .devTools: return "gcc, make, git"
-        case .codeServer: return "code-server"
+        case .codeServer: return "code-server · Safari на iPhone"
         case .ssh: return "openssh"
         case .office: return "libreoffice"
         case .media: return "ffmpeg, imagemagick, звук PipeWire"
@@ -672,11 +672,25 @@ enum Preset: String, CaseIterable {
         case .devTools:
             return "apk add build-base git curl wget nano htop"
         case .codeServer:
-            // Braces: bare `apk add ... && code-server ... &`
-            // backgrounds the whole list, so the preset rc
-            // was 0 before apk even ran and lbu saved a
-            // half-installed preset as «установлен».
-            return "apk add code-server && { code-server --bind-addr 127.0.0.1:8080 --auth none >/dev/null 2>&1 & }"
+            // Reachable or it did not happen: the old line
+            // bound guest 127.0.0.1:8080 with no hostfwd —
+            // slirp forwards to the guest address, never
+            // to guest loopback, so VS Code in the browser
+            // could not be opened from the iPhone at all,
+            // and the background spawn made rc=0 even when
+            // code-server died instantly. Now: bind
+            // 0.0.0.0:8080 (guest is NAT-isolated; the
+            // only door is Engine's loopback hostfwd),
+            // run as gasan (root run warns and owns the
+            // config), persist an /etc/local.d autostart
+            // so it survives reboot (lbu saves /etc; the
+            // local service is already enabled by
+            // SetupScript), and judge by the guest itself:
+            // busybox wget must get an answer within 45 s
+            // (node under TCI starts slowly) or the preset
+            // rc is honestly non-zero. Already listening
+            // (reinstall) is success without a second copy.
+            return "apk add code-server && mkdir -p /etc/local.d && printf '%s\\n' '#!/bin/sh' 'runuser -u gasan -- env HOME=/home/gasan code-server --bind-addr 0.0.0.0:8080 --auth none >/tmp/code-server.log 2>&1 &' > /etc/local.d/code-server.start && chmod +x /etc/local.d/code-server.start && { rc-update add local default >/dev/null 2>&1; if wget -q -O /dev/null http://127.0.0.1:8080/ 2>/dev/null; then echo '[code-server уже' 'работает]'; else echo '[code-server запускается, жду ответа гостя…]'; runuser -u gasan -- env HOME=/home/gasan code-server --bind-addr 0.0.0.0:8080 --auth none >/tmp/code-server.log 2>&1 & __cs=0; __n=0; while [ $__n -lt 45 ]; do sleep 1; if wget -q -O /dev/null http://127.0.0.1:8080/ 2>/dev/null; then __cs=1; break; fi; __n=$((__n+1)); done; if [ $__cs -eq 1 ]; then echo '[code-server' 'запущен и отвечает]'; else echo '[code-server НЕ' 'запустился: смотри /tmp/code-server.log в госте]'; false; fi; fi; }"
         case .ssh:
             return "apk add openssh && rc-update add sshd && rc-service sshd start"
         case .office:
@@ -723,7 +737,7 @@ extension Preset {
         case .xfce: return .init(packages: "xfce4, lightdm, dbus и зависимости", sizeMB: 350, minutesJIT: 3, minutesNoJIT: 12)
         case .python: return .init(packages: "python3, py3-pip", sizeMB: 60, minutesJIT: 1, minutesNoJIT: 4)
         case .devTools: return .init(packages: "build-base (gcc, make), git, curl, nano, htop", sizeMB: 250, minutesJIT: 2, minutesNoJIT: 9)
-        case .codeServer: return .init(packages: "code-server и зависимости", sizeMB: 300, minutesJIT: 3, minutesNoJIT: 11)
+        case .codeServer: return .init(packages: "code-server и зависимости; откроется в Safari на этом iPhone, сам стартует после перезагрузки Linux", sizeMB: 300, minutesJIT: 3, minutesNoJIT: 11)
         case .ssh: return .init(packages: "openssh", sizeMB: 15, minutesJIT: 1, minutesNoJIT: 2)
         case .office: return .init(packages: "libreoffice и зависимости", sizeMB: 700, minutesJIT: 6, minutesNoJIT: 25)
         case .media: return .init(packages: "ffmpeg, imagemagick", sizeMB: 180, minutesJIT: 2, minutesNoJIT: 7)

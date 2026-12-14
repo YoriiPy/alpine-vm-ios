@@ -60,6 +60,11 @@ final class Engine {
     private(set) var hasRun = false
     private(set) var selectedVNCPort: Int?
     private(set) var selectedSSHPort: Int?
+    /// Host loopback port forwarded to guest :8080
+    /// (code-server preset). Probed like SSH: a busy
+    /// 8080 must shift the forward, not fail qemu_init
+    /// with «Could not set up host forwarding rule».
+    private(set) var selectedCodePort: Int?
     /// RAM the guest actually launched with (ladder/TCI/
     /// fitMemory may shrink below saved config). Balloon
     /// targets must be computed from this, not config:
@@ -582,6 +587,24 @@ final class Engine {
                     "SSH port probe failed for 2222-2321 (errno=\(Self.lastProbeErrno)), using preferred \(config.sshPort)")
             }
             selectedSSHPort = config.sshPort
+        }
+        if config.enableNetwork {
+            // code-server forward exists whenever NAT does,
+            // independent of the SSH toggle: the preset is
+            // useless if its only door depends on an
+            // unrelated switch. Advisory probe, same
+            // fallback posture as VNC/SSH above.
+            var codePort = Self.freePort(
+                preferred: 8080, range: 8080...8179) ?? 8080
+            if codePort == selectedSSHPort {
+                // Probes bind-and-close, so a user-set
+                // sshPort=8080 probes free twice; QEMU
+                // would then fail the second hostfwd.
+                codePort = codePort >= 8179 ? 8080 : codePort + 1
+                Stability.journalNow(
+                    "code-server port collided with SSH port, shifted to \(codePort)")
+            }
+            selectedCodePort = codePort
         }
         if mode == .tci, JITManager.engineKind != "extract",
            !JITManager.hasTCIEngine {
@@ -1636,9 +1659,19 @@ final class Engine {
             // Bind loopback only: bare "tcp::port" listens on
             // every interface, exposing guest SSH (known
             // gasan/alpine login from SetupScript) to the LAN.
-            let netdev = config.sshForwarding
-                ? "user,id=net0,ipv6=off,hostname=linovavm,hostfwd=tcp:127.0.0.1:\(config.sshPort)-:22"
-                : "user,id=net0,ipv6=off,hostname=linovavm"
+            // Second forward: guest :8080 (code-server
+            // preset) on the probed loopback port. The
+            // preset used to bind guest 127.0.0.1:8080
+            // with no hostfwd at all — installed, running,
+            // and unreachable from the iPhone it was for.
+            // Loopback-only like SSH/VNC; code-server
+            // runs --auth none inside the NAT-isolated
+            // guest, reachable only through this forward.
+            var netdev = "user,id=net0,ipv6=off,hostname=linovavm"
+            if config.sshForwarding {
+                netdev += ",hostfwd=tcp:127.0.0.1:\(config.sshPort)-:22"
+            }
+            netdev += ",hostfwd=tcp:127.0.0.1:\(selectedCodePort ?? 8080)-:8080"
             a += [
                 "-netdev", netdev,
                 "-device", "virtio-net-pci,id=nic0,netdev=net0,mac=52:54:00:6c:69:6e,romfile=",

@@ -1732,7 +1732,7 @@ def contract_results(texts):
         and "elif ! command -v \\(quoted)" in vm
         and "[ ! -S /tmp/.X11-unix/X0 ]" in vm
         and "окно не подтверждено" in vm
-        and "{ code-server --bind-addr" in cfg
+        and "apk add code-server && mkdir -p /etc/local.d" in cfg
         and "--auth none &" not in cfg
         and "return await vm.rescue()" in assistant
         and "Спасение выполнено" not in assistant
@@ -2004,6 +2004,27 @@ def contract_results(texts):
         and "по истории этого устройства.\")" not in crash
         and "if p != .custom { soundEnabled = false }" in config,
         "pause/resume requested until QMP confirms; launch-bound toggles + ssh hints + serial queue + JIT pill by engineMode + prior not history + profile sound off")
+    # code-server preset was unreachable: guest loopback
+    # bind, no hostfwd, background-spawn rc=0, no
+    # autostart after reboot, no URL named anywhere.
+    add("code-server-reachable",
+        "private(set) var selectedCodePort: Int?" in engine
+        and "preferred: 8080, range: 8080...8179" in engine
+        and "codePort == selectedSSHPort" in engine
+        and "hostfwd=tcp:127.0.0.1:" in engine
+        and "selectedCodePort ?? 8080)-:8080" in engine
+        and "--bind-addr 0.0.0.0:8080" in config
+        and "--bind-addr 127.0.0.1:8080" not in config
+        and "/etc/local.d/code-server.start" in config
+        and "runuser -u gasan -- env HOME=/home/gasan code-server" in config
+        and "wget -q -O /dev/null http://127.0.0.1:8080/" in config
+        and "code-server НЕ" in config
+        and "var codeHintPort: Int" in vm
+        and "engine.selectedCodePort ?? 8080" in vm
+        and "http://127.0.0.1:" in vm
+        and "vm.codeHintPort" in settings
+        and "vm.codeHintPort" in assistant,
+        "code-server reachable: probed loopback hostfwd to guest :8080, guest bind 0.0.0.0 as gasan, local.d autostart, wget-verified start, hints name selected port")
     return out
 
 def mutant_results(texts):
@@ -2662,8 +2683,8 @@ def mutant_results(texts):
          "fire-and-forget-honesty"),
         ("code-server preset backgrounds apk again",
          "LinovaVM/Models/VMConfig.swift",
-         "{ code-server --bind-addr",
-         "code-server --bind-addr",
+         "apk add code-server && mkdir -p /etc/local.d",
+         "apk add code-server & mkdir -p /etc/local.d",
          "fire-and-forget-honesty"),
         ("list wc failure fake empty again",
          "LinovaVM/Services/GuestFiles.swift",
@@ -2825,6 +2846,31 @@ def mutant_results(texts):
          "if p != .custom { soundEnabled = false }",
          "if p != .custom { }",
          "requested-not-confirmed-honesty"),
+        ("code-server hostfwd removed again",
+         "LinovaVM/Services/Engine.swift",
+         "selectedCodePort ?? 8080)-:8080",
+         "selectedCodePort ?? 8080)-:22",
+         "code-server-reachable"),
+        ("code-server guest loopback again",
+         "LinovaVM/Models/VMConfig.swift",
+         "--bind-addr 0.0.0.0:8080",
+         "--bind-addr 127.0.0.1:8080",
+         "code-server-reachable"),
+        ("code-server autostart removed again",
+         "LinovaVM/Models/VMConfig.swift",
+         "/etc/local.d/code-server.start",
+         "/tmp/code-server.start",
+         "code-server-reachable"),
+        ("code-server start unverified again",
+         "LinovaVM/Models/VMConfig.swift",
+         "wget -q -O /dev/null http://127.0.0.1:8080/",
+         "true #",
+         "code-server-reachable"),
+        ("code hint fixed port again",
+         "LinovaVM/Services/VMController.swift",
+         "engine.selectedCodePort ?? 8080",
+         "8080",
+         "code-server-reachable"),
     ]
     for name, rel, old, new, contract in mutants:
         mutated = dict(texts)

@@ -355,6 +355,9 @@ struct SettingsView: View {
             Text("SSH: ssh gasan@localhost -p \(vm.sshHintPort) после первой установки (openssh ставит SetupScript; root по паролю sshd не пускает). Без сети первая установка и apk не скачают пакеты.")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
+            Text("VS Code в браузере (пресет code-server): http://127.0.0.1:\(vm.codeHintPort) в Safari на этом iPhone; порт проброшен только на loopback, в локальную сеть гость не виден.")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
         }
     }
     @ViewBuilder private var section8: some View {

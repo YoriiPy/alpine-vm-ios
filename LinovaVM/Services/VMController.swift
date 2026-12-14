@@ -288,6 +288,10 @@ final class VMController: ObservableObject {
     /// when 2222 was busy the guest listens elsewhere and
     /// a hint with config.sshPort sends the user nowhere.
     var sshHintPort: Int { engine.selectedSSHPort ?? config.sshPort }
+    /// Same rule for the code-server forward: name the
+    /// probed port the launched guest actually got
+    /// (8080 busy on the iPhone shifts it), not 8080.
+    var codeHintPort: Int { engine.selectedCodePort ?? 8080 }
     /// The guest is dead enough to touch its disk: snapshot,
     /// restore, ghost rollback, reset. .error counts — after
     /// a crash/failed start the disk is exactly what the user
@@ -3111,6 +3115,15 @@ final class VMController: ObservableObject {
         }
         usage.recordAction()
         append("\n[Контрольная точка перед пресетом «\(preset.rawValue)»…]\n")
+        if preset == .codeServer {
+            // The preset's whole point is the browser on
+            // this iPhone; say where, with the real
+            // forwarded port — or honestly that with the
+            // network off it installs but cannot open.
+            append(config.enableNetwork
+                ? "[VS Code в браузере: после «пресет установлен» открой в Safari http://127.0.0.1:\(codeHintPort) — порт проброшен только на этот iPhone, после перезагрузки Linux code-server стартует сам.]\n"
+                : "[Сеть выключена: code-server встанет в госте, но с iPhone не откроется, пока не включишь сеть и не перезапустишь Linux.]\n")
+        }
         // One compound line, guest verdicts only: the old
         // chain printed «[пресет установлен и сохранён]»
         // unconditionally — a dead network (apk failed) and
