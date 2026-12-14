@@ -2135,7 +2135,11 @@ def contract_results(texts):
         and "systemctl)" in setup85
         and "rc-service" in setup85
         and "ID_LIKE=alpine" in setup85
-        and "lbu include /usr/local/bin" in setup85,
+        and "lbu include /usr/local/bin" in setup85
+        and "py3-virtualenv" in setup85
+        and "mysql-server|mysql-client) echo mariadb" in setup85
+        and "docker.io) echo docker" in setup85
+        and "sqlite nginx redis memcached supervisor" in setup85,
         "Ubuntu habits auto-translated to Alpine: apt/systemctl/sudo wrappers, package names ssh->openssh, classic set auto-installed, os-release Ubuntu view")
     return out
 
