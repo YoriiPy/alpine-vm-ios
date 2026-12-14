@@ -223,6 +223,7 @@ def load_texts(root):
         "LinovaVM/Services/VMReadiness.swift",
         "LinovaVM/Services/VNCClient.swift",
         "LinovaVM/Services/GuestAudio.swift",
+        "LinovaVM/Services/InstantReplay.swift",
         "LinovaVM/Services/DiskGrow.swift",
         "LinovaVM/Services/ShopiErrorReport.swift",
         "LinovaVM/Views/Glass.swift",
@@ -2025,6 +2026,32 @@ def contract_results(texts):
         and "vm.codeHintPort" in settings
         and "vm.codeHintPort" in assistant,
         "code-server reachable: probed loopback hostfwd to guest :8080, guest bind 0.0.0.0 as gasan, local.d autostart, wget-verified start, hints name selected port")
+    # Instant Replay had no desired state: stop() during a
+    # pending start was a no-op and the completion
+    # resurrected recording after toggle-off/background, a
+    # second start() during the pending first errored and
+    # flipped the toggle off over a live buffer, re-enable
+    # during an export was forgotten by the deferred stop,
+    # and an export with no error but a missing/empty file
+    # was announced as saved to Clips/Photos.
+    replay = strip_comments(texts.get(
+        "LinovaVM/Services/InstantReplay.swift", ""))
+    add("instant-replay-desired-state",
+        "private var desiredBuffering = false" in replay
+        and "private var startPending = false" in replay
+        and "private var stopPending = false" in replay
+        and "stopAfterExport" not in replay
+        and "guard !isBuffering, !startPending, !stopPending" in replay
+        and "} else if self.desiredBuffering {" in replay
+        and "self.stopBufferNow()" in replay
+        and "guard !startPending, !isExporting else { return }" in replay
+        and "if !desiredBuffering, isBuffering {" in replay
+        and "if self.desiredBuffering, !self.isExporting {" in replay
+        and "guard clipBytes > 0 else {" in replay
+        and "Клип не сохранился: файл пуст" in replay
+        and "UUID().uuidString.prefix(8)" in replay
+        and "try? FileManager.default.createDirectory(" not in replay,
+        "instant replay desired-state: pending start/stop honoured, double start no-op, re-enable during export kept, clip file verified non-empty, unique clip names")
     return out
 
 def mutant_results(texts):
@@ -2871,6 +2898,26 @@ def mutant_results(texts):
          "engine.selectedCodePort ?? 8080",
          "8080",
          "code-server-reachable"),
+        ("replay pending stop forgotten again",
+         "LinovaVM/Services/InstantReplay.swift",
+         "guard !startPending, !isExporting else { return }",
+         "guard isBuffering else { return }",
+         "instant-replay-desired-state"),
+        ("replay double start again",
+         "LinovaVM/Services/InstantReplay.swift",
+         "guard !isBuffering, !startPending, !stopPending",
+         "guard !isBuffering",
+         "instant-replay-desired-state"),
+        ("replay empty clip claimed again",
+         "LinovaVM/Services/InstantReplay.swift",
+         "guard clipBytes > 0 else {",
+         "guard clipBytes >= 0 else {",
+         "instant-replay-desired-state"),
+        ("replay deferred stop ignores re-enable again",
+         "LinovaVM/Services/InstantReplay.swift",
+         "if !desiredBuffering, isBuffering {",
+         "if isBuffering {",
+         "instant-replay-desired-state"),
     ]
     for name, rel, old, new, contract in mutants:
         mutated = dict(texts)

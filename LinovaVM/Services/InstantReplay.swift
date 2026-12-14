@@ -36,10 +36,19 @@ final class InstantReplay: ObservableObject {
     @Published private(set) var failureCount = 0
 
     private let recorder = RPScreenRecorder.shared()
-    /// stop() arrived mid-export (crash disconnect): the
-    /// buffer must outlive exportClip or the clip is lost,
-    /// so the real stop is deferred to export completion.
-    private var stopAfterExport = false
+    /// Desired state, separate from the actual buffer:
+    /// start/stopClipBuffering complete asynchronously, so
+    /// isBuffering alone cannot answer "should it run".
+    /// Without this, stop() during a pending start was a
+    /// no-op and the completion resurrected recording in
+    /// the background / after the toggle went off, a
+    /// second start() during the pending first errored
+    /// and flipped the toggle off over a live buffer, and
+    /// re-enabling during an export was forgotten when
+    /// the deferred stop fired at export completion.
+    private var desiredBuffering = false
+    private var startPending = false
+    private var stopPending = false
 
     var isAvailable: Bool { recorder.isAvailable }
 
@@ -73,23 +82,39 @@ final class InstantReplay: ObservableObject {
     }
 
     func start() {
-        guard !isBuffering else { return }
+        desiredBuffering = true
+        guard !isBuffering, !startPending, !stopPending
+        else { return }
         guard recorder.isAvailable else {
+            desiredBuffering = false
             fail("Instant Replay недоступен на этом устройстве")
             return
         }
         recorder.isMicrophoneEnabled = false
+        startPending = true
         recorder.startClipBuffering { [weak self] error in
             Task { @MainActor in
                 guard let self else { return }
+                self.startPending = false
                 if let error {
                     self.isBuffering = false
-                    self.fail("Буфер клипа не запустился: "
-                              + error.localizedDescription)
-                } else {
+                    // A late error after the user already
+                    // turned it off is not a failure to
+                    // report or a toggle to flip.
+                    if self.desiredBuffering {
+                        self.desiredBuffering = false
+                        self.fail("Буфер клипа не запустился: "
+                                  + error.localizedDescription)
+                    }
+                } else if self.desiredBuffering {
                     self.isBuffering = true
                     self.statusText =
                         "🔴 Буфер клипа пишется (последние 15 с)"
+                } else {
+                    // Turned off while the start was in
+                    // flight: stop the buffer that just
+                    // came up instead of recording on.
+                    self.stopBufferNow()
                 }
             }
         }
@@ -98,25 +123,40 @@ final class InstantReplay: ObservableObject {
     /// Stops the buffer. The toggle stays as the user left it:
     /// backgrounding / VM stop call this, and the view restarts
     /// the buffer when the guest is live in the foreground again.
+    /// Only the desired state flips here; a pending start or
+    /// a running export defers the real stop to its own
+    /// completion, which re-reads desiredBuffering — so a
+    /// re-enable in between cancels the deferred stop.
     func stop() {
-        guard isBuffering else { return }
-        if isExporting {
-            stopAfterExport = true
-            return
-        }
+        desiredBuffering = false
+        guard !startPending, !isExporting else { return }
+        if isBuffering { stopBufferNow() }
+    }
+
+    private func stopBufferNow() {
         isBuffering = false
         statusText = ""
-        recorder.stopClipBuffering { _ in }
+        stopPending = true
+        recorder.stopClipBuffering { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.stopPending = false
+                // start() arrived while the stop was in
+                // flight: it only set the desired state.
+                if self.desiredBuffering, !self.isExporting {
+                    self.start()
+                }
+            }
+        }
     }
 
     /// Export finished (success or failure): honour a stop
-    /// that arrived while the clip was being written.
+    /// that arrived while the clip was being written, unless
+    /// the user turned the buffer back on in the meantime.
     private func finishExport() {
         isExporting = false
-        if stopAfterExport {
-            stopAfterExport = false
-            isBuffering = false
-            recorder.stopClipBuffering { _ in }
+        if !desiredBuffering, isBuffering {
+            stopBufferNow()
         }
     }
 
@@ -137,12 +177,24 @@ final class InstantReplay: ObservableObject {
         let clips = FileManager.default
             .urls(for: .documentDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Clips", isDirectory: true)
-        try? FileManager.default.createDirectory(
-            at: clips, withIntermediateDirectories: true)
+        do {
+            try FileManager.default.createDirectory(
+                at: clips, withIntermediateDirectories: true)
+        } catch {
+            statusText = "⚠️ Клип не сохранился: "
+                + error.localizedDescription
+            if !auto { failureCount += 1 }
+            return
+        }
+        // Second-resolution stamps collided for two clips
+        // in one second (manual + crash auto-clip): the
+        // second export overwrote or errored over the
+        // first. The suffix keeps every clip its own file.
         let stamp = Int(Date().timeIntervalSince1970)
+        let suffix = UUID().uuidString.prefix(8).lowercased()
         let url = clips.appendingPathComponent(auto
-            ? "LinovaVM-crash-\(stamp).mov"
-            : "LinovaVM-clip-\(stamp).mov")
+            ? "LinovaVM-crash-\(stamp)-\(suffix).mov"
+            : "LinovaVM-clip-\(stamp)-\(suffix).mov")
         isExporting = true
         statusText = auto
             ? "💥 Авария гостя — сохраняю авто-клип \(length) с…"
@@ -160,6 +212,23 @@ final class InstantReplay: ObservableObject {
                     } else {
                         self.fail("Клип не сохранился: "
                                   + error.localizedDescription)
+                    }
+                    return
+                }
+                // exportClip reporting no error is not proof
+                // a clip exists: a missing/empty file must
+                // not be announced as saved to Clips/Photos.
+                let clipBytes = (try? FileManager.default
+                    .attributesOfItem(atPath: url.path)[.size]
+                    as? NSNumber)?.int64Value ?? 0
+                guard clipBytes > 0 else {
+                    try? FileManager.default.removeItem(at: url)
+                    self.finishExport()
+                    if auto {
+                        self.statusText = "⚠️ Авто-клип аварии "
+                            + "не сохранился: файл пуст"
+                    } else {
+                        self.fail("Клип не сохранился: файл пуст")
                     }
                     return
                 }
