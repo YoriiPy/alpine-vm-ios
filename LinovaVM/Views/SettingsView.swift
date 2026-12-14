@@ -29,6 +29,7 @@ struct SettingsView: View {
     @State private var customNameText = ""
     @State private var showImporter = false
     @State private var importStatus = ""
+    @State private var exportStatus = ""
     @State private var readiness: VMReadiness.Report?
     @State private var showAddShortcut = false
     @State private var shortcutName = ""
@@ -176,9 +177,17 @@ struct SettingsView: View {
             }
             Button {
                 shareURL = vm.exportProfileURL()
+                exportStatus = shareURL == nil
+                    ? "Экспорт не записался, файл не создан. Причина в консоли."
+                    : ""
             } label: {
                 Label("Экспорт профиля JSON",
                       systemImage: "square.and.arrow.up")
+            }
+            if !exportStatus.isEmpty {
+                Text(exportStatus)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
             }
             Button {
                 showImporter = true
@@ -516,9 +525,17 @@ struct SettingsView: View {
         Section(header: SectionTitle(text: "Капсула сессии", icon: "capsule.fill", color: .purple)) {
             Button {
                 shareURL = vm.sessionCapsule()
+                exportStatus = shareURL == nil
+                    ? "Капсула не записалась, файл не создан. Причина в консоли."
+                    : ""
             } label: {
                 Label("Поделиться настройками и прогрессом",
                       systemImage: "capsule")
+            }
+            if !exportStatus.isEmpty {
+                Text(exportStatus)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
             }
             Text("Профиль, ресурсы, список снапшотов и прогресс уроков одним маленьким файлом — вместо экспорта гигабайтов диска.")
                 .font(.footnote)
@@ -615,9 +632,17 @@ struct SettingsView: View {
             }
             Button {
                 shareURL = vm.exportShortcutsURL()
+                exportStatus = shareURL == nil
+                    ? "Экспорт ярлыков не записался, файл не создан. Причина в консоли."
+                    : ""
             } label: {
                 Label("Экспорт ярлыков JSON",
                       systemImage: "square.and.arrow.up")
+            }
+            if !exportStatus.isEmpty {
+                Text(exportStatus)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
             }
             Text("Один тап: лимит FPS ярлыка применяется сразу, приложение запускается в рабочем столе гостя. Профиль ярлыка применяется, только пока Linux остановлен: память и ядра работающей VM на лету не меняются. Приложение должно быть установлено пресетом или apk.")
                 .font(.footnote)

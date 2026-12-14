@@ -3201,10 +3201,26 @@ final class VMController: ObservableObject {
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         guard let data = try? encoder.encode(
             GuestShortcut.builtins + guestShortcuts) else { return nil }
+        return writeExport(data, name: "linovavm-shortcuts.json")
+    }
+
+    /// One door for share-sheet exports. The write used to be
+    /// `try?` with the URL returned unconditionally and a fixed
+    /// file name: a failed write (disk full) shared the
+    /// PREVIOUS export as if it were the current settings, or
+    /// a file that does not exist at all. Atomic write + nil
+    /// on failure — the caller shows the refusal instead of
+    /// opening the share sheet on stale bytes.
+    private func writeExport(_ data: Data, name: String) -> URL? {
         let url = FileManager.default.temporaryDirectory
-            .appendingPathComponent("linovavm-shortcuts.json")
-        try? data.write(to: url)
-        return url
+            .appendingPathComponent(name)
+        do {
+            try data.write(to: url, options: .atomic)
+            return url
+        } catch {
+            append("[Экспорт не записался: \(error.localizedDescription)]\n")
+            return nil
+        }
     }
 
     private func saveGuestShortcuts() {
@@ -3282,10 +3298,7 @@ final class VMController: ObservableObject {
             lessonsDone: UserDefaults.standard.string(forKey: "lessonsDone") ?? "",
             exportedAt: Date())
         guard let data = try? JSONEncoder().encode(capsule) else { return nil }
-        let url = FileManager.default.temporaryDirectory
-            .appendingPathComponent("linovavm-session-capsule.json")
-        try? data.write(to: url)
-        return url
+        return writeExport(data, name: "linovavm-session-capsule.json")
     }
 
     /// Send many lines (inbox transfer) without echoing base64
@@ -3613,9 +3626,17 @@ final class VMController: ObservableObject {
             profileName: config.profileDisplayName,
             autoBackup: autoBackup, fingerprint: result.fingerprint))
         if autoBackup { await pruneAutoBackups(protecting: protectedID) }
-        saveSnapshots()
+        // The clone is real either way, but the slot list lives
+        // in UserDefaults: if encoding it failed, the slot
+        // vanishes from the UI on the next app launch while
+        // gigabytes stay on disk. Say so instead of a clean
+        // «сохранён».
+        let listed = saveSnapshots()
         append(autoBackup ? "Авто-бэкап перед откатом сохранён.\n"
                           : "Снапшот сохранён.\n")
+        if !listed {
+            append("Список снапшотов не записался: после перезапуска приложения этот слот не будет виден.\n")
+        }
         return true
     }
 
@@ -3720,20 +3741,22 @@ final class VMController: ObservableObject {
         return true
     }
 
-    func toggleSnapshotLock(_ snap: Snapshot) {
+    @discardableResult
+    func toggleSnapshotLock(_ snap: Snapshot) -> Bool {
         guard let i = snapshots.firstIndex(where: { $0.id == snap.id })
-        else { return }
+        else { return false }
         snapshots[i].locked.toggle()
-        saveSnapshots()
+        return saveSnapshots()
     }
 
-    func renameSnapshot(_ snap: Snapshot, to name: String) {
+    @discardableResult
+    func renameSnapshot(_ snap: Snapshot, to name: String) -> Bool {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
               let i = snapshots.firstIndex(where: { $0.id == snap.id })
-        else { return }
+        else { return false }
         snapshots[i].name = trimmed
-        saveSnapshots()
+        return saveSnapshots()
     }
 
     @discardableResult
@@ -3757,25 +3780,44 @@ final class VMController: ObservableObject {
             append("Снапшот «\(snap.name)» заблокирован от удаления.\n")
             return false
         }
+        guard Self.isPlainFileName(snap.fileName) else {
+            append("Имя файла снапшота повреждено, удаление отменено.\n")
+            return false
+        }
         let folder = await store.snapshotsFolder
-        var urls: [URL] = []
-        if Self.isPlainFileName(snap.fileName) {
-            urls.append(folder.appendingPathComponent(snap.fileName))
+        let slotURL = folder.appendingPathComponent(snap.fileName)
+        let previewURL = snap.previewFileName.flatMap {
+            Self.isPlainFileName($0)
+                ? folder.appendingPathComponent($0) : nil
         }
-        if let preview = snap.previewFileName,
-           Self.isPlainFileName(preview) {
-            urls.append(folder.appendingPathComponent(preview))
-        }
-        // Multi-GB slot removal off main (serial disk queue
-        // keeps it ordered vs any clone of the same files).
-        await diskWork {
-            for url in urls {
-                try? FileManager.default.removeItem(at: url)
+        // Judge by the file, not the list: removal used to be
+        // `try?` and success meant «metadata gone», so a failed
+        // removeItem reported «удалён» while the multi-GB slot
+        // stayed orphaned — the list is rebuilt from
+        // UserDefaults only, nothing would ever reclaim it.
+        // Metadata is dropped only once the slot is actually
+        // gone (already-missing counts as gone); on failure the
+        // entry stays so the user can retry.
+        let failure = await diskWork { () -> String? in
+            let fm = FileManager.default
+            if fm.fileExists(atPath: slotURL.path) {
+                do { try fm.removeItem(at: slotURL) }
+                catch { return error.localizedDescription }
             }
+            if let previewURL,
+               fm.fileExists(atPath: previewURL.path) {
+                try? fm.removeItem(at: previewURL)
+            }
+            return fm.fileExists(atPath: slotURL.path)
+                ? "файл слота остался на диске" : nil
+        }
+        if let failure {
+            append("Снапшот «\(snap.name)» не удалён: \(failure). Запись сохранена, можно повторить.\n")
+            return false
         }
         snapshots.removeAll { $0.id == snap.id }
         saveSnapshots()
-        return !snapshots.contains { $0.id == snap.id }
+        return true
     }
 
     /// Keep only the newest N unlocked auto-backups (wide
@@ -3792,44 +3834,62 @@ final class VMController: ObservableObject {
         guard autos.count > keep else { return }
         let folder = await store.snapshotsFolder
         let doomed = Array(autos.dropFirst(keep))
-        var urls: [URL] = []
-        for old in doomed {
-            if Self.isPlainFileName(old.fileName) {
-                urls.append(folder.appendingPathComponent(old.fileName))
+        // Same honesty as deleteSnapshot: metadata of a slot
+        // whose file survived removal stays, so the next prune
+        // retries it instead of orphaning gigabytes invisibly.
+        let removedIDs = await diskWork { () -> Set<UUID> in
+            let fm = FileManager.default
+            var removed: Set<UUID> = []
+            for old in doomed {
+                guard Self.isPlainFileName(old.fileName) else { continue }
+                let slot = folder.appendingPathComponent(old.fileName)
+                if fm.fileExists(atPath: slot.path) {
+                    do { try fm.removeItem(at: slot) }
+                    catch { continue }
+                }
+                if fm.fileExists(atPath: slot.path) { continue }
+                if let preview = old.previewFileName,
+                   Self.isPlainFileName(preview) {
+                    try? fm.removeItem(
+                        at: folder.appendingPathComponent(preview))
+                }
+                removed.insert(old.id)
             }
-            if let preview = old.previewFileName,
-               Self.isPlainFileName(preview) {
-                urls.append(folder.appendingPathComponent(preview))
-            }
+            return removed
         }
-        await diskWork {
-            for url in urls {
-                try? FileManager.default.removeItem(at: url)
-            }
+        if removedIDs.count < doomed.count {
+            append("Старые авто-бэкапы удалились не все: \(doomed.count - removedIDs.count) слот(ов) осталось, повторю при следующем бэкапе.\n")
         }
-        let doomedIDs = Set(doomed.map { $0.id })
-        snapshots.removeAll { doomedIDs.contains($0.id) }
+        snapshots.removeAll { removedIDs.contains($0.id) }
     }
 
     // MARK: - Wide settings: own profile + export/import JSON
 
     /// Save the current detailed setup as the user's own profile.
     /// It survives applying presets and app restarts.
-    func saveCurrentAsCustomProfile(name: String) {
+    @discardableResult
+    func saveCurrentAsCustomProfile(name: String) -> Bool {
         var saved = config
         saved.customProfileName = name
         saved.profile = .custom
         saved.sanitize()
         customProfile = saved
+        let persisted: Bool
         if let data = try? JSONEncoder().encode(saved) {
             UserDefaults.standard.set(data, forKey: customProfileKey)
+            persisted = true
+        } else {
+            persisted = false
         }
         normalizingConfig = true
         config.customProfileName = saved.customProfileName
         config.profile = .custom
         normalizingConfig = false
         scheduleSaveConfig()
-        append("[Профиль «\(saved.customProfileName)» сохранён]\n")
+        append(persisted
+            ? "[Профиль «\(saved.customProfileName)» сохранён]\n"
+            : "[Профиль «\(saved.customProfileName)» не записался: после перезапуска приложения его не будет.]\n")
+        return persisted
     }
 
     /// One door for every profile apply (settings cards,
@@ -3899,9 +3959,12 @@ final class VMController: ObservableObject {
         return message
     }
 
-    func deleteCustomProfile() {
+    @discardableResult
+    func deleteCustomProfile() -> Bool {
+        let existed = customProfile != nil
         customProfile = nil
         UserDefaults.standard.removeObject(forKey: customProfileKey)
+        return existed
     }
 
     /// Whole wide setup as one small JSON file for share/Files.
@@ -3913,10 +3976,7 @@ final class VMController: ObservableObject {
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
         guard let data = try? encoder.encode(export) else { return nil }
-        let url = FileManager.default.temporaryDirectory
-            .appendingPathComponent("linovavm-profile.json")
-        try? data.write(to: url)
-        return url
+        return writeExport(data, name: "linovavm-profile.json")
     }
 
     /// Import a profile JSON (ProfileExport or bare VMConfig).
@@ -4313,10 +4373,12 @@ final class VMController: ObservableObject {
         }
     }
 
-    private func saveSnapshots() {
-        if let data = try? JSONEncoder().encode(snapshots) {
-            UserDefaults.standard.set(data, forKey: snapshotsKey)
-        }
+    @discardableResult
+    private func saveSnapshots() -> Bool {
+        guard let data = try? JSONEncoder().encode(snapshots)
+        else { return false }
+        UserDefaults.standard.set(data, forKey: snapshotsKey)
+        return true
     }
 }
 

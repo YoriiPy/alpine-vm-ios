@@ -232,12 +232,15 @@ enum AssistantAccess {
             return "\(toggle.name): \(toggle.value(vm.config) ? "вкл" : "выкл")."
         }
         if text.contains("сохрани свой профиль") {
-            vm.saveCurrentAsCustomProfile(name: vm.config.customProfileName)
-            return "Свой профиль сохранён."
+            return vm.saveCurrentAsCustomProfile(
+                name: vm.config.customProfileName)
+                ? "Свой профиль сохранён."
+                : "Свой профиль не записался: после перезапуска приложения его не будет."
         }
         if text.contains("удали свой профиль") {
-            vm.deleteCustomProfile()
-            return "Свой профиль удалён."
+            return vm.deleteCustomProfile()
+                ? "Свой профиль удалён."
+                : "Своего профиля и так не было."
         }
 
         // ---- Snapshots ----
@@ -259,14 +262,16 @@ enum AssistantAccess {
                     : "Не удалила снапшот «\(snap.name)»."
             }
             if text.contains("заблокируй") || text.contains("замок") {
-                vm.toggleSnapshotLock(snap)
-                return "Замок снапшота «\(snap.name)» переключён."
+                return vm.toggleSnapshotLock(snap)
+                    ? "Замок снапшота «\(snap.name)» переключён."
+                    : "Замок снапшота «\(snap.name)» не переключился."
             }
             if text.contains("переименуй") {
                 let name = after(" в ", in: raw)
                 guard !name.isEmpty else { return "Скажи: «переименуй снапшот 1 в имя»." }
-                vm.renameSnapshot(snap, to: name)
-                return "Снапшот переименован в «\(name)»."
+                return vm.renameSnapshot(snap, to: name)
+                    ? "Снапшот переименован в «\(name)»."
+                    : "Снапшот не переименовался."
             }
         }
 

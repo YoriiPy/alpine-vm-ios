@@ -217,6 +217,7 @@ def load_texts(root):
         "LinovaVM/Views/AssistantChatView.swift",
         "LinovaVM/Views/CommandPaletteView.swift",
         "LinovaVM/Views/LessonsView.swift",
+        "LinovaVM/Services/AppIntents.swift",
         "LinovaVM/Services/VMReadiness.swift",
         "LinovaVM/Services/VNCClient.swift",
         "LinovaVM/Services/GuestAudio.swift",
@@ -1870,6 +1871,44 @@ def contract_results(texts):
         and "vm.installProgressText" in display
         and "vm.installActive" in assistant,
         "install stage/elapsed/last-line/silence from guest markers; preset busy guard; no fake percent")
+    # Host-side success without system confirmation: exports
+    # returned a fixed-name URL after a discarded write error
+    # (share sheet handed out the PREVIOUS export as current),
+    # snapshot delete/prune judged by metadata while removeItem
+    # was try? (multi-GB orphan, list rebuilt from UserDefaults
+    # only), App Intents reported bare success for refused
+    # start / no-op pause / failed snapshot, and the assistant
+    # claimed lock/rename/custom-profile results the controller
+    # could silently refuse.
+    intents = strip_comments(texts.get(
+        "LinovaVM/Services/AppIntents.swift", ""))
+    add("host-success-honesty",
+        "private func writeExport" in vm
+        and "try data.write(to: url, options: .atomic)" in vm
+        and vm.count("return writeExport(data, name:") == 3
+        and "try? data.write(to: url)" not in vm
+        and "Экспорт не записался" in vm
+        and settings.count("exportStatus = shareURL == nil") == 3
+        and "файл слота остался на диске" in vm
+        and "Запись сохранена, можно повторить" in vm
+        and "removedIDs" in vm
+        and "Старые авто-бэкапы удалились не все" in vm
+        and "func toggleSnapshotLock(_ snap: Snapshot) -> Bool" in vm
+        and "func renameSnapshot(_ snap: Snapshot, to name: String) -> Bool" in vm
+        and "func saveCurrentAsCustomProfile(name: String) -> Bool" in vm
+        and "func deleteCustomProfile() -> Bool" in vm
+        and "private func saveSnapshots() -> Bool" in vm
+        and "Список снапшотов не записался" in vm
+        and intents.count("ProvidesDialog") == 3
+        and "Запуск не начался" in intents
+        and "Linux ждёт JIT" in intents
+        and "Пауза не нужна: Linux не работает" in intents
+        and "Снапшот не создан" in intents
+        and "return .result()" not in intents
+        and "Замок снапшота" in assistant
+        and "не переключился" in assistant
+        and "Своего профиля и так не было" in assistant,
+        "exports never share stale file; snapshot delete/prune judge by file; intents answer outcome; assistant judges lock/rename/custom")
     return out
 
 def mutant_results(texts):
@@ -2606,6 +2645,31 @@ def mutant_results(texts):
          "vm.installProgressText",
          "vm.bootStatus",
          "install-progress-honesty"),
+        ("export write error discarded again",
+         "LinovaVM/Services/VMController.swift",
+         "try data.write(to: url, options: .atomic)",
+         "try? data.write(to: url)",
+         "host-success-honesty"),
+        ("snapshot delete judges by metadata again",
+         "LinovaVM/Services/VMController.swift",
+         "файл слота остался на диске",
+         "файл слота удалён",
+         "host-success-honesty"),
+        ("prune drops surviving slot metadata",
+         "LinovaVM/Services/VMController.swift",
+         "Старые авто-бэкапы удалились не все",
+         "Старые авто-бэкапы удалены",
+         "host-success-honesty"),
+        ("intent bare success again",
+         "LinovaVM/Services/AppIntents.swift",
+         "Запуск не начался",
+         "Запуск выполнен",
+         "host-success-honesty"),
+        ("assistant lock unconditional again",
+         "LinovaVM/Services/AssistantAccess.swift",
+         "не переключился",
+         "переключён",
+         "host-success-honesty"),
     ]
     for name, rel, old, new, contract in mutants:
         mutated = dict(texts)
