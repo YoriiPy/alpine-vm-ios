@@ -2126,6 +2126,17 @@ def contract_results(texts):
         and "until apk add xfce4" in setup85
         and "floor(s) >= s * 0.9" in metal,
         "XFCE install auto-queues at login until proven, apk retries, foreign-VPN line, integer scaling keeps >=90% of fit")
+    add("ubuntu-habits-1.5.86",
+        "linova-ubuntu-compat" in setup85
+        and "ssh|openssh-server|openssh-client) echo openssh" in setup85
+        and "python3-pip|pip|pip3) echo py3-pip" in setup85
+        and "build-essential) echo build-base" in setup85
+        and "apk add git openssh python3 py3-pip curl wget bash nano htop" in setup85
+        and "systemctl)" in setup85
+        and "rc-service" in setup85
+        and "ID_LIKE=alpine" in setup85
+        and "lbu include /usr/local/bin" in setup85,
+        "Ubuntu habits auto-translated to Alpine: apt/systemctl/sudo wrappers, package names ssh->openssh, classic set auto-installed, os-release Ubuntu view")
     return out
 
 def mutant_results(texts):
@@ -3032,6 +3043,11 @@ def mutant_results(texts):
          "selectedCodePort: Int? = nil",
          "selectedCodePortRemoved: Int? = nil",
          "first-frame-ui-1.5.84"),
+        ("ubuntu ssh map removed again",
+         "LinovaVM/Services/SetupScript.swift",
+         "ssh|openssh-server|openssh-client) echo openssh",
+         "ssh) echo ssh",
+         "ubuntu-habits-1.5.86"),
     ]
     for name, rel, old, new, contract in mutants:
         mutated = dict(texts)
