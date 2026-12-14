@@ -703,11 +703,16 @@ struct DisplayView: View {
                     .foregroundStyle(.orange)
                     .multilineTextAlignment(.center)
             }
+            // The running guest's engine, not tunnel
+            // availability: TCI + live tunnel used to read
+            // «⚡ JIT включён» over a slow interpreter guest.
             StatusPill(text: vm.jitPausedForTunnel
                            ? "JIT выключен — гость на паузе"
-                           : vm.jitLive
-                           ? "⚡ JIT включён" : "Без JIT — медленный режим",
-                       color: vm.jitLive ? .green : .orange)
+                           : vm.engineMode == .jit
+                           ? "⚡ JIT включён" : "Без JIT (TCI) — медленный режим",
+                       color: vm.engineMode == .jit
+                           && !vm.jitPausedForTunnel
+                           ? .green : .orange)
             Button("Закрыть") { showQuickMenu = false }
                 .tint(.secondary)
         }

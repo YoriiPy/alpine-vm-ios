@@ -112,7 +112,7 @@ struct InboxView: View {
     private func send(_ item: InboxStore.Item) {
         guard !sending else { return }
         guard let data = inbox.guestTransferData(for: item) else {
-            notice = "Файл больше 2 МБ — передай через SCP: scp -P \(vm.config.sshPort) файл root@localhost:/root/Inbox/"
+            notice = "Файл больше 2 МБ — передай через SCP: scp -P \(vm.sshHintPort) файл gasan@localhost:~/Inbox/"
             return
         }
         // No dismiss-and-hope: the sheet stays until the

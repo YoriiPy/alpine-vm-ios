@@ -229,7 +229,20 @@ enum AssistantAccess {
         }
         if let toggle = settingToggle(text) {
             toggle.apply(&vm.config)
-            return "\(toggle.name): \(toggle.value(vm.config) ? "вкл" : "выкл")."
+            let state = toggle.value(vm.config) ? "вкл" : "выкл"
+            guard toggle.launchBound else {
+                return "\(toggle.name): \(state)."
+            }
+            switch vm.state {
+            case .running, .booting:
+                return "\(toggle.name): \(state) сохранено, но это параметр запуска — работающий гость не изменился, применится после перезапуска приложения и Linux."
+            case .downloading, .waitingJIT:
+                return "\(toggle.name): \(state), подхватится этим запуском Linux."
+            case .stopped, .error:
+                return vm.engineHasRun
+                    ? "\(toggle.name): \(state) сохранено, применится после перезапуска приложения и Linux (движок уже отработал в этом процессе)."
+                    : "\(toggle.name): \(state), применится при запуске Linux."
+            }
         }
         if text.contains("сохрани свой профиль") {
             return vm.saveCurrentAsCustomProfile(
@@ -401,6 +414,12 @@ enum AssistantAccess {
     struct Toggle {
         let name: String
         let keys: [String]
+        /// Launch-bound toggles are frozen into the QEMU
+        /// command line (VMConfig.launchBoundSignature):
+        /// flipping one mid-session changes the saved
+        /// config only, never the running guest, and the
+        /// answer must say so instead of «вкл» = now.
+        let launchBound: Bool
         let apply: (inout VMConfig) -> Void
         let value: (VMConfig) -> Bool
 
@@ -408,10 +427,12 @@ enum AssistantAccess {
         // would be main-actor-isolated; explicit nonisolated
         // init lets isCommand build toggles off the main actor.
         nonisolated init(name: String, keys: [String],
+                         launchBound: Bool = false,
                          apply: @escaping (inout VMConfig) -> Void,
                          value: @escaping (VMConfig) -> Bool) {
             self.name = name
             self.keys = keys
+            self.launchBound = launchBound
             self.apply = apply
             self.value = value
         }
@@ -425,27 +446,34 @@ enum AssistantAccess {
         let v = on
         let table: [Toggle] = [
             Toggle(name: "Звук", keys: ["звук"],
+                   launchBound: true,
                    apply: { $0.soundEnabled = v },
                    value: { $0.soundEnabled }),
             Toggle(name: "Сеть", keys: ["сеть"],
+                   launchBound: true,
                    apply: { $0.enableNetwork = v },
                    value: { $0.enableNetwork }),
             Toggle(name: "Графика", keys: ["графику", "графика"],
+                   launchBound: true,
                    apply: { $0.enableGraphics = v },
                    value: { $0.enableGraphics }),
             Toggle(name: "Общая папка", keys: ["общую папку", "общая папка"],
+                   launchBound: true,
                    apply: { $0.enableSharedFolder = v },
                    value: { $0.enableSharedFolder }),
             Toggle(name: "SSH", keys: ["ssh", "ссш"],
+                   launchBound: true,
                    apply: { $0.sshForwarding = v },
                    value: { $0.sshForwarding }),
             Toggle(name: "Буфер обмена", keys: ["буфер"],
                    apply: { $0.clipboardSync = v },
                    value: { $0.clipboardSync }),
             Toggle(name: "Призрак", keys: ["призрак", "ghost"],
+                   launchBound: true,
                    apply: { $0.ghostMode = v },
                    value: { $0.ghostMode }),
             Toggle(name: "Безопасный режим", keys: ["безопасный режим"],
+                   launchBound: true,
                    apply: { $0.safeMode = v },
                    value: { $0.safeMode }),
             Toggle(name: "Динамическое разрешение",
@@ -466,6 +494,7 @@ enum AssistantAccess {
                    apply: { $0.fullscreenDefault = v },
                    value: { $0.fullscreenDefault }),
             Toggle(name: "Всегда без JIT", keys: ["всегда без jit"],
+                   launchBound: true,
                    apply: { $0.allowNoJITLaunch = v },
                    value: { $0.allowNoJITLaunch }),
             Toggle(name: "Авто-режим", keys: ["авто-режим", "авторежим"],

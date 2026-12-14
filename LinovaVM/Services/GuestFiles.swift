@@ -434,8 +434,8 @@ enum GuestFiles {
         guard !entry.sizeKnown
                 || entry.size <= downloadLimit else {
             return (nil, "Файл больше 256 КБ — забери через SCP: "
-                    + "scp -P \(vm.config.sshPort) "
-                    + "root@localhost:\(join(dir, entry.name)) .",
+                    + "scp -P \(vm.sshHintPort) "
+                    + "gasan@localhost:\(join(dir, entry.name)) .",
                     false)
         }
         let path = join(dir, entry.name)
@@ -464,8 +464,8 @@ enum GuestFiles {
         }
         guard probe.size <= downloadLimit else {
             return (nil, "Файл больше 256 КБ — забери через SCP: "
-                    + "scp -P \(vm.config.sshPort) "
-                    + "root@localhost:\(join(dir, entry.name)) .",
+                    + "scp -P \(vm.sshHintPort) "
+                    + "gasan@localhost:\(join(dir, entry.name)) .",
                     false)
         }
         // Stale-listing check only when the listing size

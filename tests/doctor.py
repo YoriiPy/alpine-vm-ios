@@ -1787,7 +1787,8 @@ def contract_results(texts):
         and "enum ResumeOutcome" in vm
         and "func resume() -> ResumeOutcome" in vm
         and "return .heldByTunnel" in vm
-        and "return wasPaused ? .resumed : .wasNotPaused" in vm
+        and "case resumed, resumeRequested, wasNotPaused" in vm
+        and "case paused, pauseRequested, alreadyPaused" in vm
         and "var guestPaused: Bool" in vm
         and "var guestPaused: Bool = false" in local
         and "var shuttingDown: Bool = false" in local
@@ -1798,7 +1799,9 @@ def contract_results(texts):
         and "switch vm.pause()" in chat
         and "switch vm.resume()" in chat
         and "Паузу не снял: JIT-туннель не стабилен" in chat
-        and 'appendResult("Linux продолжил работу.")' in chat
+        and 'appendResult("Linux продолжил работу (гость подтвердил).")' in chat
+        and "Пауза запрошена, жду подтверждение гостя" in chat
+        and "Продолжение запрошено, жду подтверждение гостя" in chat
         and "vm.pause()\n            appendResult" not in chat,
         "pause/resume/stop outcomes judged in chat, assistant context carries pause/shutdown truth")
     # UI availability guessed from state == .running alone:
@@ -1949,6 +1952,58 @@ def contract_results(texts):
         and "noteImportFailure" in media
         and "не удалился, файл на месте" in media,
         "restore/delete judge by saved undo + file; inbox/media imports name every refusal")
+    # Requested != confirmed wave: QMP pause/resume were
+    # announced before ack/STOP, launch-bound assistant
+    # toggles (sound/network/SSH/...) answered «вкл» as if
+    # now on a running guest, SSH hints named root@ (sshd
+    # refuses root password; only gasan exists) and the
+    # saved port instead of the selected one, serial send
+    # promised delivery before the async write, JIT pills
+    # read tunnel availability instead of the frozen
+    # engineMode, the LocalAI Beta prior was sold as device
+    # history at samples=0, and profile apply never turned
+    # sound off despite its own contract comment.
+    engine = strip_comments(texts.get(
+        "LinovaVM/Services/Engine.swift", ""))
+    config = strip_comments(texts.get(
+        "LinovaVM/Models/VMConfig.swift", ""))
+    crash = strip_comments(texts.get(
+        "LinovaVM/Services/CrashDoctor.swift", ""))
+    gf2 = strip_comments(texts.get(
+        "LinovaVM/Services/GuestFiles.swift", ""))
+    add("requested-not-confirmed-honesty",
+        "var knownGuestPaused: Bool?" in engine
+        and "onGuestStateKnown" in engine
+        and "serial write failed sent=" in engine
+        and "NOT delivered" in engine
+        and "engine.knownGuestPaused == true" in vm
+        and "engine.knownGuestPaused == false" in vm
+        and "return .pauseRequested" in vm
+        and "return .resumeRequested" in vm
+        and "Гость подтвердил паузу (QMP STOP)" in vm
+        and "var sshHintPort: Int" in vm
+        and "engine.selectedSSHPort ?? config.sshPort" in vm
+        and assistant.count("launchBound: true") == 8
+        and "работающий гость не изменился" in assistant
+        and "подхватится этим запуском" in assistant
+        and "root@localhost" not in gf2
+        and gf2.count("gasan@localhost") == 2
+        and gf2.count("vm.sshHintPort") == 2
+        and "root@localhost" not in inboxv
+        and "gasan@localhost:~/Inbox/" in inboxv
+        and "ssh gasan@localhost -p \\(vm.sshHintPort)" in settings
+        and "vm.engineMode == .jit || vm.jitLive" not in content_v
+        and "return vm.engineMode == .jit" in content_v
+        and "Без JIT (TCI) — медленный режим" in display
+        and "JIT доступен (туннель жив)" in settings
+        and "var guestUsesJIT: Bool = false" in local
+        and "var jitClaim: String" in local
+        and "guestUsesJIT: vm.engineMode == .jit" in chat
+        and "данных мало, оценка в основном априорная" in local
+        and "данных мало, оценка в основном априорная" in crash
+        and "по истории этого устройства.\")" not in crash
+        and "if p != .custom { soundEnabled = false }" in config,
+        "pause/resume requested until QMP confirms; launch-bound toggles + ssh hints + serial queue + JIT pill by engineMode + prior not history + profile sound off")
     return out
 
 def mutant_results(texts):
@@ -2735,6 +2790,41 @@ def mutant_results(texts):
          "не переключился",
          "переключён",
          "host-success-honesty"),
+        ("pause claimed before STOP again",
+         "LinovaVM/Services/VMController.swift",
+         "return .pauseRequested",
+         "return .paused",
+         "requested-not-confirmed-honesty"),
+        ("launch-bound toggle lies now again",
+         "LinovaVM/Services/AssistantAccess.swift",
+         "работающий гость не изменился",
+         "уже действует",
+         "requested-not-confirmed-honesty"),
+        ("ssh hint root again",
+         "LinovaVM/Services/GuestFiles.swift",
+         "gasan@localhost",
+         "root@localhost",
+         "requested-not-confirmed-honesty"),
+        ("serial write failure silent again",
+         "LinovaVM/Services/Engine.swift",
+         "serial write failed sent=",
+         "serial write sent=",
+         "requested-not-confirmed-honesty"),
+        ("jit pill by tunnel again",
+         "LinovaVM/Views/ContentView.swift",
+         "return vm.engineMode == .jit",
+         "return vm.engineMode == .jit || vm.jitLive",
+         "requested-not-confirmed-honesty"),
+        ("prior sold as history again",
+         "LinovaVM/Services/CrashDoctor.swift",
+         "данных мало, оценка в основном априорная",
+         "по истории этого устройства",
+         "requested-not-confirmed-honesty"),
+        ("profile keeps sound again",
+         "LinovaVM/Models/VMConfig.swift",
+         "if p != .custom { soundEnabled = false }",
+         "if p != .custom { }",
+         "requested-not-confirmed-honesty"),
     ]
     for name, rel, old, new, contract in mutants:
         mutated = dict(texts)

@@ -46,7 +46,9 @@ struct PauseLinuxIntent: AppIntent {
     func perform() async throws -> some IntentResult & ProvidesDialog {
         switch VMController.shared.pause() {
         case .paused:
-            return .result(dialog: "Linux на паузе.")
+            return .result(dialog: "Linux на паузе (гость подтвердил).")
+        case .pauseRequested:
+            return .result(dialog: "Пауза запрошена, жду подтверждение гостя.")
         case .alreadyPaused:
             return .result(dialog: "Linux уже на паузе.")
         case .notRunning:

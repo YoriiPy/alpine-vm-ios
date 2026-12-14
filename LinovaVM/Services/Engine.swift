@@ -1113,6 +1113,23 @@ final class Engine {
         if qmpShutdown, qmpFD >= 0 { shutdown(qmpFD, Int32(SHUT_RDWR)); qmpFD = -1 }
     }
 
+    /// QMP-confirmed guest pause state: true only after a
+    /// STOP event / query-status says paused, false only
+    /// after RESUME / status running, nil while unknown.
+    /// Desired owners live in VMController; this is the
+    /// guest's own word, so UI/chat never claim «на паузе»
+    /// from a merely queued stop command.
+    var knownGuestPaused: Bool? {
+        qmpLock.lock(); defer { qmpLock.unlock() }
+        switch qmpKnownStatus {
+        case "paused": return true
+        case "running": return false
+        default: return nil
+        }
+    }
+    /// Fired on STOP/RESUME events (QMP reader thread).
+    var onGuestStateKnown: ((Bool) -> Void)?
+
     func pause() {
         qmpLock.lock()
         qmpDesiredPaused = true
@@ -1153,6 +1170,12 @@ final class Engine {
                 command: "cpu-throttle")
     }
 
+    /// true means QUEUED for the serial socket, not
+    /// delivered: the write runs async and a wedged/dead
+    /// guest can still refuse it. A short/failed write is
+    /// journaled with byte counts (below) instead of
+    /// vanishing; callers that need proof wait for a guest
+    /// verdict marker, never for this Bool.
     @discardableResult
     func send(_ text: String) -> Bool {
         let fd = socketFD
@@ -1170,15 +1193,20 @@ final class Engine {
             // Full write loop: a partial write silently
             // truncates a guest command mid-line. fd is never
             // closed (number-reuse guard), snapshot is safe.
+            var sentTotal = 0
+            var writeErrno: Int32 = 0
             bytes.withUnsafeBufferPointer { buf in
-                var sent = 0
-                while sent < buf.count {
-                    let n = write(fd, buf.baseAddress! + sent,
-                                  buf.count - sent)
+                while sentTotal < buf.count {
+                    let n = write(fd, buf.baseAddress! + sentTotal,
+                                  buf.count - sentTotal)
                     if n < 0, errno == EINTR { continue }
-                    if n <= 0 { break }
-                    sent += n
+                    if n <= 0 { writeErrno = errno; break }
+                    sentTotal += n
                 }
+            }
+            if sentTotal < bytes.count {
+                Stability.journal(
+                    "serial write failed sent=\(sentTotal)/\(bytes.count) errno=\(writeErrno): queued command NOT delivered")
             }
             self?.sendLock.lock()
             self?.sendPendingBytes -= bytes.count
@@ -1800,8 +1828,11 @@ final class Engine {
             qmpLock.lock()
             if event == "STOP" { qmpKnownStatus = "paused" }
             if event == "RESUME" { qmpKnownStatus = "running" }
+            let knownPaused: Bool? = event == "STOP" ? true
+                : (event == "RESUME" ? false : nil)
             if event == "SHUTDOWN" { qmpKnownStatus = "shutdown" }
             qmpLock.unlock()
+            if let knownPaused { onGuestStateKnown?(knownPaused) }
             if event == "BALLOON_CHANGE",
                let data = obj["data"] as? [String: Any],
                let actual = data["actual"] as? Int {

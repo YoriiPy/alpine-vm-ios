@@ -213,6 +213,7 @@ struct AssistantChatView: View {
             state: vm.state,
             engineLabel: vm.engineMode.label,
             jitLive: vm.jitLive,
+            guestUsesJIT: vm.engineMode == .jit,
             tunnel: vm.tunnelLive,
             profileName: vm.config.profileDisplayName,
             cpuCores: vm.config.cpuCores,
@@ -300,7 +301,9 @@ struct AssistantChatView: View {
         case .pause:
             switch vm.pause() {
             case .paused:
-                appendResult("Linux на паузе.")
+                appendResult("Linux на паузе (гость подтвердил).")
+            case .pauseRequested:
+                appendResult("Пауза запрошена, жду подтверждение гостя (QMP STOP) — в консоли появится строка подтверждения.")
             case .alreadyPaused:
                 appendResult("Linux уже был на паузе — держу её.")
             case .shuttingDown:
@@ -311,7 +314,9 @@ struct AssistantChatView: View {
         case .resume:
             switch vm.resume() {
             case .resumed:
-                appendResult("Linux продолжил работу.")
+                appendResult("Linux продолжил работу (гость подтвердил).")
+            case .resumeRequested:
+                appendResult("Продолжение запрошено, жду подтверждение гостя (QMP RESUME) — в консоли появится строка подтверждения.")
             case .wasNotPaused:
                 appendResult("Linux и так работал, паузы не было.")
             case .heldByTunnel:

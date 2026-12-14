@@ -352,7 +352,7 @@ struct SettingsView: View {
                    isOn: $vm.config.enableSharedFolder)
             Toggle("Ghost-сессия (откат после выключения)",
                    isOn: $vm.config.ghostMode)
-            Text("SSH: ssh root@localhost -p \(vm.config.sshPort) после установки openssh в Alpine. Без сети первая установка и apk не скачают пакеты.")
+            Text("SSH: ssh gasan@localhost -p \(vm.sshHintPort) после первой установки (openssh ставит SetupScript; root по паролю sshd не пускает). Без сети первая установка и apk не скачают пакеты.")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
         }
@@ -510,9 +510,22 @@ struct SettingsView: View {
     }
     @ViewBuilder private var section13: some View {
         Section(header: SectionTitle(text: "JIT", icon: "bolt.fill", color: .yellow)) {
-            StatusPill(text: vm.jitLive
-                           ? "⚡ JIT включён" : "JIT не подключён",
-                       color: vm.jitLive ? .green : .orange)
+            // Running guest: its frozen engineMode.
+            // Before launch: tunnel availability only,
+            // named as availability, not as a running JIT.
+            StatusPill(text: (vm.state == .running
+                              || vm.state == .booting)
+                           ? (vm.engineMode == .jit
+                              ? "⚡ JIT включён (гость)"
+                              : "Гость без JIT (TCI)")
+                           : (vm.jitLive
+                              ? "JIT доступен (туннель жив)"
+                              : "JIT не подключён"),
+                       color: ((vm.state == .running
+                                || vm.state == .booting)
+                               ? vm.engineMode == .jit
+                               : vm.jitLive)
+                           ? .green : .orange)
             Text(jitStatusText)
                 .font(.footnote)
                 .foregroundStyle(vm.jitLive ? .green : .orange)

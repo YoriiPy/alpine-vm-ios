@@ -175,8 +175,16 @@ VStack(spacing: 0) {
                 : "Linux работает"
         }
     }
+    /// Once a guest exists its engine is frozen: a TCI
+    /// guest with a live tunnel is still slow, and a JIT
+    /// guest whose tunnel blinked is still JIT. jitLive
+    /// (tunnel/debugger availability) only speaks before
+    /// launch, e.g. while waiting for JIT.
     private var fastMode: Bool {
-        vm.engineMode == .jit || vm.jitLive
+        if vm.state == .running || vm.state == .booting {
+            return vm.engineMode == .jit
+        }
+        return vm.jitLive
     }
     private var tunnelPill: some View {
         StatusPill(text: vm.tunnelLive.hasPrefix(LaunchConstants.tunnelPrefix)
@@ -465,8 +473,7 @@ VStack(spacing: 0) {
                 StatusPill(text: vm.state == .running
                                ? vm.engineMode.label
                                : (vm.jitLive ? "⚡ JIT" : "без JIT → TCI"),
-                           color: vm.jitLive || vm.engineMode == .jit
-                               ? .green : .orange)
+                           color: fastMode ? .green : .orange)
             }
             Text(vm.runningProfileText)
                 .font(.footnote)

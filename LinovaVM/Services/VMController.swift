@@ -283,6 +283,11 @@ final class VMController: ObservableObject {
     /// the assistant must promise an app restart, not a
     /// relaunch it cannot deliver.
     var engineHasRun: Bool { engine.hasRun }
+    /// Port SSH hints must name: the probed/selected port
+    /// of the launched guest, not the saved preference —
+    /// when 2222 was busy the guest listens elsewhere and
+    /// a hint with config.sshPort sends the user nowhere.
+    var sshHintPort: Int { engine.selectedSSHPort ?? config.sshPort }
     /// The guest is dead enough to touch its disk: snapshot,
     /// restore, ghost rollback, reset. .error counts — after
     /// a crash/failed start the disk is exactly what the user
@@ -739,6 +744,15 @@ final class VMController: ObservableObject {
         if let data = UserDefaults.standard.data(forKey: guestShortcutsKey),
            let saved = try? JSONDecoder().decode([GuestShortcut].self, from: data) {
             guestShortcuts = saved.filter { $0.isValid }
+        }
+        engine.onGuestStateKnown = { [weak self] paused in
+            Task { @MainActor in
+                guard let self, self.state == .running,
+                      !self.shuttingDown else { return }
+                self.append(paused
+                    ? "[Гость подтвердил паузу (QMP STOP)]\n"
+                    : "[Гость подтвердил продолжение (QMP RESUME)]\n")
+            }
         }
         engine.onJITLost = { [weak self] in
             Task { @MainActor in
@@ -1958,8 +1972,14 @@ final class VMController: ObservableObject {
         engine.forceStop()
     }
 
+    /// .paused only when QMP already confirmed the guest
+    /// stopped (STOP/status); a freshly queued stop is
+    /// .pauseRequested — desired owners close the input
+    /// gate at once for safety, but nobody may claim the
+    /// guest IS paused until it confirms.
     enum PauseOutcome {
-        case paused, alreadyPaused, notRunning, shuttingDown
+        case paused, pauseRequested, alreadyPaused
+        case notRunning, shuttingDown
     }
 
     @discardableResult
@@ -1972,11 +1992,18 @@ final class VMController: ObservableObject {
         // tunnel/background/memory still adds the manual
         // owner, so the guest does not auto-resume
         // against an explicit pause request.
-        guard !manualPaused else { return .alreadyPaused }
+        if manualPaused {
+            return engine.knownGuestPaused == true
+                ? .alreadyPaused : .pauseRequested
+        }
         manualPaused = true
         engine.pause()
-        append("\n[Пауза]\n")
-        return .paused
+        if engine.knownGuestPaused == true {
+            append("\n[Пауза]\n")
+            return .paused
+        }
+        append("\n[Пауза запрошена — жду подтверждение гостя (QMP STOP)]\n")
+        return .pauseRequested
     }
 
     /// Inflate balloon back to the launched size. Pressure
@@ -1992,8 +2019,8 @@ final class VMController: ObservableObject {
     }
 
     enum ResumeOutcome {
-        case resumed, wasNotPaused, heldByTunnel
-        case notRunning, shuttingDown
+        case resumed, resumeRequested, wasNotPaused
+        case heldByTunnel, notRunning, shuttingDown
     }
 
     @discardableResult
@@ -2022,10 +2049,16 @@ final class VMController: ObservableObject {
         engine.resume()
         inflateBalloon()
         applyThermalLadder()
-        append("\n[Продолжаем]\n")
         retryPendingFirstSetup()
         reassertDesiredResolution()
-        return wasPaused ? .resumed : .wasNotPaused
+        // Same honesty as pause: a queued cont is a
+        // request until QMP says the guest runs again.
+        if engine.knownGuestPaused == false {
+            append("\n[Продолжаем]\n")
+            return wasPaused ? .resumed : .wasNotPaused
+        }
+        append("\n[Продолжение запрошено — жду подтверждение гостя (QMP RESUME)]\n")
+        return .resumeRequested
     }
 
     /// Honest restart outcome: QEMU runs once per process,
@@ -2241,7 +2274,7 @@ final class VMController: ObservableObject {
         // (config files exist), not by hope; here we only
         // claim the lines reached the guest.
         append(allSent
-               ? "\n[Телефонный режим XFCE: настройки отправлены в гость, вердикт — строкой ниже.]\n"
+               ? "\n[Телефонный режим XFCE: настройки поставлены в очередь консоли (запись ещё не доставка), вердикт — строкой ниже, провал записи — в журнале.]\n"
                : "\n[Телефонный режим XFCE: консоль гостя недоступна, настройки не отправлены.]\n")
     }
 

@@ -432,6 +432,12 @@ struct VMConfig: Codable, Equatable {
     /// and ghost mode are left as the user set them.
     mutating func apply(_ p: Profile) {
         profile = p
+        // Contract above: the sound experiment stays off
+        // under every named profile (custom keeps the
+        // user's own setting). It used to only be a
+        // comment — apply() never touched soundEnabled,
+        // so a profile tap silently kept sound on.
+        if p != .custom { soundEnabled = false }
         switch p {
         case .speed, .max:
             cpuCores = 4; memoryMB = 1536; diskGB = 8; jitCacheMB = 512

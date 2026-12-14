@@ -15,6 +15,10 @@ enum LocalAssistant {
         var state: VMState
         var engineLabel: String
         var jitLive: Bool
+        // Frozen engine of the launched guest. jitLive is
+        // tunnel availability: a TCI guest with a live
+        // tunnel must not be reported as «JIT включён».
+        var guestUsesJIT: Bool = false
         var tunnel: String
         var profileName: String
         var cpuCores: Int
@@ -52,6 +56,14 @@ enum LocalAssistant {
         // then silently refused.
         var guestPaused: Bool = false
         var shuttingDown: Bool = false
+        var jitClaim: String {
+            if state == .running || state == .booting {
+                return guestUsesJIT
+                    ? "JIT включён" : "без JIT (TCI)"
+            }
+            return jitLive
+                ? "JIT доступен" : "JIT не подключён"
+        }
     }
 
     enum Action: Equatable {
@@ -382,9 +394,7 @@ enum LocalAssistant {
             return Reply(text: slowReason(c))
         }
         if contains(text, ["jit", "джит"]) {
-            return Reply(text: c.jitLive
-                ? "JIT включён, туннель \(c.tunnel). Движок: \(c.engineLabel)."
-                : "JIT выключен, туннель \(c.tunnel). Без JIT работает медленный TCI.")
+            return Reply(text: "\(c.jitClaim), туннель \(c.tunnel). Движок: \(c.engineLabel).")
         }
         if contains(text, ["профиль", "ядр", "памят", "ресурс"]) {
             return Reply(text: "Профиль «\(c.profileName)»: \(c.cpuCores) CPU, \(c.memoryMB) МБ. Авто-режим \(c.autoMode ? "включён" : "выключен").")
@@ -423,7 +433,7 @@ enum LocalAssistant {
     static func status(_ c: Context) -> String {
         var parts = [stateText(c),
                      "движок \(c.engineLabel)",
-                     c.jitLive ? "JIT включён" : "JIT выключен",
+                     c.jitClaim,
                      "профиль «\(c.profileName)»"]
         if (c.state == .booting || c.state == .downloading),
            !c.bootStageText.isEmpty {
@@ -527,12 +537,23 @@ enum LocalAssistant {
             engine: c.engineKind)
         let jitPct = Int((jit.probability * 100).rounded())
         let tciPct = Int((tci.probability * 100).rounded())
+        // Prior is not history: with <3 real outcomes the
+        // percentages are the Beta prior, and neither the
+        // basis line nor the verdict may dress them up as
+        // this device's track record.
+        let thin = jit.samples.rounded() < 3
+            || tci.samples.rounded() < 3
         let verdict = !c.hasTCI
             ? "TCI-близнеца в этой сборке нет, доступен только JIT."
+            : thin
+            ? "Истории запусков на этом устройстве ещё мало — сравнивать надёжность по ней рано; TCI медленнее, но без StikDebug и VPN, JIT быстрее, когда legacy.js выбран до запуска."
             : (tciPct >= jitPct
                 ? "Стабильнее сейчас TCI без JIT (медленно, но без StikDebug и VPN); JIT быстрее, когда legacy.js выбран до запуска."
                 : "По истории этого устройства JIT сейчас надёжен и намного быстрее TCI.")
-        return "Прогноз чистого запуска по истории устройства: JIT ≈\(jitPct)%, TCI ≈\(tciPct)% (оценка модели, не замер). \(verdict)"
+        let basis = thin
+            ? "данных мало, оценка в основном априорная"
+            : "по истории устройства"
+        return "Прогноз чистого запуска (\(basis)): JIT ≈\(jitPct)%, TCI ≈\(tciPct)% (оценка модели, не замер). \(verdict)"
     }
 
     /// Honest perception (Grok deep guide 3.1): no
@@ -598,7 +619,8 @@ enum LocalAssistant {
     }
 
     private static func slowReason(_ c: Context) -> String {
-        if !c.jitLive || c.engineLabel.localizedCaseInsensitiveContains("TCI") {
+        if (c.state == .running || c.state == .booting)
+            ? !c.guestUsesJIT : !c.jitLive {
             return "Главная причина — нет JIT: работает медленный TCI. С JIT Linux будет в разы быстрее."
         }
         if !c.thermalText.isEmpty {
@@ -607,7 +629,7 @@ enum LocalAssistant {
         if !c.governorText.isEmpty {
             return "Сейчас действует ограничение: \(c.governorText). Профиль «\(c.profileName)», \(c.cpuCores) CPU, \(c.memoryMB) МБ."
         }
-        return "JIT включён. Проверь профиль «\(c.profileName)» и авто-режим: \(c.autoMode ? "включён" : "выключен"). Для тяжёлой работы подойдёт профиль «Максимальная скорость»."
+        return "\(c.jitClaim). Проверь профиль «\(c.profileName)» и авто-режим: \(c.autoMode ? "включён" : "выключен"). Для тяжёлой работы подойдёт профиль «Максимальная скорость»."
     }
 
     private static func stateText(_ c: Context) -> String {

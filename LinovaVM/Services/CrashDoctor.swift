@@ -794,7 +794,10 @@ enum CrashDoctor {
         let fc = launchForecast(mode: mode, tunnel: tunnel,
                                 engine: JITManager.engineKind)
         let pct = Int((fc.probability * 100).rounded())
-        out.append("Прогноз чистого запуска (\(mode)): ≈\(pct)% по истории этого устройства.")
+        let basis = fc.samples.rounded() < 3
+            ? "данных мало, оценка в основном априорная"
+            : "по \(Int(fc.samples.rounded())) исходам этого устройства"
+        out.append("Прогноз чистого запуска (\(mode)): ≈\(pct)% (\(basis)).")
         if mode == "jit" {
             if !tunnel.hasPrefix(LaunchConstants.tunnelPrefix) {
                 out.append("⚠️ Туннель не LocalDevVPN (\(tunnel)): JIT не стартует, запуск уйдёт в медленный TCI или паузу.")
