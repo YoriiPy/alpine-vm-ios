@@ -168,6 +168,8 @@ VStack(spacing: 0) {
         case .downloading: return "Скачивание · \(pct)%"
         case .booting: return "Запуск Linux · \(pct)%"
         case .running:
+            if vm.isShuttingDown { return "Linux выключается" }
+            if vm.guestPaused { return "Linux на паузе" }
             return vm.bootProgress < 1
                 ? "Запуск Linux · \(pct)%"
                 : "Linux работает"
@@ -253,11 +255,14 @@ VStack(spacing: 0) {
             Button {
                 vm.stop()
             } label: {
-                Label("Остановить", systemImage: "stop.fill")
+                Label(vm.isShuttingDown
+                          ? "Выключается…" : "Остановить",
+                      systemImage: "stop.fill")
                     .font(.headline)
                     .frame(maxWidth: .infinity)
             }
             .buttonStyle(AccentPillButtonStyle(color: .red))
+            .disabled(!vm.canStopGuest)
         case .downloading, .booting:
             Button {} label: {
                 HStack(spacing: 10) {
@@ -347,8 +352,9 @@ VStack(spacing: 0) {
                 Image(systemName: "stop.fill")
             }
             .tint(.red)
-            .disabled(vm.state != .running)
-            .accessibilityLabel("Стоп")
+            .disabled(!vm.canStopGuest)
+            .accessibilityLabel(vm.isShuttingDown
+                                ? "Выключается" : "Стоп")
             Button {
                 showGuestFiles = true
             } label: {
@@ -474,7 +480,12 @@ VStack(spacing: 0) {
                         .font(.footnote.monospaced())
                         .buttonStyle(.bordered)
                         .tint(quickTint(cmd))
-                        .disabled(vm.state != .running)
+                        // poweroff goes through the stop door
+                        // (wakes a paused guest); everything
+                        // else needs the command door open.
+                        .disabled(cmd == "poweroff"
+                                  ? !vm.canStopGuest
+                                  : !vm.guestAcceptsCommands)
                 }
             }
             .padding(.horizontal, 8)
@@ -495,7 +506,7 @@ VStack(spacing: 0) {
                 .font(.footnote.monospaced())
                 .buttonStyle(.bordered)
                 .tint(.orange)
-                .disabled(vm.state != .running)
+                .disabled(!vm.guestAcceptsCommands)
             TextField("Команда…", text: $input)
                 .font(.system(.body, design: .monospaced))
                 .autocorrectionDisabled()
@@ -505,7 +516,7 @@ VStack(spacing: 0) {
             Button("⏎", action: send)
                 .buttonStyle(.borderedProminent)
                 .tint(.green)
-                .disabled(vm.state != .running)
+                .disabled(!vm.guestAcceptsCommands)
                 .accessibilityLabel("Отправить команду")
         }
         .padding(8)

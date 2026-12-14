@@ -65,14 +65,24 @@ struct CommandPaletteView: View {
                  enabled: vm.state == .stopped || vm.state == .error) {
                 Task { await vm.start() }
             },
-            Item(title: "Выключить Linux", hint: "мягкое выключение гостя", icon: "power",
-                 enabled: vm.state == .running) { vm.stop() },
-            Item(title: "Пауза", hint: "заморозить гостя (QMP)", icon: "pause.fill",
-                 enabled: vm.state == .running) { vm.pause() },
-            Item(title: "Продолжить", hint: "снять с паузы", icon: "playpause.fill",
-                 enabled: vm.state == .running) { vm.resume() },
+            Item(title: "Выключить Linux",
+                 hint: vm.isShuttingDown
+                     ? "уже выключается" : "мягкое выключение гостя",
+                 icon: "power",
+                 enabled: vm.canStopGuest) { vm.stop() },
+            Item(title: "Пауза",
+                 hint: vm.manualPaused
+                     ? "уже на паузе" : "заморозить гостя (QMP)",
+                 icon: "pause.fill",
+                 enabled: vm.canPauseGuest) { vm.pause() },
+            Item(title: "Продолжить",
+                 hint: vm.jitPausedForTunnel
+                     ? "JIT-туннель мёртв — продолжит сам, когда вернётся"
+                     : "снять с паузы",
+                 icon: "playpause.fill",
+                 enabled: vm.canResumeGuest) { vm.resume() },
             Item(title: "Первая установка XFCE", hint: "рабочий стол + сохранение на диск",
-                 icon: "wand.and.stars", enabled: vm.state == .running) {
+                 icon: "wand.and.stars", enabled: vm.guestAcceptsCommands) {
                 vm.runFirstSetup()
             },
             Item(title: "Снапшот диска", hint: "APFS-клон, VM должна быть выключена",
@@ -80,14 +90,14 @@ struct CommandPaletteView: View {
                 Task { await vm.makeSnapshot() }
             },
             Item(title: "Вставить из буфера", hint: "iOS clipboard → Linux",
-                 icon: "doc.on.clipboard", enabled: vm.state == .running) {
+                 icon: "doc.on.clipboard", enabled: vm.guestAcceptsCommands) {
                 vm.vnc.sendClipboard()
             },
         ]
         for preset in Preset.allCases {
             list.append(Item(title: "Пресет: \(preset.rawValue)", hint: preset.hint,
                              icon: "shippingbox.fill",
-                             enabled: vm.state == .running) {
+                             enabled: vm.guestAcceptsCommands) {
                 vm.installPreset(preset)
             })
         }
@@ -99,7 +109,7 @@ struct CommandPaletteView: View {
         }
         for cmd in ["apk update", "df -h", "free -m", "htop", "poweroff"] {
             list.append(Item(title: cmd, hint: "команда в госте", icon: "terminal.fill",
-                             enabled: vm.state == .running) {
+                             enabled: vm.guestAcceptsCommands) {
                 vm.send(cmd)
             })
         }

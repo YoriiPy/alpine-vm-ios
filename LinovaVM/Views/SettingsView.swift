@@ -666,6 +666,7 @@ struct SettingsView: View {
                 pendingPreset = nil
                 dismiss()
             }
+            .disabled(!vm.guestAcceptsCommands)
             Button("Отмена", role: .cancel) { pendingPreset = nil }
         }
     }

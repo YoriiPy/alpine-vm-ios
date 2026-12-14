@@ -1798,6 +1798,46 @@ def contract_results(texts):
         and 'appendResult("Linux продолжил работу.")' in chat
         and "vm.pause()\n            appendResult" not in chat,
         "pause/resume/stop outcomes judged in chat, assistant context carries pause/shutdown truth")
+    # UI availability guessed from state == .running alone:
+    # palette Resume enabled with no pause, Pause/Stop
+    # through shutdown, commands/presets/clipboard while
+    # the command door was shut; DisplayView local @State
+    # paused desynced on tunnel/background/memory
+    # auto-pause (label «Пауза» over a frozen guest, pad
+    # overlay up, tap stacked a manual owner); pause
+    # owners/shuttingDown were not @Published so derived
+    # UI could not even re-render on the truth change.
+    display = strip_comments(texts.get(
+        "LinovaVM/Views/DisplayView.swift", ""))
+    settings = strip_comments(texts.get(
+        "LinovaVM/Views/SettingsView.swift", ""))
+    add("pause-ui-truth",
+        "@Published private(set) var manualPaused" in vm
+        and "@Published private(set) var autoPaused" in vm
+        and "@Published private(set) var memoryPaused" in vm
+        and "@Published private(set) var shuttingDown" in vm
+        and "var canPauseGuest: Bool" in vm
+        and "state == .running && !shuttingDown && !manualPaused" in vm
+        and "var canResumeGuest: Bool" in vm
+        and "state == .running && !shuttingDown && guestPaused" in vm
+        and "var canStopGuest: Bool" in vm
+        and "enabled: vm.canStopGuest" in palette
+        and "enabled: vm.canPauseGuest" in palette
+        and "enabled: vm.canResumeGuest" in palette
+        and palette.count("enabled: vm.guestAcceptsCommands") >= 4
+        and "enabled: vm.state == .running" not in palette
+        and "@State private var paused" not in display
+        and "!vm.guestPaused" in display
+        and 'vm.guestPaused ? "▶ Продолжить" : "⏸ Пауза"' in display
+        and "!vm.canResumeGuest : !vm.canPauseGuest" in display
+        and ".disabled(!vm.guestAcceptsCommands)" in display
+        and content.count(".disabled(!vm.canStopGuest)") >= 2
+        and '"Linux выключается"' in content
+        and '"Linux на паузе"' in content
+        and "? !vm.canStopGuest" in content
+        and content.count(".disabled(!vm.guestAcceptsCommands)") >= 2
+        and ".disabled(!vm.guestAcceptsCommands)" in settings,
+        "pause/resume/stop/command availability from one VMController truth; owners published; no local paused desync")
     return out
 
 def mutant_results(texts):
@@ -2041,8 +2081,8 @@ def mutant_results(texts):
          "vnc-held-desired-state"),
         ("vnc gate sync didSet removed",
          "LinovaVM/Services/VMController.swift",
-         "private var manualPaused = false {\n        didSet { syncInputGate() }\n    }",
-         "private var manualPaused = false",
+         "@Published private(set) var manualPaused = false {\n        didSet { syncInputGate() }\n    }",
+         "@Published private(set) var manualPaused = false",
          "vnc-input-gate-pause"),
         ("first frame kills setup watcher again",
          "LinovaVM/Services/VMController.swift",
@@ -2494,6 +2534,26 @@ def mutant_results(texts):
          "Телефонный режим XFCE НЕ",
          "Телефонный режим XFCE",
          "fire-and-forget-honesty"),
+        ("palette resume back to running-only",
+         "LinovaVM/Views/CommandPaletteView.swift",
+         "enabled: vm.canResumeGuest",
+         "enabled: vm.state == .running",
+         "pause-ui-truth"),
+        ("display local paused desync back",
+         "LinovaVM/Views/DisplayView.swift",
+         "!vm.guestPaused",
+         "!paused",
+         "pause-ui-truth"),
+        ("pause owner unpublished again",
+         "LinovaVM/Services/VMController.swift",
+         "@Published private(set) var manualPaused",
+         "private var manualPaused",
+         "pause-ui-truth"),
+        ("quick poweroff gated by command door",
+         "LinovaVM/Views/ContentView.swift",
+         "? !vm.canStopGuest",
+         "? !vm.guestAcceptsCommands",
+         "pause-ui-truth"),
     ]
     for name, rel, old, new, contract in mutants:
         mutated = dict(texts)

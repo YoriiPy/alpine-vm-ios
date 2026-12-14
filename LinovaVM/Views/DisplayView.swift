@@ -164,7 +164,6 @@ struct DisplayView: View {
     /// arrow keys. GamepadMonitor reads the same default.
     @AppStorage("padRightStickMouse")
     private var padRightStickMouse = true
-    @State private var paused = false
     /// Pointer bookkeeping in a plain box, NOT @State: writing
     /// @State 60x/s during a drag rebuilt the whole DisplayView
     /// (chrome, key row, keyboard field) per sample. Only the
@@ -207,7 +206,7 @@ struct DisplayView: View {
                 // Physical pad connected: touch skin auto-hides
                 // (Dolphin pattern), its onDisappear releases
                 // held keys; returns when the pad disconnects.
-                if gamepadMode && vnc.connected && !paused
+                if gamepadMode && vnc.connected && !vm.guestPaused
                     && !(padAutoHideTouch && gamepad.hasUsablePad) {
                     // Identity includes skin and foreground state:
                     // switching either recreates the overlay and
@@ -576,10 +575,19 @@ struct DisplayView: View {
                         .tint(mouseMode == mode ? .blue : .gray)
                 }
             }
-            Button(paused ? "▶ Продолжить" : "⏸ Пауза") {
-                paused.toggle()
-                if paused { vm.pause() } else { vm.resume() }
+            // Label and action read VMController truth, not
+            // a local toggle: tunnel/background/memory
+            // auto-pause used to leave «⏸ Пауза» over a
+            // frozen guest and a tap stacked a manual
+            // owner instead of resuming. Held-by-tunnel
+            // resume is honest in the journal (heldByTunnel)
+            // and the label stays «Продолжить» until the
+            // guest really moves.
+            Button(vm.guestPaused ? "▶ Продолжить" : "⏸ Пауза") {
+                if vm.guestPaused { vm.resume() } else { vm.pause() }
             }
+            .disabled(vm.guestPaused
+                      ? !vm.canResumeGuest : !vm.canPauseGuest)
             Button("🛟 Спасение: сохранить состояние") {
                 Task { await vm.rescue() }
                 showQuickMenu = false
@@ -635,6 +643,7 @@ struct DisplayView: View {
                 vnc.sendClipboard()
                 showQuickMenu = false
             }
+            .disabled(!vm.guestAcceptsCommands)
             Button("Клавиатура") {
                 keyboardFocused.toggle()
                 showQuickMenu = false

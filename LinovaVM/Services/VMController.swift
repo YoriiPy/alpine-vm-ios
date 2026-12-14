@@ -178,7 +178,7 @@ final class VMController: ObservableObject {
     }
     private var jitMonitorTimer: Timer?
     private var jitMonitorTick = 0
-    private var manualPaused = false {
+    @Published private(set) var manualPaused = false {
         didSet { syncInputGate() }
     }
     @Published var bootStartedAt: Date?
@@ -292,14 +292,14 @@ final class VMController: ObservableObject {
     private var ghostBackupFingerprint: UInt32?
     private var startInProgress = false
     private var engineFailed = false
-    private var autoPaused = false {
+    @Published private(set) var autoPaused = false {
         didSet { syncInputGate() }
     }
     /// Memory-pressure pause is its own reason: sharing
     /// autoPaused with background deadlocked resume
     /// (foreground critical pause had no path to clear,
     /// and poisoned the next background pause).
-    private var memoryPaused = false {
+    @Published private(set) var memoryPaused = false {
         didSet { syncInputGate() }
     }
     /// Pause owners stack: manual / background-auto /
@@ -337,6 +337,29 @@ final class VMController: ObservableObject {
             || jitPausedForTunnel
     }
     var isShuttingDown: Bool { shuttingDown }
+    /// One UI truth for pause/resume/stop availability.
+    /// Palette, quick menu and main screen each used to
+    /// guess from `state == .running` alone: Resume was
+    /// enabled with no pause, Pause/Stop stayed enabled
+    /// through shutdown, guest commands/presets/clipboard
+    /// looked available while the command door was shut,
+    /// and DisplayView kept its own @State paused that
+    /// desynced on tunnel/background/memory auto-pause
+    /// (label said «Пауза» over a frozen guest, the pad
+    /// overlay stayed up, a tap stacked a manual owner
+    /// instead of resuming). Pause stays available while
+    /// only auto owners hold the guest — it adds the
+    /// manual owner so the guest cannot auto-resume
+    /// against an explicit request (pause() semantics).
+    var canPauseGuest: Bool {
+        state == .running && !shuttingDown && !manualPaused
+    }
+    var canResumeGuest: Bool {
+        state == .running && !shuttingDown && guestPaused
+    }
+    var canStopGuest: Bool {
+        state == .running && !shuttingDown
+    }
     var guestAcceptsCommands: Bool {
         state == .running && !shuttingDown
             && !manualPaused && !autoPaused
@@ -363,7 +386,7 @@ final class VMController: ObservableObject {
     /// until exit/error, or the guest is paused mid-
     /// poweroff and graceful stop degrades to the 15 s
     /// unclean force-quit. Reset on exit/error/start.
-    private var shuttingDown = false {
+    @Published private(set) var shuttingDown = false {
         didSet { syncInputGate() }
     }
     /// Reboot asked through any door: -no-reboot makes
