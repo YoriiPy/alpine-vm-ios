@@ -655,6 +655,9 @@ final class Engine {
         launchedMemoryMB = config.memoryMB
         let args = Self.arguments(config: config, paths: paths,
                                   mode: mode)
+        balloonPresent = args.contains {
+            $0.hasPrefix("virtio-balloon-pci")
+        }
         running = true
         hasRun = true
 
@@ -1065,7 +1068,7 @@ final class Engine {
             var sentTotal = 0
             bytes.withUnsafeBufferPointer { buf in
                 while sentTotal < buf.count {
-                    let n = send(qfd, buf.baseAddress! + sentTotal,
+                    let n = Darwin.send(qfd, buf.baseAddress! + sentTotal,
                                  buf.count - sentTotal,
                                  Int32(MSG_DONTWAIT))
                     if n < 0, errno == EINTR { continue }
@@ -1567,7 +1570,7 @@ final class Engine {
             // the host constantly; 1 KB/s is plenty for a desktop.
             a += ["-device", "virtio-rng-pci,max-bytes=1024,period=1000"]
         }
-        balloonPresent = !config.minimalDevices && mode != .tci
+        let balloonPresent = !config.minimalDevices && mode != .tci
             && UserDefaults.standard.bool(forKey: "everProvenBoot")
         if balloonPresent {
             // Balloon/QGA are NEW in 1.5.25 and unproven on
