@@ -118,7 +118,7 @@ final class MediaStore: ObservableObject {
     /// Last import/delete verdict. Imports used to fail in
     /// silence (disk reserve, copy, move) — the list was just
     /// shorter and the user could not tell why.
-    @Published private(set) var importStatus = 
+    @Published private(set) var importStatus = ""
     /// Scan generation: overlapping reloads (open + delete +
     /// import) used to publish out of order, resurrecting a
     /// just-deleted file as a tappable dead row.
