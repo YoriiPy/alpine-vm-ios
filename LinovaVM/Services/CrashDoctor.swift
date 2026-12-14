@@ -588,6 +588,11 @@ enum CrashDoctor {
                     "property 'virtio-"], 96,
                    "QEMU отказался применить свойство из argv и умер до гостя: -global virtio-pci.disable-legacy=on применяется ко всем подклассам virtio-pci, а modern-only/non-transitional устройства (virtio-net-pci-non-transitional и др.) свойства disable-legacy не имеют. Это баг argv LinovaVM, не legacy.js, не туннель и не split-wx: JIT-гейт честно пропустил, QEMU умер на создании устройств. Фикс — убрать global (устройства и так modern-only / договариваются о virtio 1.x), а не советы пользователю.",
                    "Обнови LinovaVM; пришли отчёт со stderr, если повторяется.")
+        stderrRule("stderrVNCExclusivity",
+                   "Вылет Swift в рукопожатии VNC: движок уже был жив",
+                   ["fatal access conflict", "refillrecvbuffer"], 97,
+                   "qemu_init уже вернул 0, QMP был готов. Процесс убивает не QEMU и не legacy.js, а Swift: refillRecvBuffer держал буфер приёма эксклюзивно и одновременно читал тот же массив. Ловушка срабатывает в рукопожатии VNC, до первого кадра. TCI идёт тем же клиентом и падает так же. Исправлено в 1.5.54: ёмкость читается до займа буфера.",
+                   "Обнови LinovaVM до 1.5.54 или новее. «Всегда без JIT» этот вылет не лечит.")
         stderrRule("stderrSplitwx",
                    "stderr QEMU называет split-wx путь",
                    ["split-wx", "splitwx", "jit split"], 88,
@@ -687,6 +692,8 @@ enum CrashDoctor {
             return "Не повторяй тот же запуск: отчёт со stderr или режим выживания."
         case "stderrArgv":
             return "Обнови LinovaVM: несовместимость argv чинится в коде, не настройками."
+        case "stderrVNCExclusivity":
+            return "Обнови LinovaVM до 1.5.54 или новее. TCI не обходит этот вылет."
         case "stderrDevice", "stderrOptionalDevice":
             return "Безопасный режим и отчёт со stderr QEMU."
         case "stderrSocket":
