@@ -722,6 +722,7 @@ final class VMController: ObservableObject {
             UserDefaults.standard.removeObject(forKey: "vmLaunchStage")
             Stability.journal("guest exited cleanly")
             Task { @MainActor in
+                let wasReboot = self?.rebootPending == true
                 // qemu_init failure reports onError *and* then
                 // exits: do not overwrite .error with .stopped or
                 // run auto-snapshot/ghost offers for a VM that
