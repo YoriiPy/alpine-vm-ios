@@ -2122,8 +2122,8 @@ def contract_results(texts):
         and "xfceDesktopProven" in vm84
         and "Ставлю графический Linux (XFCE) автоматически" in vm84
         and "xfceDesktopProven" in vm84
-        and "until apk update" in setup85
-        and "until apk add xfce4" in setup85
+        and "linova_apk_update" in setup85
+        and "linova_apk_add xfce xfce4" in setup85
         and "floor(s) >= s * 0.9" in metal,
         "XFCE install auto-queues at login until proven, apk retries, foreign-VPN line, integer scaling keeps >=90% of fit")
     add("ubuntu-habits-1.5.86",
@@ -2131,7 +2131,7 @@ def contract_results(texts):
         and "ssh|openssh-server|openssh-client) echo openssh" in setup85
         and "python3-pip|pip|pip3) echo py3-pip" in setup85
         and "build-essential) echo build-base" in setup85
-        and "apk add git openssh python3 py3-pip curl wget bash nano htop" in setup85
+        and "linova_apk_add classic git openssh python3 py3-pip curl wget bash nano htop" in setup85
         and "systemctl)" in setup85
         and "rc-service" in setup85
         and "ID_LIKE=alpine" in setup85
@@ -2153,9 +2153,33 @@ def contract_results(texts):
         and "rectangle.bottomthird.inset.filled" in display
         and "sendSetupChunks" in vm88
         and "LINOVA_CHUNK_DONE_" in vm88
-        and "bytes + n > 2600" in vm88
+        and "bytes + n > 1600" in vm88
         and "cat >> /usr/local/bin/linova-ubuntu-compat" in setup85,
-        "panel 4x2 even key grid 44pt no giant pill, fullscreen keyboard one button, setup chunks ack-gated <=2.6KB")
+        "panel 4x2 even key grid 44pt no giant pill, fullscreen keyboard one button, setup chunks ack-gated <=1.6KB target")
+    # 1.5.89 GUI-first + hardened GUI download: loading
+    # screen covers tty1 until a proven XFCE frame, apk
+    # rotates 12 mirrors with timeouts/backoff, guest
+    # heartbeat, DHCP/DNS repair, session retry.
+    add("gui-first-download-1.5.89",
+        "graphicalLoadingVisible" in vm88
+        and "desktopFrameProvenThisLaunch" in vm88
+        and "DESKTOP_READY" in vm88
+        and "noteDesktopReadyOutput" in vm88
+        and "GraphicalLoadingView(vm: vm)" in content
+        and "Загрузка графического Linux" in content
+        and "if !vm.graphicalLoadingVisible" in content
+        and setup85.count("https://") >= 12
+        and "LINOVA_MIRRORS" in setup85
+        and "timeout 90 apk update" in setup85
+        and "timeout 900 apk add" in setup85
+        and "LINOVA_HEARTBEAT_" in setup85
+        and "udhcpc" in setup85
+        and "nameserver 1.1.1.1" in setup85
+        and "linova_apk_add xfce-repair" in setup85
+        and "запуск рабочего стола: попытка" in setup85
+        and "autologin-user=gasan" in setup85
+        and "зависание: нет heartbeat гостя" in vm88,
+        "GUI loading screen first (never tty1), desktop only on proven XFCE frame, 12-mirror apk rotation with timeouts/backoff, heartbeat, DHCP/DNS repair, session retry, autologin")
     return out
 
 def mutant_results(texts):
@@ -3077,6 +3101,31 @@ def mutant_results(texts):
          "ssh|openssh-server|openssh-client) echo openssh",
          "ssh) echo ssh",
          "ubuntu-habits-1.5.86"),
+        ("gui loading screen removed again",
+         "LinovaVM/Views/ContentView.swift",
+         "GraphicalLoadingView(vm: vm)",
+         "EmptyView()",
+         "gui-first-download-1.5.89"),
+        ("desktop ready marker removed again",
+         "LinovaVM/Services/VMController.swift",
+         "noteDesktopReadyOutput",
+         "noteDesktopGoneOutput",
+         "gui-first-download-1.5.89"),
+        ("mirror rotation removed again",
+         "LinovaVM/Services/SetupScript.swift",
+         "LINOVA_MIRRORS",
+         "LINOVA_ONE_MIRROR",
+         "gui-first-download-1.5.89"),
+        ("apk timeout removed again",
+         "LinovaVM/Services/SetupScript.swift",
+         "timeout 90 apk update",
+         "apk update",
+         "gui-first-download-1.5.89"),
+        ("guest heartbeat removed again",
+         "LinovaVM/Services/SetupScript.swift",
+         "LINOVA_HEARTBEAT_",
+         "LINOVA_SILENT_",
+         "gui-first-download-1.5.89"),
     ]
     for name, rel, old, new, contract in mutants:
         mutated = dict(texts)

@@ -48,6 +48,19 @@ final class VMController: ObservableObject {
     private var xfceSetupListening = false
     private var xfceSetupTail = ""
     private var awaitingXFCEFrame = false
+    /// 1.5.89 GUI-first: the first visible screen is the
+    /// graphical loading screen, never tty1. It lifts only
+    /// when a real XFCE session frame is presented after
+    /// the guest DESKTOP_READY marker (xfwm4 alive) or
+    /// SETUP_DONE — a console frame never counts.
+    @Published private(set) var desktopFrameProvenThisLaunch = false
+    private var desktopReadyTail = ""
+    var graphicalLoadingVisible: Bool {
+        config.enableGraphics
+            && (state == .booting || state == .running
+                || state == .downloading)
+            && !desktopFrameProvenThisLaunch
+    }
 
     /// Single owner of first-setup lifecycle teardown. Clean
     /// exit used to skip it (only onError/reset cleared):
@@ -98,10 +111,11 @@ final class VMController: ObservableObject {
     /// (~4 KB) while apk keeps the shell busy, lines are
     /// silently dropped and install hangs on «подготовка»
     /// with the guest silent 243 s (device, 1.5.87).
-    /// Chunks of <=2.6 KB, next only after guest ack.
+    /// Chunks target <=1.6 KB (heredoc chunks stay <2.6 KB), next only after guest ack.
     private var setupChunkAcked = -1
     var installActive: Bool { !installTitle.isEmpty }
     static let installStageNames: [String: String] = [
+        "network": "сеть и DNS гостя",
         "update": "обновление списка пакетов (apk update)",
         "disktools": "инструменты диска (apk)",
         "disk": "раздел и файловая система диска",
@@ -122,10 +136,12 @@ final class VMController: ObservableObject {
             parts.append("Linux на паузе")
         } else if installSilence >= 30 {
             parts.append("гость молчит \(installSilence) с")
-            if installSilence >= 120 {
-                // Honest diagnosis, not a fake hang verdict:
-                // long silence in TCI is usually apk waiting
-                // on network/DNS, or a wedged serial console.
+            if installSilence >= 180 {
+                // Named stall, not endless waiting: guest
+                // heartbeat (20 s) is dead too, so this is
+                // a wedged console/guest, not a slow apk.
+                parts.append("зависание: нет heartbeat гостя, этап «\(installStage)»")
+            } else if installSilence >= 120 {
                 parts.append("долгое молчание: сеть/apk в TCI или консоль гостя")
             }
         }
@@ -250,6 +266,7 @@ final class VMController: ObservableObject {
             if line.isEmpty || line.count > 140
                 || line.contains("LINOVA_STAGE_")
                 || line.contains("LINOVA_CHUNK_DONE_")
+                || line.contains("LINOVA_HEARTBEAT_")
                 || installEchoLines.contains(line) {
                 continue
             }
@@ -832,6 +849,7 @@ final class VMController: ObservableObject {
                 self?.lastSerialAt = Date()
                 self?.noteGuestBootOutput(text)
                 self?.noteFirstSetupOutput(text)
+                self?.noteDesktopReadyOutput(text)
                 self?.noteInstallOutput(text)
                 self?.noteThermalOutput(text)
                 self?.append(text)
@@ -1347,6 +1365,8 @@ final class VMController: ObservableObject {
             forceJITNextLaunch = false
             return
         }
+        desktopFrameProvenThisLaunch = false
+        desktopReadyTail = ""
         let continuingAfterJITWait = state == .waitingJIT
         if continuingAfterJITWait, breakerPaused {
             // Continue tap after a breaker pause is the
@@ -2303,7 +2323,7 @@ final class VMController: ObservableObject {
         return true
     }
 
-    /// Send SetupScript in <=2.6 KB chunks, each confirmed
+    /// Send SetupScript in <=1.6 KB chunks, each confirmed
     /// by the guest (echo marker) before the next chunk.
     /// Chunk boundaries never fall inside a heredoc: the
     /// compat script heredoc is pre-split into appends.
@@ -2314,7 +2334,7 @@ final class VMController: ObservableObject {
         var inHeredoc = false
         for line in SetupScript.lines {
             let n = line.utf8.count + 1
-            if !cur.isEmpty, !inHeredoc, bytes + n > 2600 {
+            if !cur.isEmpty, !inHeredoc, bytes + n > 1600 {
                 chunks.append(cur); cur = []; bytes = 0
             }
             cur.append(line); bytes += n
@@ -4470,11 +4490,39 @@ final class VMController: ObservableObject {
         vnc.requestFullRefresh()
     }
 
+    /// Guest DESKTOP_READY (xfwm4 alive, printed by
+    /// local.d on every boot and split-echoed so tty echo
+    /// cannot fake it): arm the next presented frame as
+    /// the desktop proof that lifts the loading screen.
+    private func noteDesktopReadyOutput(_ text: String) {
+        guard config.enableGraphics, !shuttingDown,
+              state == .booting || state == .running,
+              !desktopFrameProvenThisLaunch else { return }
+        desktopReadyTail = String(
+            (desktopReadyTail + text).suffix(512))
+        let ready = desktopReadyTail
+            .split(whereSeparator: \.isNewline).contains {
+                $0.trimmingCharacters(in: .whitespaces)
+                    == "DESKTOP_READY"
+            }
+        guard ready else { return }
+        desktopReadyTail = ""
+        awaitingXFCEFrame = true
+        Stability.journal("guest DESKTOP_READY, arming desktop frame")
+        vnc.armNextPresentedFrame { [weak self] in
+            Task { @MainActor in
+                self?.confirmXFCEDesktopFrame()
+            }
+        }
+        vnc.requestFullRefresh()
+    }
+
     /// Next real VNC pixels after SETUP_DONE. The boot frame
     /// (often the console) is not this one.
     private func confirmXFCEDesktopFrame() {
         guard awaitingXFCEFrame, !shuttingDown else { return }
         awaitingXFCEFrame = false
+        desktopFrameProvenThisLaunch = true
         UserDefaults.standard.set(true, forKey: "everProvenFirstFrame")
         UserDefaults.standard.set(true, forKey: "xfceDesktopProven")
         UserDefaults.standard.synchronize()

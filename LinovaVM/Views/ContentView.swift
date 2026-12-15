@@ -134,14 +134,25 @@ VStack(spacing: 0) {
             simpleStatusBar
         }
     }
-    DisplayView(vm: vm, vnc: vm.vnc, focusMode: $focusMode,
-                fullscreen: $fullscreen)
-        .frame(maxHeight: .infinity)
-        .ignoresSafeArea(fullscreen ? .all : [], edges: .all)
+    ZStack {
+        DisplayView(vm: vm, vnc: vm.vnc, focusMode: $focusMode,
+                    fullscreen: $fullscreen)
+        // 1.5.89 GUI-first: graphical loading screen covers
+        // the guest console until a real XFCE desktop frame
+        // is proven. tty1 is never the first visible screen;
+        // terminal stays a technical fallback below.
+        if vm.graphicalLoadingVisible {
+            GraphicalLoadingView(vm: vm)
+        }
+    }
+    .frame(maxHeight: .infinity)
+    .ignoresSafeArea(fullscreen ? .all : [], edges: .all)
     if !focusMode && !fullscreen {
         if advancedUI {
-            TerminalView(store: vm.consoleStore)
-                .frame(height: 140)
+            if !vm.graphicalLoadingVisible {
+                TerminalView(store: vm.consoleStore)
+                    .frame(height: 140)
+            }
             if vm.state == .downloading {
                 ProgressView(value: vm.downloadProgress)
                     .tint(.blue)
@@ -766,5 +777,60 @@ struct CompactTile: View {
         }
         .buttonStyle(FunPressStyle())
         .accessibilityLabel(title)
+    }
+}
+
+
+/// Graphical loading screen (1.5.89): shown immediately at
+/// launch instead of the tty1 console. Honest by design —
+/// it says «загрузка», shows real boot milestones and the
+/// XFCE install heartbeat, and lifts only on a proven
+/// desktop frame. It never poses as the desktop itself.
+struct GraphicalLoadingView: View {
+    @ObservedObject var vm: VMController
+    var body: some View {
+        ZStack {
+            LinearGradient(
+                colors: [Color(red: 0.05, green: 0.08, blue: 0.16),
+                         Color(red: 0.10, green: 0.20, blue: 0.38)],
+                startPoint: .topLeading, endPoint: .bottomTrailing)
+            VStack(spacing: 14) {
+                Image(systemName: "desktopcomputer")
+                    .font(.system(size: 52))
+                    .foregroundStyle(.white)
+                Text("LinovaVM")
+                    .font(.title.bold())
+                    .foregroundStyle(.white)
+                Text("Загрузка графического Linux")
+                    .font(.headline)
+                    .foregroundStyle(.white.opacity(0.9))
+                ProgressView(value: vm.bootProgress)
+                    .tint(.cyan)
+                    .frame(maxWidth: 320)
+                if !vm.bootStageText.isEmpty {
+                    Text(vm.bootStageText)
+                        .font(.subheadline)
+                        .foregroundStyle(.white.opacity(0.85))
+                        .multilineTextAlignment(.center)
+                }
+                if vm.installActive {
+                    Text(vm.installProgressText)
+                        .font(.footnote)
+                        .foregroundStyle(.white.opacity(0.75))
+                        .multilineTextAlignment(.center)
+                        .lineLimit(4)
+                } else if !vm.bootStatus.isEmpty {
+                    Text(vm.bootStatus)
+                        .font(.footnote)
+                        .foregroundStyle(.white.opacity(0.75))
+                        .multilineTextAlignment(.center)
+                        .lineLimit(3)
+                }
+                Text("Рабочий стол XFCE появится сам")
+                    .font(.footnote)
+                    .foregroundStyle(.white.opacity(0.6))
+            }
+            .padding(24)
+        }
     }
 }
