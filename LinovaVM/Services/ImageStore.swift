@@ -459,6 +459,97 @@ actor ImageStore {
         }
     }
 
+    /// Embedded offline XFCE disk (1.5.91): prebuilt apkovl
+    /// + local apk repositories baked into the IPA by
+    /// scripts/fetch-embedded-xfce.sh. Guest bundle first
+    /// (LiveContainer), same as the embedded trio. Verified
+    /// against its manifest (size + SHA-256) before use; a
+    /// mismatch returns nil and the guest falls back to the
+    /// network setup instead of booting a corrupt desktop.
+    var embeddedXfceDisk: URL? {
+        let bases = [JITManager.guestBundleURL,
+                     Bundle.main.bundleURL]
+        for base in bases {
+            let img = base.appendingPathComponent(
+                "embedded-xfce-disk.img")
+            let man = base.appendingPathComponent(
+                "embedded-xfce-manifest.json")
+            guard fm.fileExists(atPath: img.path),
+                  let handle = try? FileHandle(
+                    forReadingFrom: man),
+                  let data = try? handle.read(
+                    upToCount: 1_000_001),
+                  data.count <= 1_000_000,
+                  let manifest = try? JSONDecoder().decode(
+                    EmbeddedXfceManifest.self, from: data),
+                  manifest.packID == "xfce-offline-321",
+                  fileSize(img) == manifest.imageBytes,
+                  (try? sha256(of: img)) == manifest.imageSHA256
+            else { continue }
+            return img
+        }
+        return nil
+    }
+
+    private struct EmbeddedXfceManifest: Codable {
+        let packID: String
+        let channel: String
+        let imageBytes: Int64
+        let imageSHA256: String
+    }
+
+    /// Seed a blank data disk from the embedded XFCE disk:
+    /// first launch then boots straight into the desktop
+    /// (apkovl + local repos already on /dev/vda1), zero
+    /// downloads. Only a provably blank disk is seeded —
+    /// absent, empty, or no MBR signature in the first
+    /// sector. An existing disk with user data is never
+    /// touched (install-over preserves data); it repairs
+    /// from the read-only /dev/vdc copy instead.
+    /// Returns true when the disk now holds the embedded
+    /// desktop (seeded now or already seeded earlier).
+    @discardableResult
+    func seedEmbeddedXfceDiskIfBlank() -> Bool {
+        guard let src = embeddedXfceDisk else { return false }
+        let disk = diskPath
+        if fm.fileExists(atPath: disk.path) {
+            let size = fileSize(disk)
+            if size > 0 {
+                guard let fh = try? FileHandle(
+                        forReadingFrom: disk),
+                      let head = try? fh.read(upToCount: 512),
+                      head.count == 512,
+                      head[510] != 0x55 || head[511] != 0xAA
+                else {
+                    // Existing partitioned disk: user data,
+                    // never overwrite.
+                    return UserDefaults.standard.bool(
+                        forKey: "embeddedXfceSeeded")
+                }
+            }
+        }
+        do {
+            try requireSpace(
+                expectedBytes: fileSize(src))
+            let tmp = documents.appendingPathComponent(
+                ".alpine-disk.seed-\(UUID().uuidString)")
+            try fm.copyItem(at: src, to: tmp)
+            if fm.fileExists(atPath: disk.path) {
+                try fm.removeItem(at: disk)
+            }
+            try fm.moveItem(at: tmp, to: disk)
+            UserDefaults.standard.set(
+                true, forKey: "embeddedXfceSeeded")
+            Stability.journalNow(
+                "embedded xfce disk seeded bytes=\(fileSize(src)) offline desktop")
+            return true
+        } catch {
+            Stability.journalNow(
+                "embedded xfce seed failed: \(error)")
+            return false
+        }
+    }
+
     private struct EmbeddedManifest: Codable {
         struct Entry: Codable {
             let name: String

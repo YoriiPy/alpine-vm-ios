@@ -242,6 +242,12 @@ final class Engine {
         /// match kernel/modloop: pinning v3.21 while the
         /// pack was edge mixed package worlds.
         var alpineChannel: String = "v3.21"
+        /// Embedded offline XFCE disk (1.5.91): prebuilt
+        /// apkovl + local apk repositories baked into the
+        /// IPA, attached read-only as /dev/vdc. nil in
+        /// builds without it (doctor/sim): guest falls back
+        /// to the network setup path.
+        var xfceDisk: URL? = nil
     }
 
     enum EngineError: LocalizedError {
@@ -1547,8 +1553,14 @@ final class Engine {
                              "printk.time=0"]
         }
         if config.enableNetwork {
-            bootargsList += ["ip=dhcp",
-                "alpine_repo=https://dl-cdn.alpinelinux.org/alpine/\(paths.alpineChannel)/main"]
+            // ip=dhcp for the guest's own networking only.
+            // No alpine_repo= network URL (1.5.91): the
+            // initramfs find_boot_repositories then picks up
+            // the .boot_repository markers on the embedded
+            // XFCE disk (/dev/vdc1) and the seeded data disk
+            // (/dev/vda1), so first launch installs the
+            // desktop from inside the app, zero downloads.
+            bootargsList += ["ip=dhcp"]
         }
         let bootargs = bootargsList.joined(separator: " ")
 
@@ -1592,6 +1604,19 @@ final class Engine {
             "-device", "virtio-blk-pci,id=blk0,drive=disk0,iothread=io1,num-queues=\(virtioQueues(config, mode: mode))",
             "-drive", "file=\(qemuOptionPath(paths.modloop.path)),format=raw,if=none,id=modloop0,readonly=on,cache=unsafe,aio=threads",
             "-device", "virtio-blk-pci,id=blk1,drive=modloop0,iothread=io1,num-queues=\(virtioQueues(config, mode: mode))",
+        ]
+        // Embedded offline XFCE disk as /dev/vdc (1.5.91):
+        // apkovl + local main/community repositories inside
+        // the IPA. Read-only: the guest can never corrupt
+        // the baked-in desktop, and an existing data disk
+        // repairs its install from here with no network.
+        if let xfceDisk = paths.xfceDisk {
+            a += [
+                "-drive", "file=\(qemuOptionPath(xfceDisk.path)),format=raw,if=none,id=xfce0,readonly=on,cache=unsafe,aio=threads",
+                "-device", "virtio-blk-pci,id=blk2,drive=xfce0,iothread=io1,num-queues=\(virtioQueues(config, mode: mode))",
+            ]
+        }
+        a += [
             // NO "-global virtio-pci.disable-legacy=on":
             // a global property is applied to every
             // virtio-pci subclass, and modern-only /

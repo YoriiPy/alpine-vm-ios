@@ -186,6 +186,13 @@ jobs:
       - name: Fetch embedded Alpine
         run: bash scripts/fetch-embedded-alpine.sh
 
+      # Embedded offline XFCE disk (1.5.91): apkovl + local
+      # apk repositories baked into the IPA so first launch
+      # downloads nothing and the desktop autostarts.
+      # Build failure fails CI, never silent.
+      - name: Build embedded XFCE disk
+        run: bash scripts/fetch-embedded-xfce.sh
+
       - name: Install XcodeGen
         run: brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
 
@@ -221,9 +228,9 @@ jobs:
           # Extensionless trio is skipped by the XcodeGen resource
           # scan (manifest .json copied, trio not, CI #68):
           # copy explicitly into the bundle root pre-signing.
-          cp LinovaVM/Resources/embedded-vmlinuz-virt LinovaVM/Resources/embedded-initramfs-virt LinovaVM/Resources/embedded-modloop-virt LinovaVM/Resources/embedded-alpine-manifest.json LinovaVM/Resources/engine-kind.txt LinovaVM/Resources/engine-build.txt "$APP/"
-          for f in embedded-vmlinuz-virt embedded-initramfs-virt embedded-modloop-virt embedded-alpine-manifest.json engine-kind.txt engine-build.txt; do test -f "$APP/$f" || { echo "::error::embedded Alpine $f missing from app bundle"; ls "$APP"; exit 1; }; done
-          echo "Embedded Alpine packaged:"; du -h "$APP"/embedded-*
+          cp LinovaVM/Resources/embedded-vmlinuz-virt LinovaVM/Resources/embedded-initramfs-virt LinovaVM/Resources/embedded-modloop-virt LinovaVM/Resources/embedded-alpine-manifest.json LinovaVM/Resources/embedded-xfce-disk.img LinovaVM/Resources/embedded-xfce-manifest.json LinovaVM/Resources/engine-kind.txt LinovaVM/Resources/engine-build.txt "$APP/"
+          for f in embedded-vmlinuz-virt embedded-initramfs-virt embedded-modloop-virt embedded-alpine-manifest.json embedded-xfce-disk.img embedded-xfce-manifest.json engine-kind.txt engine-build.txt; do test -f "$APP/$f" || { echo "::error::embedded $f missing from app bundle"; ls "$APP"; exit 1; }; done
+          echo "Embedded Alpine + XFCE packaged:"; du -h "$APP"/embedded-*
           if [ "$(cat LinovaVM/Resources/engine-kind.txt)" = "dual" ]; then test -f "$APP/Frameworks/qemu-tci-aarch64-softmmu.framework/qemu-tci-aarch64-softmmu" || { echo "::error::dual stamp but TCI engine missing from app bundle"; ls "$APP/Frameworks"; exit 1; }; echo "Dual engine packaged: JIT + TCI"; fi
           plutil -p "$APP/Info.plist" | head -30 || true
           # Ad-hoc sign with entitlements (Xcode built unsigned):

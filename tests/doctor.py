@@ -205,6 +205,8 @@ def load_texts(root):
         "scripts/build-engine.sh",
         "scripts/ci-build-ipa.sh",
         "scripts/fetch-embedded-alpine.sh",
+        "scripts/fetch-embedded-xfce.sh",
+        "scripts/embedded_xfce.py",
         ".github/workflows/build-ipa.yml",
         "codemagic.yaml",
         "LinovaVM/Services/ImageStore.swift",
@@ -2123,7 +2125,7 @@ def contract_results(texts):
         and "Ставлю графический Linux (XFCE) автоматически" in vm84
         and "xfceDesktopProven" in vm84
         and "linova_apk_update" in setup85
-        and "linova_apk_add xfce xfce4" in setup85
+        and "linova_apk_add xfce xfwm4 xfce4-panel" in setup85
         and "floor(s) >= s * 0.9" in metal,
         "XFCE install auto-queues at login until proven, apk retries, foreign-VPN line, integer scaling keeps >=90% of fit")
     add("ubuntu-habits-1.5.86",
@@ -2180,6 +2182,33 @@ def contract_results(texts):
         and "autologin-user=gasan" in setup85
         and "зависание: нет heartbeat гостя" in vm88,
         "GUI loading screen first (never tty1), desktop only on proven XFCE frame, 12-mirror apk rotation with timeouts/backoff, heartbeat, DHCP/DNS repair, session retry, autologin")
+    # 1.5.91 embedded offline XFCE: desktop + everything
+    # needed baked into the IPA (apkovl + local repos on a
+    # prebuilt disk), first launch downloads nothing,
+    # desktop autostarts, existing disk repairs from the
+    # read-only /dev/vdc copy, network only as fallback.
+    builder91 = texts.get("scripts/embedded_xfce.py", "")
+    workflow91 = texts.get(".github/workflows/build-ipa.yml", "")
+    store91 = strip_comments(texts.get(
+        "LinovaVM/Services/ImageStore.swift", ""))
+    add("embedded-xfce-offline-1.5.91",
+        "embedded-xfce-disk.img" in workflow91
+        and "fetch-embedded-xfce.sh" in workflow91
+        and "localhost.apkovl.tar.gz" in builder91
+        and ".boot_repository" in builder91
+        and "autologin-user=gasan" in builder91
+        and "DESKTOP" in builder91
+        and "xfwm4 xfce4-panel xfce4-session" in builder91
+        and "nodejs npm build-base" in builder91
+        and "seedEmbeddedXfceDiskIfBlank" in store91
+        and "embeddedXfceSeeded" in store91
+        and "xfceDisk" in eng
+        and "id=blk2,drive=xfce0" in eng
+        and "alpine_repo=https://" not in eng
+        and "embeddedDesktopSeeded" in vm88
+        and "linova_local_repos" in setup85
+        and "/media/vdc1" in setup85,
+        "XFCE+classic embedded in IPA, backend in local repo, blank disk seeded, existing disk repaired offline from /dev/vdc, no network alpine_repo, desktop autostarts")
     return out
 
 def mutant_results(texts):
@@ -3126,6 +3155,31 @@ def mutant_results(texts):
          "LINOVA_HEARTBEAT_",
          "LINOVA_SILENT_",
          "gui-first-download-1.5.89"),
+        ("embedded xfce drive removed again",
+         "LinovaVM/Services/Engine.swift",
+         "id=blk2,drive=xfce0",
+         "id=blk2,drive=gone0",
+         "embedded-xfce-offline-1.5.91"),
+        ("network alpine_repo back again",
+         "LinovaVM/Services/Engine.swift",
+         '"ip=dhcp"]',
+         '"ip=dhcp", "alpine_repo=https://dl-cdn.alpinelinux.org/alpine/v3.21/main"]',
+         "embedded-xfce-offline-1.5.91"),
+        ("blank disk seed removed again",
+         "LinovaVM/Services/ImageStore.swift",
+         "seedEmbeddedXfceDiskIfBlank",
+         "seedEmbeddedXfceDiskGone",
+         "embedded-xfce-offline-1.5.91"),
+        ("local repo fallback removed again",
+         "LinovaVM/Services/SetupScript.swift",
+         "linova_local_repos",
+         "linova_gone_repos",
+         "embedded-xfce-offline-1.5.91"),
+        ("embedded xfce CI step removed again",
+         ".github/workflows/build-ipa.yml",
+         "fetch-embedded-xfce.sh",
+         "fetch-embedded-gone.sh",
+         "embedded-xfce-offline-1.5.91"),
     ]
     for name, rel, old, new, contract in mutants:
         mutated = dict(texts)

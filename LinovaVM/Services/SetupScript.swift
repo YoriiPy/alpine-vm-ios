@@ -29,7 +29,14 @@ enum SetupScript {
         "cat > /tmp/linova-setup-lib.sh <<'LINOVA_EOF'",
         "LINOVA_CH=edge; case $(cat /etc/alpine-release) in *_alpha*|*_beta*|*_rc*) ;; *) LINOVA_CH=v$(cut -d. -f1,2 /etc/alpine-release);; esac",
         "LINOVA_MIRRORS='https://dl-cdn.alpinelinux.org/alpine https://mirror.yandex.ru/mirrors/alpine https://mirrors.edge.kernel.org/alpine https://mirror.init7.net/alpine https://ftp.halifax.rwth-aachen.de/alpine https://mirror.leaseweb.com/alpine https://mirrors.tuna.tsinghua.edu.cn/alpine https://mirrors.aliyun.com/alpine https://mirror.csclub.uwaterloo.ca/alpine https://mirrors.gigenet.com/alpinelinux https://alpine.mirror.wearetriple.com https://mirror.rise.ph/alpine'",
-        "linova_mirror() { printf '%s\\n' \"$1/$LINOVA_CH/main\" \"$1/$LINOVA_CH/community\" > /etc/apk/repositories; echo \"зеркало Alpine: $1\"; }",
+        // 1.5.91 embedded offline repo first: /dev/vdc1 is
+        // the baked-in XFCE disk (read-only), /dev/vda1 the
+        // seeded data disk. Local paths stay at the top of
+        // repositories so apk never needs the network for
+        // the desktop/classic/backend sets; mirrors are
+        // only a fallback for anything not embedded.
+        "linova_local_repos() { mkdir -p /media/vdc1 /media/vda1; mount -o ro /dev/vdc1 /media/vdc1 2>/dev/null; mount /dev/vda1 /media/vda1 2>/dev/null; for d in /media/vda1 /media/vdc1; do [ -f $d/main/aarch64/APKINDEX.tar.gz ] && printf '%s\\n' $d/main $d/community; done; }",
+        "linova_mirror() { { linova_local_repos; printf '%s\\n' \"$1/$LINOVA_CH/main\" \"$1/$LINOVA_CH/community\"; } > /etc/apk/repositories; echo \"зеркало Alpine: $1 (встроенный репозиторий первым)\"; }",
         "linova_stage() { echo \"$1\" > /tmp/linova-stage; }",
         "linova_net() {",
         "  IF=$(ip route 2>/dev/null | awk '/default/{print $5; exit}'); [ -z \"$IF\" ] && IF=eth0",
@@ -89,9 +96,13 @@ enum SetupScript {
         // Stage marker for honest install progress
         // (split echo: tty echo cannot fake it).
         "echo LINOVA_STAGE_\"\"desktop; linova_stage desktop",
-        "linova_apk_add xfce xfce4 xfce4-terminal lightdm-gtk-greeter dbus elogind polkit-elogind xorg-server xf86-input-libinput xf86-video-modesetting eudev mesa-dri-gallium font-dejavu",
-        "apk info -e xfce4 lightdm xorg-server xfwm4 dbus >/dev/null 2>&1 || linova_apk_add xfce-repair xfce4 lightdm xorg-server xfwm4 dbus elogind",
-        "command -v lightdm >/dev/null && command -v xfwm4 >/dev/null && apk info -e xfce4 xorg-server >/dev/null 2>&1 && echo XFCE\"\"_INSTALLED || echo XFCE\"\"_MISSING",
+        // Minimal XFCE set, same roots as the embedded
+        // offline disk world (scripts/embedded_xfce.py):
+        // the xfce4 meta drags tumbler->webkit2gtk (39 MiB)
+        // plus screensaver/power-manager deleted below.
+        "linova_apk_add xfce xfwm4 xfce4-panel xfce4-session xfce4-settings xfdesktop thunar xfce4-terminal xfce4-appfinder xfconf lightdm-gtk-greeter dbus elogind polkit-elogind xorg-server xf86-input-libinput xf86-video-modesetting eudev mesa-dri-gallium font-dejavu adwaita-icon-theme hicolor-icon-theme",
+        "apk info -e xfwm4 lightdm xorg-server dbus >/dev/null 2>&1 || linova_apk_add xfce-repair xfwm4 xfce4-session lightdm xorg-server xfwm4 dbus elogind",
+        "command -v lightdm >/dev/null && command -v xfwm4 >/dev/null && apk info -e xfwm4 xorg-server >/dev/null 2>&1 && echo XFCE\"\"_INSTALLED || echo XFCE\"\"_MISSING",
         "rc-update add udev sysinit; rc-update add udev-trigger sysinit; rc-update add udev-settle sysinit",
         "rc-update add dbus default",
         "rc-update add elogind default",

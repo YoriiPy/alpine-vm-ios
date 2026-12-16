@@ -31,6 +31,11 @@ final class VMController: ObservableObject {
     @Published var bootStageText: String = ""
     private var bootMilestones: Set<String> = []
     private var pendingFirstSetup = false
+    /// 1.5.91: data disk was seeded from the embedded
+    /// offline XFCE image (or seeded on an earlier launch):
+    /// the desktop autostarts from apkovl, so the serial
+    /// first-setup must not fight LightDM for the console.
+    private var embeddedDesktopSeeded = false
     /// First setup actually sent to the guest and not yet
     /// finished: SETUP_DONE was echoed by the guest since
     /// forever but nobody listened (noteGuestBootOutput
@@ -1651,6 +1656,13 @@ final class VMController: ObservableObject {
         append(mode == .jit
             ? "Загрузка Alpine Linux с JIT…\n"
             : "Alpine без JIT.\n")
+        // Embedded offline XFCE (1.5.91): seed a blank data
+        // disk from the baked-in desktop image so first
+        // launch boots straight to XFCE with zero downloads;
+        // an existing disk is never overwritten and repairs
+        // from the read-only /dev/vdc copy instead.
+        embeddedDesktopSeeded =
+            await store.seedEmbeddedXfceDiskIfBlank()
         let paths = Engine.Paths(
             kernel: await store.kernelPath,
             initrd: await store.initrdPath,
@@ -1660,7 +1672,8 @@ final class VMController: ObservableObject {
             serialSocket: await store.serialSocket,
             qmpSocket: await store.qmpSocket,
             audioFIFO: await store.audioFIFO,
-            alpineChannel: await store.activePack.channel)
+            alpineChannel: await store.activePack.channel,
+            xfceDisk: await store.embeddedXfceDisk)
         // 🧩 One resource pipeline (ResourcePlanner):
         // governor -> AutoPilot -> safe -> TCI -> ladder
         // -> fitMemory, order is the safety contract.
@@ -4439,6 +4452,7 @@ final class VMController: ObservableObject {
             // the apk cache on the data partition.
             if config.enableGraphics, !pendingFirstSetup,
                !firstSetupRunning,
+               !embeddedDesktopSeeded,
                !UserDefaults.standard.bool(
                    forKey: "xfceDesktopProven") {
                 pendingFirstSetup = true
