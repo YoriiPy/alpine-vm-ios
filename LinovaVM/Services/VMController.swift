@@ -54,12 +54,22 @@ final class VMController: ObservableObject {
     /// the guest DESKTOP_READY marker (xfwm4 alive) or
     /// SETUP_DONE — a console frame never counts.
     @Published private(set) var desktopFrameProvenThisLaunch = false
+    /// Manual escape from the loading cover. Does not count
+    /// as a proven desktop frame: the next real XFCE frame
+    /// still confirms, and the next start covers tty again.
+    @Published private(set) var userRevealedConsole = false
     private var desktopReadyTail = ""
     var graphicalLoadingVisible: Bool {
         config.enableGraphics
             && (state == .booting || state == .running
                 || state == .downloading)
             && !desktopFrameProvenThisLaunch
+            && !userRevealedConsole
+    }
+
+    func revealConsoleDuringBoot() {
+        userRevealedConsole = true
+        append("[Консоль открыта вручную. Рабочий стол всё ещё ждём.]\n")
     }
 
     /// Single owner of first-setup lifecycle teardown. Clean
@@ -1366,6 +1376,7 @@ final class VMController: ObservableObject {
             return
         }
         desktopFrameProvenThisLaunch = false
+        userRevealedConsole = false
         desktopReadyTail = ""
         let continuingAfterJITWait = state == .waitingJIT
         if continuingAfterJITWait, breakerPaused {

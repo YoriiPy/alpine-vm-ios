@@ -829,6 +829,17 @@ struct GraphicalLoadingView: View {
                 Text("Рабочий стол XFCE появится сам")
                     .font(.footnote)
                     .foregroundStyle(.white.opacity(0.6))
+                Button {
+                    vm.revealConsoleDuringBoot()
+                } label: {
+                    Text("Показать консоль")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(minWidth: 160, minHeight: 44)
+                }
+                .buttonStyle(.bordered)
+                .tint(.white)
+                .accessibilityLabel("Показать консоль")
+                .accessibilityHint("Если рабочий стол не появляется, открыть текстовый экран Linux")
             }
             .padding(24)
         }
